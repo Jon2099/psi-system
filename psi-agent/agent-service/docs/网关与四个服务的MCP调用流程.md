@@ -9,7 +9,7 @@
 | 阶段 | 调用与判断 |
 | --- | --- |
 | 接收消息 | 客户端带着面向 `agent-api` 的用户令牌、当前所选企业和幂等键，调用 `POST /api/v1/conversations/{id}/messages`。<br>对话服务与 API 校验身份、所属企业和会话所有者后，把首次受理时刻 `received_at`、日历版本以及用户选好的单据或仓库引用落库，返回 202 和 `run_id`。 |
-| 确定问题 | Worker 取得运行租约后，从同企业、同主体的已完成轮次中读取指代和时间上下文。<br>随后由 `TimeResolver` 确定是要查历史区间、排他截止点，还是当前最新状态。<br>如果“这笔”可能同时指向多张采购单，先请用户选定单据；无法唯一确定的时间也先发起澄清。 |
+| 确定问题 | Worker 取得运行租约后，从同企业、同主体的已完成轮次中读取指代和时间上下文。<br>随后在进程内直接调用通用 Agent 框架的 `TimeResolver`，确定是要查历史区间、排他截止点，还是当前最新状态。<br>如果“这笔”可能同时指向多张采购单，先请用户选定单据；无法唯一确定的时间也先发起澄清。 |
 | 代用户取得只读委托 | Worker 以受信工作负载身份调用账号服务的 gRPC 方法 `TokenService/Exchange`，换取面向 `agent-mcp` 的短时委托去调网关。<br>网关先调用 `TokenService/Introspect` 检查票据是否仍有效，再调用 `TokenService/Exchange`，仅为本轮要访问的下游资源换取专用受众票据。<br>委托绑定了用户、代理、企业、只读能力及有效期，且票据全程留在服务端。<br>各跳均走 mTLS，业务源服务在执行 `tools/call` 时仍会按当前岗位、资源和字段权限再校验一次。 |
 | 调用 MCP | Worker 是网关的 MCP 客户端，网关又是各业务域 MCP 的客户端，两跳均向接收方的内网 HTTPS `/mcp` 端点发送 Streamable HTTP 请求。<br>连接层用 mTLS 验证工作负载，每次请求在 `Authorization` 头里分别携带网关票据或域票据。<br>初始化时执行 `initialize → notifications/initialized → tools/list`，协商兼容版本与可见工具；<br>后续在协商的协议版本下逐次 POST `tools/call`，并在接收方签发会话 ID 时随请求回传。<br>网关校验入参和响应结构，并把调用 ID、时间上下文和证据引用关联到 `run_id`。 |
 | 输出答案 | 网关把各来源获准交付的 `structuredContent`、`read_at`、数据水位和覆盖范围回传给 Worker。<br>Worker 按需持久化工具收据，把有据可查的结论写入最终消息；<br>遇到来源缺失时，记录 `coverage=partial` 及 `missing` 原因。<br>有独立证据的子问题可以先得出部分结论，所有工具共享同一个运行截止时间。 |

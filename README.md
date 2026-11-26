@@ -16,78 +16,87 @@
 
 ## 系统全景
 
-从 Web 工作台出发，公网 HTTPS 网关将请求转给负责的服务。每个服务框内列出入口、业务职责和数据归属。**实线**表示请求或业务事件的方向，**虚线**表示对模型、支付渠道或对象存储的调用。
+从 Web 工作台出发，公网 HTTPS 网关将请求转给负责的服务。每个服务框内列出入口、业务职责和数据归属。**实线**表示请求或业务事件的方向，**虚线**表示访问配置中心、模型服务、支付渠道或对象存储。
 
 - **内网通信**　业务命令和事件使用 gRPC。业务 API 通过账号服务获取验签公钥并检查令牌，Worker 与经营查询网关向账号服务换取委托票。经营查询网关使用 MCP Streamable HTTP 调用账号、进销存、财务及已启用的支付查询工具。两种协议都以 mTLS 验证服务身份。[内部服务通信设计](psi-server/docs/内部服务通信设计.md)
+- **运行配置**　账号、进销存、财务和对话服务的进程分别从 r-nacos 加载并订阅各自的运行配置。支付服务在真实渠道阶段接入。服务发现由本地 Compose DNS 和生产 CoreDNS 提供。[配置加载、热更新与回退](psi-server/docs/分布式部署与运行.md#服务发现与配置中心)
 - **对话任务**　对话服务与API 写入任务，Worker 从对话库领取并写回结果。两个进程分别在本地调用 Agent 框架。[一条消息如何得到答案](psi-agent/agent-service/docs/对话服务架构与接口.md#一条消息如何得到答案)
+- **模型主备**　对话 Worker 按优先级调用主模型和备选模型。主模型故障时启用备选，定时探测确认主模型恢复后，新运行优先切回。[模型主备切换与恢复](psi-agent/agent-service/docs/模型主备切换与恢复设计.md)
 - **本期支付**　虚线框中的独立支付服务随真实渠道上线。本期联调通过财务服务内的占位实现同步返回模拟成功。[本期支付接口约定](payment-server/docs/接口设计.md#本期支付占位)
 
 ```mermaid
 flowchart TB
-    WEB["Web 工作台<br/>办理业务、录入作业、查看经营数据"]
-    EDGE["公网 HTTPS 网关<br/>终止 TLS，按域名和路径转发"]
+    WEB["Web 工作台"]
+    EDGE["公网 HTTPS 网关"]
 
     subgraph ACC_SVC["账号服务"]
         direction TB
-        ACC_APP["管理账号与登录会话<br/>签发、校验与交换令牌"]
+        ACC_APP["登录与会话<br/>签发与校验令牌"]
         ACC_DB[("账号库")]
         ACC_APP --> ACC_DB
     end
 
     subgraph PSI_SVC["进销存服务"]
         direction TB
-        PSI_APP["管理采购、销售和履约<br/>跟踪批次、序列号和效期<br/>登记库存与交易过账"]
+        PSI_APP["采购、销售与履约<br/>批次、序列号与效期<br/>库存过账"]
         PSI_DB[("进销存库")]
         PSI_APP --> PSI_DB
     end
 
     subgraph FIN_SVC["财务服务"]
         direction TB
-        FIN_APP["登记应收应付与资金凭证<br/>核销往来，审批资金指令<br/>核对账款与资金差异"]
+        FIN_APP["应收应付与资金凭证<br/>核销、审批与对账"]
         FIN_DB[("财务库")]
         FIN_APP --> FIN_DB
     end
 
     subgraph AG_SVC["对话服务"]
         direction TB
-        AG_API["对话服务与API<br/>受理消息，返回进度与答案"]
-        AG_WORKER["对话 Worker<br/>解析时间，执行查询并生成答案"]
-        AG_MCP["经营查询 MCP 网关<br/>按用户授权查询业务数据"]
-        AG_DB[("对话库<br/>保存消息、任务和证据")]
-        AG_API -->|写入任务，读取结果| AG_DB
-        AG_WORKER -->|领取任务，保存结果| AG_DB
+        AG_API["对话服务与API<br/>受理消息，返回答案"]
+        AG_WORKER["对话 Worker<br/>执行任务"]
+        AG_MCP["经营查询 MCP 网关<br/>按权限查数据"]
+        AG_DB[("对话库")]
+        AG_API -->|写任务、读结果| AG_DB
+        AG_WORKER -->|领任务、存结果| AG_DB
         AG_WORKER -->|调用查询工具| AG_MCP
     end
 
     subgraph PAY_SVC["支付服务 · 真实渠道阶段"]
         direction TB
-        PAY_APP["执行收款、付款和分次退款<br/>确认渠道结果，核对账单"]
+        PAY_APP["收款、付款与分次退款<br/>渠道查单与对账"]
         PAY_DB[("支付库")]
         PAY_APP --> PAY_DB
     end
 
+    CONFIG["r-nacos 配置中心<br/>读取并订阅运行配置"]
+
     subgraph EXT["外部依赖"]
         direction LR
         MODEL["模型服务"]
-        CHANNEL["银联、支付宝、微信支付"]
+        CHANNEL["境内支付渠道"]
         OBJ[("私有对象存储")]
     end
 
     WEB --> EDGE
-    EDGE -->|登录与账号管理| ACC_APP
-    EDGE -->|采购、销售与仓储| PSI_APP
-    EDGE -->|往来与资金管理| FIN_APP
-    EDGE -->|提问与订阅进度| AG_API
-    EDGE -->|转发渠道回调| PAY_APP
+    EDGE -->|账号管理| ACC_APP
+    EDGE -->|进销存| PSI_APP
+    EDGE -->|财务| FIN_APP
+    EDGE -->|经营对话| AG_API
+    EDGE -->|回调转发| PAY_APP
 
-    PSI_APP -->|发送过账事件| FIN_APP
-    FIN_APP -->|回传入账结果| PSI_APP
-    FIN_APP -->|下发获批资金指令| PAY_APP
-    PAY_APP -->|回传资金执行结果| FIN_APP
+    PSI_APP -->|过账事件| FIN_APP
+    FIN_APP -->|入账回执| PSI_APP
+    FIN_APP -->|资金指令| PAY_APP
+    PAY_APP -->|资金结果| FIN_APP
 
     AG_MCP -->|查询库存与订单| PSI_APP
     AG_MCP -->|查询往来与核销| FIN_APP
 
+    ACC_SVC -.-> CONFIG
+    PSI_SVC -.-> CONFIG
+    FIN_SVC -.-> CONFIG
+    AG_SVC -.-> CONFIG
+    PAY_SVC -.-> CONFIG
     AG_WORKER -.->|请求模型推理| MODEL
     PAY_APP -.->|提交交易、查询结果| CHANNEL
     CHANNEL -->|发送异步通知| EDGE
