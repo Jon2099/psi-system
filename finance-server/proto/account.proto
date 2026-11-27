@@ -1,0 +1,32 @@
+syntax = "proto3";
+package account.v1;
+
+// Wire-compatible subset of the account service contract used by finance.
+service TokenService {
+  rpc Introspect(IntrospectRequest) returns (IntrospectResponse);
+}
+message IntrospectRequest { string token = 1; }
+message IntrospectResponse {
+  bool active = 1;
+  string issuer = 2;
+  string subject = 3;
+  string audience = 4;
+  string session_id = 5;
+  string grant_id = 6;
+  repeated string scopes = 7;
+  int64 expires_at_unix = 8;
+  string org_id = 9;
+  string actor = 10;
+  string client_id = 11;
+}
+
+service SubjectDirectoryService {
+  rpc ValidateMemberSubject(ValidateMemberSubjectRequest) returns (ValidateMemberSubjectResponse);
+}
+message ValidateMemberSubjectRequest {
+  string issuer = 1;
+  string subject = 2;
+  string org_id = 3;
+  string request_id = 4;
+}
+message ValidateMemberSubjectResponse { bool eligible = 1; }

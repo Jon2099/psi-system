@@ -1,0 +1,66 @@
+syntax = "proto3";
+package trade_scan.v1;
+
+message ListPostingsRequest {
+  string org_id = 1;
+  string window_start = 2; // inclusive; business date (PSI) or RFC3339 (finance)
+  string window_end = 3;   // exclusive
+  uint32 page_size = 4;
+  string watermark = 5;    // returned by the first page
+  string cursor = 6;
+}
+message PostingPage {
+  string watermark = 1;
+  string source_watermark = 2; // PostgreSQL visibility snapshot
+  string read_at = 3;
+  string expires_at = 4;
+  string next_cursor = 5;
+  repeated Posting postings = 6;
+}
+message Posting {
+  string org_id = 1;
+  string posting_id = 2;
+  optional int64 aggregate_version = 3; // absent for unassigned finance ledger entries
+  string status = 4;
+  optional string source_event_id = 5;
+  optional string receipt_event_id = 6;
+  optional string business_date = 7;
+  optional string received_at = 8;
+  optional string receipt_at = 9;
+  optional string receipt_kind = 10;
+  repeated PostingLine lines = 11; // PSI snapshot lines or actual finance ledger entries
+  uint32 line_count = 12;
+  string total_minor = 13; // exact sum of the returned lines
+  optional string submitted_payload_json = 14; // original finance input, including pending/rejected lines
+  optional string receipt_payload_json = 15;
+}
+message PostingLine {
+  string doc_id = 1;
+  string line_id = 2;
+  optional string order_line_id = 3;
+  optional string original_line_id = 4;
+  optional string entry_id = 5;
+  string partner_id = 6;
+  string entry_type = 7;
+  string currency = 8;
+  int64 amount_minor = 9;
+  int64 cost_minor = 10;
+  optional string booked_at = 11;
+  optional string base_qty = 12;
+  optional string net_price_per_base = 13;
+  optional string due_on = 14;
+}
+
+message PostingLookup {
+  string org_id = 1;
+  string posting_id = 2;
+  int64 aggregate_version = 3;
+}
+message PostingObservation {
+  string org_id = 1;
+  string posting_id = 2;
+  int64 aggregate_version = 3;
+  string source_watermark = 4;
+  string read_at = 5;
+  optional Posting posting = 6; // absent when the authorized source has no such generation
+}

@@ -1,0 +1,17 @@
+[package]
+name = "psi-migrate"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+psi-grpc = { path = "../../crates/grpc" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+futures-util = "0.3"
+sha2 = "0.10"
+tempfile = "3"

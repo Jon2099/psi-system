@@ -1,0 +1,89 @@
+rule_files:
+  - psi.rules.yml
+evaluation_interval: 15s
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'psi_db_queue_oldest_age_seconds{cluster="drill",queue="outbox",instance="worker-1"}'
+        values: '0 310 360 420 0 0'
+      - series: 'psi_db_queue_oldest_age_seconds{cluster="drill",queue="outbox",instance="worker-2"}'
+        values: '0 310 360 420 0 0'
+      - series: 'psi_db_queue_oldest_age_seconds{cluster="drill",queue="expiry_overdue",instance="worker-1"}'
+        values: '0 0 901 960 1020 0'
+      - series: 'psi_db_queue_items{cluster="drill",queue="notification_review",instance="worker-1"}'
+        values: '0 1 1 0 0 0'
+      - series: 'psi_db_audit_months_missing{cluster="drill",instance="worker-1"}'
+        values: '0 1 1 1 1 1 1 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PsiFinanceMessageDelayed
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PsiFinanceMessageDelayed
+        exp_alerts:
+          - exp_labels:
+              cluster: drill
+              queue: outbox
+              severity: warning
+            exp_annotations:
+              summary: "进销存与财务之间有超过 5 分钟的待处理事件"
+      - eval_time: 4m
+        alertname: PsiFinanceMessageDelayed
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PsiExpiryScanLate
+        exp_alerts:
+          - exp_labels:
+              cluster: drill
+              severity: warning
+            exp_annotations:
+              summary: "临期扫描逾期超过 15 分钟"
+      - eval_time: 2m
+        alertname: PsiNotificationNeedsReview
+        exp_alerts:
+          - exp_labels:
+              cluster: drill
+              severity: warning
+            exp_annotations:
+              summary: "有外部通知待核实"
+      - eval_time: 6m
+        alertname: PsiAuditPartitionMissing
+        exp_alerts:
+          - exp_labels:
+              cluster: drill
+              severity: warning
+            exp_annotations:
+              summary: "本月或未来三个月的审计分区尚未建齐"
+      - eval_time: 7m
+        alertname: PsiAuditPartitionMissing
+        exp_alerts: []
+  - interval: 15s
+    input_series:
+      - series: 'psi_clock_guard_enabled{job="psi-api",instance="api1"}'
+        values: '1 1 1 1 1'
+      - series: 'psi_clock_healthy{job="psi-api",instance="api1"}'
+        values: '1 0 0 1 1'
+      - series: 'psi_clock_warning{job="psi-api",instance="api1"}'
+        values: '0 1 1 1 0'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: PsiClockUntrusted
+        exp_alerts:
+          - exp_labels:
+              job: psi-api
+              instance: api1
+              severity: critical
+            exp_annotations:
+              summary: "进销存实例因时钟状态未通过校验暂停处理"
+      - eval_time: 45s
+        alertname: PsiClockWarning
+        exp_alerts:
+          - exp_labels:
+              job: psi-api
+              instance: api1
+              severity: warning
+            exp_annotations:
+              summary: "进销存节点或主库时钟误差达到告警阈值"
+      - eval_time: 45s
+        alertname: PsiClockUntrusted
+        exp_alerts: []

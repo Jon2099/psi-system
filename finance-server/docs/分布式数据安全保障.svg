@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1300" viewBox="0 0 1080 1300" role="img" aria-labelledby="title desc">
+  <title id="title">财务平台分布式数据安全保障</title>
+  <desc id="desc">用户请求与内网事件分别校验身份后进入财务。图中沿入账、付款、核销和审计追踪每次写入，并展示故障后恢复去重记录、反查资金指令和跨库对账的顺序。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L8 4L0 8Z" fill="#43766D" />
+    </marker>
+  </defs>
+  <g font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+    <rect x="0" y="0" width="1080" height="1300" rx="0" fill="#F8FAF8" stroke="none" />
+    <rect x="0" y="0" width="1080" height="115" rx="0" fill="#183C40" stroke="none" />
+    <text x="36" y="55" font-size="38" font-weight="650" fill="#FFFFFF">财务平台分布式数据安全保障</text>
+    <text x="37" y="90" font-size="21" font-weight="400" fill="#D9EAE5">从用户授权、跨服务记账，到故障恢复后逐笔对账</text>
+    <text x="36" y="164" font-size="27" font-weight="650" fill="#163D3F">谁能访问财务数据</text>
+    <rect x="36" y="187" width="484" height="145" rx="10" fill="#FFFFFF" stroke="#B9CBC8" />
+    <text x="56" y="221" font-size="23" font-weight="650" fill="#17564D">用户与 Web 工作台</text>
+    <text x="56" y="251" font-size="18" font-weight="400" fill="#29444A">通过 HTTPS 网关，财务 API 验证令牌签名及受众。</text>
+    <text x="56" y="277" font-size="18" font-weight="400" fill="#29444A">按当前企业核验成员、岗位、单据及字段权限。</text>
+    <text x="56" y="303" font-size="18" font-weight="400" fill="#29444A">跨企业查询单据返回 404。</text>
+    <rect x="560" y="187" width="484" height="145" rx="10" fill="#FFFFFF" stroke="#B9CBC8" />
+    <text x="580" y="221" font-size="23" font-weight="650" fill="#17564D">进销存、支付与经营查询</text>
+    <text x="580" y="251" font-size="18" font-weight="400" fill="#29444A">内网 gRPC 用 mTLS 验证双方服务身份，按方法授权。</text>
+    <text x="580" y="277" font-size="18" font-weight="400" fill="#29444A">经营查询另验本跳委托票，只开放授权的只读工具。</text>
+    <text x="580" y="303" font-size="18" font-weight="400" fill="#29444A">支付接入真实渠道后，先验签再核对商户和交易。</text>
+    <path d="M278 332 V350 H540 V367" fill="none" stroke="#43766D" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)" />
+    <path d="M802 332 V350 H540" fill="none" stroke="#43766D" stroke-width="2" />
+    <rect x="36" y="371" width="1008" height="62" rx="10" fill="#DDEFE7" stroke="#A3C2B6" />
+    <text x="56" y="410" font-size="25" font-weight="650" fill="#154E45">财务服务</text>
+    <text x="206" y="410" font-size="20" font-weight="400" fill="#29444A">请求按岗位执行，事件按授权来源处理。财务库保存往来项、资金指令和凭证。</text>
+    <text x="36" y="482" font-size="27" font-weight="650" fill="#163D3F">一笔交易如何避免漏记、重记和超付</text>
+    <rect x="36" y="505" width="304" height="130" rx="10" fill="#FFFFFF" stroke="#B9CBC8" />
+    <text x="56" y="539" font-size="23" font-weight="650" fill="#17564D">进销存发出过账事件</text>
+    <text x="56" y="569" font-size="18" font-weight="400" fill="#29444A">业务过账与待发事件同事务提交。</text>
+    <text x="56" y="595" font-size="18" font-weight="400" fill="#29444A">Worker 从 Outbox 投递，收到</text>
+    <text x="56" y="621" font-size="18" font-weight="400" fill="#29444A">对端持久化确认后标记已送达。</text>
+    <rect x="388" y="505" width="304" height="130" rx="10" fill="#EDF6F2" stroke="#94B9AD" />
+    <text x="408" y="539" font-size="23" font-weight="650" fill="#17564D">财务接收并入账</text>
+    <text x="408" y="569" font-size="18" font-weight="400" fill="#29444A">Inbox 按事件 ID 去重。核对来源</text>
+    <text x="408" y="595" font-size="18" font-weight="400" fill="#29444A">过账行后，在一个事务内写入</text>
+    <text x="408" y="621" font-size="18" font-weight="400" fill="#29444A">往来项、处理结果和待发回执。</text>
+    <rect x="740" y="505" width="304" height="130" rx="10" fill="#FFFFFF" stroke="#B9CBC8" />
+    <text x="760" y="539" font-size="23" font-weight="650" fill="#17564D">财务回送入账回执</text>
+    <text x="760" y="569" font-size="18" font-weight="400" fill="#29444A">进销存按来源过账匹配回执。</text>
+    <text x="760" y="595" font-size="18" font-weight="400" fill="#29444A">事件乱序时等待前序记录，</text>
+    <text x="760" y="621" font-size="18" font-weight="400" fill="#29444A">死信修复后按原事件 ID 重放。</text>
+    <path d="M341 570 H383" fill="none" stroke="#43766D" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)" />
+    <path d="M693 570 H735" fill="none" stroke="#43766D" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)" />
+    <rect x="36" y="653" width="484" height="151" rx="10" fill="#FFFFFF" stroke="#B9CBC8" />
+    <text x="56" y="687" font-size="23" font-weight="650" fill="#17564D">付款与退款授权</text>
+    <text x="56" y="717" font-size="18" font-weight="400" fill="#29444A">申请人与审批人分离。审批时锁定来源额度，</text>
+    <text x="56" y="743" font-size="18" font-weight="400" fill="#29444A">并与支付命令一同提交。结果未知时保留占用，</text>
+    <text x="56" y="769" font-size="18" font-weight="400" fill="#29444A">用原指令号查单。明确失败后释放本次占用。</text>
+    <rect x="560" y="653" width="484" height="151" rx="10" fill="#FFFFFF" stroke="#B9CBC8" />
+    <text x="580" y="687" font-size="23" font-weight="650" fill="#17564D">成功入账与并发核销</text>
+    <text x="580" y="717" font-size="18" font-weight="400" fill="#29444A">真实渠道确认成功后，核对指令、对象、金额及币种。</text>
+    <text x="580" y="743" font-size="18" font-weight="400" fill="#29444A">匹配后建凭证并核销已占用金额。有差异转人工核对。</text>
+    <text x="580" y="769" font-size="18" font-weight="400" fill="#29444A">人工核销按固定顺序锁行，复核版本和可用余额。</text>
+    <path d="M521 728 H555" fill="none" stroke="#43766D" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)" />
+    <text x="36" y="854" font-size="27" font-weight="650" fill="#163D3F">财务数据如何保存和追溯</text>
+    <rect x="36" y="876" width="484" height="146" rx="10" fill="#FFFFFF" stroke="#B9CBC8" />
+    <text x="56" y="910" font-size="23" font-weight="650" fill="#17564D">分库、加密与凭据</text>
+    <text x="56" y="940" font-size="18" font-weight="400" fill="#29444A">财务库按 API、Worker 和迁移任务分配最小权限。</text>
+    <text x="56" y="966" font-size="18" font-weight="400" fill="#29444A">数据库、备份及对象存储均要求静态加密。</text>
+    <text x="56" y="992" font-size="18" font-weight="400" fill="#29444A">银行账号只存令牌化引用，密钥由密钥管理服务保管。</text>
+    <rect x="560" y="876" width="484" height="146" rx="10" fill="#FFFFFF" stroke="#B9CBC8" />
+    <text x="580" y="910" font-size="23" font-weight="650" fill="#17564D">凭证、附件与审计</text>
+    <text x="580" y="940" font-size="18" font-weight="400" fill="#29444A">附件存私有桶，下载校验权限并使用短期签名链接。</text>
+    <text x="580" y="966" font-size="18" font-weight="400" fill="#29444A">审批、核销、账户变更及死信重放写入追加式审计。</text>
+    <text x="580" y="992" font-size="18" font-weight="400" fill="#29444A">按企业、操作者和关联 ID 追查原因、结果及原单。</text>
+    <text x="36" y="1071" font-size="27" font-weight="650" fill="#163D3F">故障后怎样安全恢复</text>
+    <rect x="36" y="1095" width="304" height="135" rx="10" fill="#FFFFFF" stroke="#B9CBC8" />
+    <text x="56" y="1129" font-size="23" font-weight="650" fill="#17564D">恢复财务库与去重记录</text>
+    <text x="56" y="1159" font-size="18" font-weight="400" fill="#29444A">用全量备份和独立故障域归档的</text>
+    <text x="56" y="1185" font-size="18" font-weight="400" fill="#29444A">WAL 日志恢复至指定时点，</text>
+    <text x="56" y="1211" font-size="18" font-weight="400" fill="#29444A">按持久化消费进度定位缺口。</text>
+    <rect x="388" y="1095" width="304" height="135" rx="10" fill="#FFFFFF" stroke="#B9CBC8" />
+    <text x="408" y="1129" font-size="23" font-weight="650" fill="#17564D">先查未决资金，再补事件</text>
+    <text x="408" y="1159" font-size="18" font-weight="400" fill="#29444A">沿用原指令号反查支付结果，</text>
+    <text x="408" y="1185" font-size="18" font-weight="400" fill="#29444A">按原事件 ID 补齐上游记录。</text>
+    <text x="408" y="1211" font-size="18" font-weight="400" fill="#29444A">保留已确认的资金操作。</text>
+    <rect x="740" y="1095" width="304" height="135" rx="10" fill="#EDF6F2" stroke="#94B9AD" />
+    <text x="760" y="1129" font-size="23" font-weight="650" fill="#17564D">核平后恢复自动执行</text>
+    <text x="760" y="1159" font-size="18" font-weight="400" fill="#29444A">按过账行核对进销存与往来项，</text>
+    <text x="760" y="1185" font-size="18" font-weight="400" fill="#29444A">按指令和操作 ID 核对支付结果、</text>
+    <text x="760" y="1211" font-size="18" font-weight="400" fill="#29444A">资金凭证及核销余额。</text>
+    <path d="M341 1162 H383" fill="none" stroke="#43766D" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)" />
+    <path d="M693 1162 H735" fill="none" stroke="#43766D" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)" />
+    <rect x="36" y="1247" width="1008" height="39" rx="6" fill="#F7EFD9" stroke="none" />
+    <text x="52" y="1273" font-size="18" font-weight="650" fill="#674F22">建议灾备目标</text>
+    <text x="205" y="1273" font-size="18" font-weight="400" fill="#584925">数据损失窗口（RPO）≤ 5 分钟，恢复时间（RTO）≤ 60 分钟。实际值由恢复演练记录。</text>
+  </g>
+</svg>

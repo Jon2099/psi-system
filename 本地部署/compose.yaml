@@ -1,0 +1,53 @@
+name: psi-local
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: psi_postgres
+      POSTGRES_PASSWORD: ${PSI_POSTGRES_PASSWORD:?run setup.py}
+      PSI_MIGRATION_PASSWORD: ${PSI_MIGRATION_PASSWORD:?run setup.py}
+      PSI_CLEANUP_PASSWORD: ${PSI_CLEANUP_PASSWORD:?run setup.py}
+      PSI_DELIVERY_PASSWORD: ${PSI_DELIVERY_PASSWORD:?run setup.py}
+      PSI_RUNTIME_PASSWORD: ${PSI_RUNTIME_PASSWORD:?run setup.py}
+      PSI_BUSINESS_PASSWORD: ${PSI_BUSINESS_PASSWORD:?run setup.py}
+      PSI_FINANCE_PASSWORD: ${PSI_FINANCE_PASSWORD:?run setup.py}
+      PSI_AGENT_PASSWORD: ${PSI_AGENT_PASSWORD:?run setup.py}
+    ports:
+      - "127.0.0.1:${PSI_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "psi_postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  nacos:
+    image: qingpan/rnacos:v0.8.8-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PSI_NACOS_PORT:-18848}:8848"
+      - "127.0.0.1:${PSI_NACOS_GRPC_PORT:-19848}:9848"
+    volumes:
+      - nacosdata:/io
+  flyway:
+    image: flyway/flyway:13.12.1
+    environment:
+      FLYWAY_URL: jdbc:postgresql://postgres:5432/psi_account
+      FLYWAY_USER: psi_account_migrator
+      FLYWAY_PASSWORD: ${PSI_MIGRATION_PASSWORD:?run setup.py}
+      FLYWAY_LOCATIONS: filesystem:/migrations
+      FLYWAY_CLEAN_DISABLED: "true"
+      FLYWAY_CONNECT_RETRIES: "10"
+    volumes:
+      - ../account-server/migrations:/migrations:ro
+    command: migrate
+    profiles: [account]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  nacosdata:

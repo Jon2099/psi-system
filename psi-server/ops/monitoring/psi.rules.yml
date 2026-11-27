@@ -1,0 +1,105 @@
+groups:
+  - name: psi-service
+    rules:
+      - alert: PsiMetricsTargetDown
+        expr: up{job=~"psi-api|psi-worker"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "进销存指标采集失败"
+      - alert: PsiPostingP95Exceeded
+        expr: |
+          histogram_quantile(0.95,
+            sum by (cluster, le) (rate(psi_http_request_duration_seconds_bucket{operation="posting",outcome="2xx"}[5m]))
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "库存过账成功请求的 P95 超过 500 ms"
+      - alert: PsiConnectionPoolSaturated
+        expr: |
+          (psi_db_pool_open_connections - psi_db_pool_idle_connections)
+            / psi_db_pool_max_connections >= 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "进销存单副本连接池持续占用 90% 以上"
+      - alert: PsiDatabaseLockWait
+        expr: max by (cluster) (psi_db_psi_lock_waiters) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "进销存数据库持续有会话等待锁"
+      - alert: PsiDatabaseVisibilityIncomplete
+        expr: psi_db_psi_sessions > psi_db_visible_psi_sessions
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "进销存监控无法查看所有 API 和 Worker 的数据库等待状态"
+      - alert: PsiFinanceMessageDelayed
+        expr: max by (cluster, queue) (psi_db_queue_oldest_age_seconds{queue=~"outbox|inbox"}) > 300
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "进销存与财务之间有超过 5 分钟的待处理事件"
+      - alert: PsiFinanceDeadLetter
+        expr: max by (cluster, queue) (psi_db_queue_items{queue=~"outbox_dead|inbox_dead"}) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "进销存与财务之间有待处理死信"
+      - alert: PsiExpiryScanLate
+        expr: max by (cluster) (psi_db_queue_oldest_age_seconds{queue="expiry_overdue"}) > 900
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "临期扫描逾期超过 15 分钟"
+      - alert: PsiNotificationBacklog
+        expr: max by (cluster) (psi_db_queue_oldest_age_seconds{queue="notification"}) > 900
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "有待处理通知已积压 15 分钟"
+      - alert: PsiNotificationNeedsReview
+        expr: max by (cluster) (psi_db_queue_items{queue="notification_review"}) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "有外部通知待核实"
+      - alert: PsiTradeReceiptDiscrepancy
+        expr: max by (cluster) (increase(psi_db_receipt_discrepancies_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "发现进销存与财务回执差异"
+      - alert: PsiAuditPartitionMissing
+        expr: max by (cluster) (psi_db_audit_months_missing) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "本月或未来三个月的审计分区尚未建齐"
+      - alert: PsiClockWarning
+        expr: psi_clock_guard_enabled == 1 and psi_clock_warning == 1
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "进销存节点或主库时钟误差达到告警阈值"
+      - alert: PsiClockUntrusted
+        expr: psi_clock_guard_enabled == 1 and psi_clock_healthy == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "进销存实例因时钟状态未通过校验暂停处理"

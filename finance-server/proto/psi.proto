@@ -1,0 +1,37 @@
+syntax = "proto3";
+package psi.v1;
+import "trade_scan.proto";
+
+service ReversalStatusService {
+  rpc Get(ReversalStatusRequest) returns (ReversalStatus);
+}
+message ReversalStatusRequest {
+  string org_id = 1;
+  string request_id = 2;
+}
+message ReversalStatus {
+  string org_id = 1;
+  string request_id = 2;
+  string hold_id = 3;
+  bytes source_hash = 4;
+  string status = 5;
+}
+
+service TradeEventRegistryService {
+  rpc Verify(VerifyTradeEventRequest) returns (VerifyTradeEventResponse);
+}
+message VerifyTradeEventRequest {
+  string org_id = 1;
+  string posting_id = 2;
+  int64 aggregate_version = 3;
+  string event_id = 4;
+  bytes envelope_json = 5;
+}
+message VerifyTradeEventResponse {
+  bool registered = 1;
+}
+
+service TradeReconciliationService {
+  rpc GetPosting(trade_scan.v1.PostingLookup) returns (trade_scan.v1.PostingObservation);
+  rpc ListPostings(trade_scan.v1.ListPostingsRequest) returns (trade_scan.v1.PostingPage);
+}

@@ -1,0 +1,39 @@
+[package]
+name = "finance-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+trade-scan = { path = "trade-scan" }
+anyhow = "1"
+axum = "0.8.9"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+hmac = "0.12"
+payment-simulator = { path = "../payment-server" }
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "chrono", "uuid", "json", "derive", "migrate", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tonic = { version = "0.14", features = ["tls-ring"] }
+tonic-prost = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v7", "v4", "serde"] }
+x509-parser = "0.18"
+
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+rcgen = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

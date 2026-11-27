@@ -1,0 +1,19 @@
+[package]
+name = "account-delegation-client"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+prost = "0.14"
+sha2.workspace = true
+tokio.workspace = true
+tonic = { version = "0.14", features = ["tls-ring"] }
+tonic-prost = "0.14"
+uuid.workspace = true
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }

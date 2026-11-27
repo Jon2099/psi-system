@@ -1,0 +1,16 @@
+[package]
+name = "psi-worker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+psi-clock = { path = "../../crates/clock" }
+psi-observability = { path = "../../crates/observability" }
+anyhow.workspace = true
+psi-grpc = { path = "../../crates/grpc" }
+psi-jobs = { path = "../../crates/jobs" }
+sqlx.workspace = true
+tokio.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+psi-application = { path = "../../crates/application" }

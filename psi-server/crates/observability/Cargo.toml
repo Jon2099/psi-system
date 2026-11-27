@@ -1,0 +1,10 @@
+[package]
+name = "psi-observability"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+psi-clock = { path = "../clock" }
+axum.workspace = true
+sqlx.workspace = true
+tokio.workspace = true

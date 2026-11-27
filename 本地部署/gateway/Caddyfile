@@ -1,0 +1,13 @@
+{
+	auto_https disable_redirects
+	default_sni {$PSI_ACCOUNT_HOST}
+	skip_install_trust
+}
+
+https://{$PSI_ACCOUNT_HOST}:443 {
+	tls internal
+	reverse_proxy account:8080 {
+		header_up X-PSI-Client-IP {remote_host}
+		header_up X-PSI-Proxy-Token {$PSI_ACCOUNT_PROXY_TOKEN}
+	}
+}

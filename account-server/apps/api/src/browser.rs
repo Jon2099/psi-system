@@ -1,0 +1,1030 @@
+use crate::{
+    App, Failure, Reply,
+    admin::verify_with_budget,
+    client::{self, Lock},
+    token::lock_audience,
+};
+use account_identity::{digest, is_token, login_name, random_token, sha256};
+use account_storage::{Audit, Session, cookie_session, lock_session, now, revoke_sessions};
+use axum::{
+    Form,
+    extract::{Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+};
+use chrono::Duration;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sqlx::{FromRow, PgConnection};
+use std::net::IpAddr;
+use url::Url;
+use uuid::Uuid;
+
+pub const SSO: &str = "__Host-psi_sso";
+const FLOW: &str = "__Host-psi_flow";
+const FLOW_SECONDS: i64 = 300;
+
+#[derive(Deserialize)]
+pub struct AuthorizationQuery {
+    dpop_jkt: Option<String>,
+    client_id: String,
+    redirect_uri: String,
+    response_type: String,
+    scope: String,
+    state: String,
+    nonce: String,
+    code_challenge: String,
+    code_challenge_method: String,
+    resource: Option<String>,
+    prompt: Option<String>,
+    max_age: Option<u32>,
+    org_id: Option<Uuid>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Authorization {
+    #[serde(default)]
+    dpop_jkt: Option<String>,
+    client_id: String,
+    redirect_uri: String,
+    audience: String,
+    state: String,
+    nonce: String,
+    challenge: String,
+    scopes: Vec<String>,
+    #[serde(default)]
+    org_id: Option<Uuid>,
+    #[serde(default)]
+    delegation: Vec<crate::delegation::Edge>,
+}
+
+#[derive(Deserialize)]
+pub struct LoginForm {
+    interaction: String,
+    csrf_token: String,
+    login_name: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+pub struct ConsentForm {
+    interaction: String,
+    csrf_token: String,
+    decision: String,
+}
+
+#[derive(Default, Deserialize)]
+pub struct LogoutQuery {
+    client_id: Option<String>,
+    post_logout_redirect_uri: Option<String>,
+    state: Option<String>,
+    id_token_hint: Option<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Logout {
+    client_id: Option<String>,
+    redirect_uri: Option<String>,
+    state: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct LogoutForm {
+    interaction: String,
+    csrf_token: String,
+}
+
+pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(';'))
+        .filter_map(|item| item.trim().split_once('='))
+        .find_map(|(key, value)| (key == name && is_token(value)).then(|| value.to_owned()))
+}
+
+fn set_cookie(response: &mut Response, name: &str, value: &str, max_age: i64) {
+    let value =
+        format!("{name}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}");
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&value).expect("random base64 cookie"),
+    );
+}
+
+pub fn same_origin(app: &App, headers: &HeaderMap) -> Reply<()> {
+    if headers.get(header::ORIGIN).and_then(|h| h.to_str().ok()) != Some(app.issuer.as_str()) {
+        return Err(Failure::api(403, "ORIGIN_MISMATCH"));
+    }
+    Ok(())
+}
+
+fn html(status: StatusCode, title: &str, contents: &str) -> Response {
+    (status, Html(format!("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+        <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title></head>\
+        <body><main><h1>{title}</h1>{contents}</main></body></html>"))).into_response()
+}
+
+fn escaped(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+struct FormBinding {
+    interaction: String,
+    csrf: String,
+    browser: String,
+}
+
+impl FormBinding {
+    fn fresh(headers: &HeaderMap) -> Self {
+        Self {
+            interaction: random_token(),
+            csrf: random_token(),
+            browser: cookie(headers, FLOW).unwrap_or_else(random_token),
+        }
+    }
+
+    async fn insert(
+        &self,
+        db: &mut PgConnection,
+        kind: &str,
+        client: Option<&str>,
+        session: Option<Uuid>,
+        params: &impl Serialize,
+    ) -> Reply<()> {
+        let params = serde_json::to_value(params).map_err(|_| Failure::unavailable())?;
+        sqlx::query("insert into oidc_browser_interaction
+            (interaction_digest,browser_digest,csrf_digest,kind,client_id,session_id,request_params,expires_at)
+            values($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+make_interval(secs=>$8))")
+            .bind(sha256(&self.interaction)).bind(sha256(&self.browser)).bind(sha256(&self.csrf))
+            .bind(kind).bind(client).bind(session).bind(params).bind(FLOW_SECONDS as f64)
+            .execute(db).await?;
+        Ok(())
+    }
+
+    fn form(&self, title: &str, action: &str, content: &str) -> Response {
+        let mut response = form_html(
+            StatusCode::OK,
+            title,
+            action,
+            &self.interaction,
+            &self.csrf,
+            content,
+        );
+        set_cookie(&mut response, FLOW, &self.browser, FLOW_SECONDS);
+        response
+    }
+}
+
+fn form_html(
+    status: StatusCode,
+    title: &str,
+    action: &str,
+    id: &str,
+    csrf: &str,
+    content: &str,
+) -> Response {
+    let mut response = html(
+        status,
+        title,
+        &format!(
+            "<form method=\"post\" action=\"{action}\">\
+       <input type=\"hidden\" name=\"interaction\" value=\"{}\">\
+       <input type=\"hidden\" name=\"csrf_token\" value=\"{}\">{content}</form>",
+            escaped(id),
+            escaped(csrf)
+        ),
+    );
+    // no-referrer makes Chromium send Origin: null on even a same-origin form POST.
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin"),
+    );
+    response
+}
+
+const LOGIN_INPUTS: &str = "<p><label>登录名 <input name=\"login_name\" maxlength=\"128\" autocomplete=\"username\" required></label></p>\
+    <p><label>口令 <input type=\"password\" name=\"password\" maxlength=\"128\" autocomplete=\"current-password\" required></label></p>\
+    <button type=\"submit\">登录</button>";
+
+#[derive(FromRow)]
+struct Interaction {
+    session_id: Option<Uuid>,
+    request_params: Value,
+    consumed: bool,
+}
+
+fn invalid() -> Failure {
+    Failure::oauth(400, "invalid_request")
+}
+fn stale() -> Failure {
+    Failure::api(409, "INTERACTION_EXPIRED")
+}
+
+async fn interaction(
+    app: &App,
+    headers: &HeaderMap,
+    id: &str,
+    csrf: &str,
+    kind: &str,
+) -> Reply<Interaction> {
+    same_origin(app, headers)?;
+    if !is_token(id) || !is_token(csrf) {
+        return Err(stale());
+    }
+    let browser = cookie(headers, FLOW).ok_or_else(stale)?;
+    sqlx::query_as("select session_id,request_params,(consumed_at is not null) as consumed
+        from oidc_browser_interaction where interaction_digest=$1 and browser_digest=$2 and csrf_digest=$3
+        and kind=$4 and expires_at>clock_timestamp()")
+        .bind(sha256(id)).bind(sha256(&browser)).bind(sha256(csrf)).bind(kind)
+        .fetch_optional(&app.db).await?.ok_or_else(stale)
+}
+
+fn params<T: DeserializeOwned>(interaction: &Interaction) -> Reply<T> {
+    serde_json::from_value(interaction.request_params.clone()).map_err(|_| Failure::unavailable())
+}
+
+async fn consume(db: &mut PgConnection, id: &str) -> Reply<()> {
+    let changed = sqlx::query(
+        "update oidc_browser_interaction set consumed_at=clock_timestamp()
+        where interaction_digest=$1 and consumed_at is null and expires_at>clock_timestamp()",
+    )
+    .bind(sha256(id))
+    .execute(db)
+    .await?;
+    if changed.rows_affected() == 0 {
+        return Err(stale());
+    }
+    Ok(())
+}
+
+fn redirect(uri: &str, pairs: &[(&str, &str)], status: StatusCode) -> Reply {
+    let mut url = Url::parse(uri).map_err(|_| invalid())?;
+    if !pairs.is_empty() {
+        url.query_pairs_mut().extend_pairs(pairs.iter().copied());
+    }
+    let location = HeaderValue::from_str(url.as_ref()).map_err(|_| invalid())?;
+    Ok((status, [(header::LOCATION, location)]).into_response())
+}
+
+// A browser follows a 303 from a form under the originating form-action policy.
+// Complete the same-origin POST first, then navigate to the registered callback.
+fn complete_form_navigation(headers: &HeaderMap, response: Response) -> Reply {
+    if response.status() != StatusCode::SEE_OTHER
+        || headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) != Some("navigate")
+    {
+        return Ok(response);
+    }
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(invalid)?;
+    let target = escaped(location);
+    let body = format!(
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={target}"><title>返回应用</title></head><body><a href="{target}">返回应用</a></body></html>"#
+    );
+    Ok(Html(body).into_response())
+}
+
+fn callback(
+    app: &App,
+    request: &Authorization,
+    key: &str,
+    value: &str,
+    status: StatusCode,
+) -> Reply {
+    redirect(
+        &request.redirect_uri,
+        &[
+            (key, value),
+            ("state", &request.state),
+            ("iss", &app.issuer),
+        ],
+        status,
+    )
+}
+
+async fn current(db: &mut PgConnection, headers: &HeaderMap) -> Reply<Option<Session>> {
+    if let Some(value) = cookie(headers, SSO) {
+        return Ok(cookie_session(db, &sha256(&value)).await?);
+    }
+    Ok(None)
+}
+
+async fn valid_redirect(
+    db: &mut PgConnection,
+    client: &str,
+    uri: &str,
+    logout: bool,
+) -> Reply<bool> {
+    let table = if logout {
+        "client_post_logout_redirect"
+    } else {
+        "client_redirect"
+    };
+    Ok(sqlx::query_scalar(&format!(
+        "select exists(select 1 from {table} where client_id=$1 and redirect_uri=$2)"
+    ))
+    .bind(client)
+    .bind(uri)
+    .fetch_one(db)
+    .await?)
+}
+
+fn known_scopes(input: &str, audience: &str) -> Option<Vec<String>> {
+    let scopes: std::collections::BTreeSet<_> = input.split_ascii_whitespace().collect();
+    (scopes.contains("openid")
+        && scopes.iter().all(|scope| match *scope {
+            "openid" | "offline_access" => true,
+            "account.admin" | "account.read" | "client.write" => audience == "psi-account-admin",
+            scope => audience == crate::delegation::ROOT && crate::delegation::read_scope(scope),
+        }))
+    .then(|| scopes.into_iter().map(str::to_owned).collect())
+}
+
+async fn check_admin(db: &mut PgConnection, session: &Session, audience: &str) -> Reply<bool> {
+    if audience != "psi-account-admin" {
+        return Ok(true);
+    }
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from account_admin where account_id=$1 and revoked_at is null)",
+    )
+    .bind(session.account_id)
+    .fetch_one(db)
+    .await?)
+}
+
+async fn consent_needed(
+    db: &mut PgConnection,
+    request: &Authorization,
+    session: &Session,
+) -> Reply<bool> {
+    if request.org_id.is_some() {
+        return Ok(true);
+    }
+    if !request.scopes.iter().any(|scope| scope == "offline_access") {
+        return Ok(false);
+    }
+    let approved: bool = sqlx::query_scalar("select exists(select 1 from oauth_grant
+        where session_id=$1 and client_id=$2 and audience=$3 and revoked_at is null and scopes @> $4)")
+        .bind(session.id).bind(&request.client_id).bind(&request.audience).bind(&request.scopes).fetch_one(db).await?;
+    Ok(!approved)
+}
+
+async fn consent_page(
+    db: &mut PgConnection,
+    headers: &HeaderMap,
+    request: &Authorization,
+    session: &Session,
+    client_name: &str,
+) -> Reply {
+    let binding = FormBinding::fresh(headers);
+    binding
+        .insert(
+            db,
+            "consent",
+            Some(&request.client_id),
+            Some(session.id),
+            request,
+        )
+        .await?;
+    let org = request
+        .org_id
+        .map(|org| format!("<p>企业：{org}</p>"))
+        .unwrap_or_default();
+    let refresh = if request.scopes.iter().any(|s| s == "offline_access") {
+        "，并在会话有效期内续期"
+    } else {
+        ""
+    };
+    let content = format!(
+        "<p>允许 {} 访问 {}{refresh}。</p>{org}<p>权限范围：{}</p>\
+        <button name=\"decision\" value=\"allow\">同意</button> <button name=\"decision\" value=\"deny\">拒绝</button>",
+        escaped(client_name),
+        escaped(&request.audience),
+        escaped(&request.scopes.join(" "))
+    );
+    Ok(binding.form("确认授权", "/session/authorize", &content))
+}
+
+async fn issue_code(
+    db: &mut PgConnection,
+    request: &Authorization,
+    session: &Session,
+) -> Reply<String> {
+    if !crate::dpop::allows_binding(
+        db,
+        &request.client_id,
+        &request.audience,
+        request.dpop_jkt.as_deref(),
+    )
+    .await?
+    {
+        return Err(invalid());
+    }
+    let grant = Uuid::now_v7();
+    let code = random_token();
+    let expires = (now(db).await? + Duration::minutes(2)).min(session.expires_at);
+    sqlx::query(
+        "insert into oauth_grant(id,session_id,client_id,audience,scopes,dpop_jkt) values($1,$2,$3,$4,$5,$6)",
+    )
+    .bind(grant)
+    .bind(session.id)
+    .bind(&request.client_id)
+    .bind(&request.audience)
+    .bind(&request.scopes)
+    .bind(&request.dpop_jkt)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query("insert into authorization_code(code_digest,grant_id,redirect_uri,nonce,pkce_s256_challenge,expires_at)
+        values ($1,$2,$3,$4,$5,$6)")
+        .bind(sha256(&code)).bind(grant).bind(&request.redirect_uri).bind(&request.nonce).bind(&request.challenge)
+        .bind(expires).execute(&mut *db).await?;
+    if let Some(org) = request.org_id {
+        crate::delegation::attach(db, grant, org, &request.delegation).await?;
+    }
+    Ok(code)
+}
+
+pub async fn authorize(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<AuthorizationQuery>,
+) -> Reply {
+    if !client::identifier(&query.client_id)
+        || !client::login_uri(&query.redirect_uri)
+        || !bounded(&query.state)
+        || !bounded(&query.nonce)
+    {
+        return Err(invalid());
+    }
+    let mut tx = app.db.begin().await?;
+    let client = client::lookup(&mut tx, &query.client_id, Lock::Share)
+        .await?
+        .filter(|client| client.enabled)
+        .ok_or_else(invalid)?;
+    if !valid_redirect(&mut tx, &query.client_id, &query.redirect_uri, false).await? {
+        return Err(invalid());
+    }
+    let mut request = Authorization {
+        dpop_jkt: query.dpop_jkt,
+        client_id: query.client_id,
+        redirect_uri: query.redirect_uri,
+        audience: String::new(),
+        state: query.state,
+        nonce: query.nonce,
+        challenge: query.code_challenge,
+        scopes: vec![],
+        org_id: query.org_id,
+        delegation: vec![],
+    };
+    let error = |error| callback(&app, &request, "error", error, StatusCode::FOUND);
+    if query.response_type != "code" {
+        return error("unsupported_response_type");
+    }
+    if query.code_challenge_method != "S256" || !is_token(&request.challenge) {
+        return error("invalid_request");
+    }
+    if query
+        .prompt
+        .as_deref()
+        .is_some_and(|p| !matches!(p, "none" | "login"))
+    {
+        return error("invalid_request");
+    }
+    let audience = if let Some(resource) = &query.resource {
+        app.resources.get(resource).cloned()
+    } else {
+        let candidates: Vec<String> = sqlx::query_scalar(
+            "select audience from client_audience where client_id=$1 and enabled limit 2",
+        )
+        .bind(&request.client_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if let [only] = candidates.as_slice() {
+            app.resources
+                .values()
+                .any(|value| value == only)
+                .then(|| only.to_owned())
+        } else {
+            None
+        }
+    };
+    let Some(audience) = audience else {
+        return error("invalid_target");
+    };
+    if !lock_audience(&mut tx, &request.client_id, &audience).await? {
+        return error("invalid_target");
+    }
+    if !crate::dpop::allows_binding(
+        &mut tx,
+        &request.client_id,
+        &audience,
+        request.dpop_jkt.as_deref(),
+    )
+    .await?
+    {
+        return error("invalid_request");
+    }
+    let Some(scopes) = known_scopes(&query.scope, &audience) else {
+        return error("invalid_scope");
+    };
+    if scopes.iter().any(|s| s == "offline_access") && !client.allow_refresh {
+        return error("invalid_scope");
+    }
+    request.audience = audience;
+    request.scopes = scopes;
+    if request.audience == crate::delegation::ROOT {
+        if request.org_id.is_none() {
+            return callback(
+                &app,
+                &request,
+                "error",
+                "invalid_request",
+                StatusCode::FOUND,
+            );
+        }
+        request.delegation = match crate::delegation::plan(&mut tx, &request.scopes).await? {
+            Some(plan) => plan,
+            None => return callback(&app, &request, "error", "invalid_scope", StatusCode::FOUND),
+        };
+    } else if request.org_id.is_some() {
+        return callback(
+            &app,
+            &request,
+            "error",
+            "invalid_request",
+            StatusCode::FOUND,
+        );
+    }
+    let active = current(&mut tx, &headers).await?;
+    let clock = now(&mut tx).await?;
+    let force = query.prompt.as_deref() == Some("login")
+        || query.max_age == Some(0)
+        || active.as_ref().is_some_and(|s| {
+            query
+                .max_age
+                .is_some_and(|age| clock > s.authenticated_at + Duration::seconds(i64::from(age)))
+        });
+    let silent = query.prompt.as_deref() == Some("none");
+    let response = if let Some(s) = active.as_ref().filter(|_| !force)
+        && let Some(session) = lock_session(&mut tx, s.id).await?
+    {
+        if !check_admin(&mut tx, &session, &request.audience).await? {
+            return callback(&app, &request, "error", "access_denied", StatusCode::FOUND);
+        }
+        if consent_needed(&mut tx, &request, &session).await? {
+            if silent {
+                return callback(
+                    &app,
+                    &request,
+                    "error",
+                    "consent_required",
+                    StatusCode::FOUND,
+                );
+            }
+            consent_page(&mut tx, &headers, &request, &session, &client.name).await?
+        } else {
+            let code = issue_code(&mut tx, &request, &session).await?;
+            callback(&app, &request, "code", &code, StatusCode::FOUND)?
+        }
+    } else {
+        if silent {
+            return callback(&app, &request, "error", "login_required", StatusCode::FOUND);
+        }
+        let binding = FormBinding::fresh(&headers);
+        binding
+            .insert(
+                &mut tx,
+                "login",
+                Some(&request.client_id),
+                active.map(|s| s.id),
+                &request,
+            )
+            .await?;
+        binding.form("登录账号中心", "/session/login", LOGIN_INPUTS)
+    };
+    tx.commit().await?;
+    Ok(response)
+}
+
+fn bounded(value: &str) -> bool {
+    (1..=1024).contains(&value.len()) && !value.chars().any(char::is_control)
+}
+
+async fn lock_request(db: &mut PgConnection, req: &Authorization) -> Reply<client::Client> {
+    let client = client::lookup(db, &req.client_id, Lock::Share)
+        .await?
+        .filter(|c| c.enabled)
+        .ok_or_else(stale)?;
+    if !lock_audience(db, &req.client_id, &req.audience).await?
+        || !valid_redirect(db, &req.client_id, &req.redirect_uri, false).await?
+        || (!client.allow_refresh && req.scopes.iter().any(|s| s == "offline_access"))
+    {
+        return Err(stale());
+    }
+    Ok(client)
+}
+
+pub async fn login(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Reply {
+    let ix = interaction(&app, &headers, &form.interaction, &form.csrf_token, "login").await?;
+    if ix.consumed {
+        return Err(stale());
+    }
+    let mut request: Authorization = params(&ix)?;
+    let key = login_name(&form.login_name).map(|(_, key)| key);
+    charge_rate(&app, &headers, key.as_deref().unwrap_or("")).await?;
+    let candidate: Option<(Uuid, String)> = sqlx::query_as(
+        "select a.id,p.password_hash
+        from account a join password_credential p on p.account_id=a.id
+        where a.login_key=$1 and a.status='active' and a.activated_at is not null",
+    )
+    .bind(&key)
+    .fetch_optional(&app.db)
+    .await?;
+    let hash = candidate
+        .as_ref()
+        .map(|(_, hash)| hash.as_str())
+        .unwrap_or(&app.dummy_hash);
+    let valid = verify_with_budget(&app, form.password, hash.into()).await?;
+    let Some((account_id, hash)) = candidate.filter(|_| valid) else {
+        let mut db = app.db.acquire().await?;
+        let mut audit = Audit::new("login", None, None);
+        audit.outcome = "failure";
+        audit.insert(&mut db).await?;
+        let content = format!("<p role=\"alert\">登录名或口令有误。</p>{LOGIN_INPUTS}");
+        return Ok(form_html(
+            StatusCode::UNAUTHORIZED,
+            "登录账号中心",
+            "/session/login",
+            &form.interaction,
+            &form.csrf_token,
+            &content,
+        ));
+    };
+    let mut tx = app.db.begin().await?;
+    let client = lock_request(&mut tx, &request).await?;
+    if request.org_id.is_some() {
+        request.delegation = crate::delegation::plan(&mut tx, &request.scopes)
+            .await?
+            .ok_or_else(stale)?;
+    }
+    let old = current(&mut tx, &headers).await?;
+    if old.as_ref().is_some_and(|s| Some(s.id) != ix.session_id) {
+        return Err(stale());
+    }
+
+    // When reauthentication switches accounts, lock both subjects in UUID order.
+    let subjects = [
+        account_id,
+        old.as_ref().map_or(account_id, |s| s.account_id),
+    ];
+    sqlx::query("select id from account where id=any($1) order by id for update")
+        .bind(&subjects[..])
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut replace = None;
+    if let Some(old) = old {
+        replace = lock_session(&mut tx, old.id).await?;
+    }
+    let still_valid: bool = sqlx::query_scalar("select exists(select 1 from account a join password_credential p on p.account_id=a.id
+        where a.id=$1 and a.status='active' and a.activated_at is not null and p.password_hash=$2 and a.login_key=$3)")
+        .bind(account_id).bind(hash).bind(key).fetch_one(&mut *tx).await?;
+    if !still_valid {
+        return Err(stale());
+    }
+    consume(&mut tx, &form.interaction).await?;
+    if let Some(old) = replace {
+        revoke_sessions(&mut tx, old.account_id, Some(old.id), None).await?;
+    }
+    let raw = random_token();
+    let authenticated_at = now(&mut tx).await?;
+    let session = Session {
+        id: Uuid::now_v7(),
+        account_id,
+        authenticated_at,
+        expires_at: authenticated_at + Duration::seconds(app.session_seconds),
+    };
+    sqlx::query("insert into login_session(id,account_id,cookie_digest,authenticated_at,expires_at) values($1,$2,$3,$4,$5)")
+        .bind(session.id).bind(account_id).bind(sha256(&raw)).bind(session.authenticated_at).bind(session.expires_at)
+        .execute(&mut *tx).await?;
+    let session_id = session.id.to_string();
+    let mut audit = Audit::new("login", Some(account_id), Some(account_id));
+    audit.target = Some(("login_session", &session_id));
+    audit.insert(&mut tx).await?;
+    let response = if !check_admin(&mut tx, &session, &request.audience).await? {
+        callback(
+            &app,
+            &request,
+            "error",
+            "access_denied",
+            StatusCode::SEE_OTHER,
+        )?
+    } else if consent_needed(&mut tx, &request, &session).await? {
+        consent_page(&mut tx, &headers, &request, &session, &client.name).await?
+    } else {
+        let code = issue_code(&mut tx, &request, &session).await?;
+        callback(&app, &request, "code", &code, StatusCode::SEE_OTHER)?
+    };
+    tx.commit().await?;
+    let mut response = complete_form_navigation(&headers, response)?;
+    set_cookie(&mut response, SSO, &raw, app.session_seconds);
+    Ok(response)
+}
+
+pub async fn consent(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ConsentForm>,
+) -> Reply {
+    let ix = interaction(
+        &app,
+        &headers,
+        &form.interaction,
+        &form.csrf_token,
+        "consent",
+    )
+    .await?;
+    if ix.consumed || !matches!(form.decision.as_str(), "allow" | "deny") {
+        return Err(stale());
+    }
+    let auth: Authorization = params(&ix)?;
+    let mut tx = app.db.begin().await?;
+    lock_request(&mut tx, &auth).await?;
+    if auth.org_id.is_some()
+        && form.decision == "allow"
+        && crate::delegation::plan(&mut tx, &auth.scopes)
+            .await?
+            .as_ref()
+            != Some(&auth.delegation)
+    {
+        return Err(stale());
+    }
+    let current = current(&mut tx, &headers)
+        .await?
+        .filter(|s| Some(s.id) == ix.session_id)
+        .ok_or_else(stale)?;
+    let session = lock_session(&mut tx, current.id).await?.ok_or_else(stale)?;
+    consume(&mut tx, &form.interaction).await?;
+    let response =
+        if form.decision == "allow" && check_admin(&mut tx, &session, &auth.audience).await? {
+            let code = issue_code(&mut tx, &auth, &session).await?;
+            callback(&app, &auth, "code", &code, StatusCode::SEE_OTHER)?
+        } else {
+            callback(&app, &auth, "error", "access_denied", StatusCode::SEE_OTHER)?
+        };
+    tx.commit().await?;
+    complete_form_navigation(&headers, response)
+}
+
+pub async fn charge_rate(app: &App, headers: &HeaderMap, login: &str) -> Reply<()> {
+    let trusted_proxy = headers
+        .get("x-psi-proxy-token")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            account_identity::constant_eq(value.as_bytes(), app.proxy_token.as_bytes())
+        });
+    if !trusted_proxy {
+        tracing::warn!("untrusted login source");
+        return Err(Failure::unavailable());
+    }
+    let source: IpAddr = headers
+        .get("x-psi-client-ip")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            tracing::warn!("missing or invalid trusted client IP");
+            Failure::unavailable()
+        })?;
+    let source = match source {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
+            || std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64)).to_string(),
+            |mapped| mapped.to_string(),
+        ),
+    };
+    let runtime = app.runtime.get();
+    let mut tx = app.login_db.begin().await?;
+    sqlx::query("select set_config('lock_timeout',$1,true)")
+        .bind(format!("{}ms", runtime.rate_lock_timeout_ms))
+        .execute(&mut *tx)
+        .await?;
+    let current = now(&mut tx).await?;
+    let duration = i64::from(runtime.login_window_secs);
+    let started = current.timestamp().div_euclid(duration) * duration;
+    let started = chrono::DateTime::from_timestamp(started, 0).ok_or_else(Failure::unavailable)?;
+    let dimensions: [(&str, &[&str]); 3] = [
+        ("source", &[&source]),
+        ("source_login", &[&source, login]),
+        ("login", &[login]),
+    ];
+    let mut denied = false;
+    for ((dimension, keys), limit) in dimensions.into_iter().zip(runtime.limits()) {
+        let attempts: i32 = sqlx::query_scalar("insert into login_rate_window(window_started_at,dimension,key_digest,attempts)
+            values($1,$2,$3,1) on conflict(window_started_at,dimension,key_digest)
+            do update set attempts=(least(login_rate_window.attempts::bigint+1,2147483647))::integer returning attempts")
+            .bind(started).bind(dimension).bind(digest(&app.rate_hmac,dimension,keys)).fetch_one(&mut *tx).await?;
+        if attempts > limit {
+            denied = true;
+            tracing::info!(dimension, "login rate limit reached");
+            break;
+        }
+    }
+    tx.commit().await?;
+    if denied {
+        let millis = (started + Duration::seconds(duration) - current).num_milliseconds();
+        return Err(Failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error":"rate_limit_exceeded"}),
+            Some(((millis + 999) / 1000).max(1) as u64),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn logout_get(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<LogoutQuery>,
+) -> Reply {
+    logout_start(&app, &headers, query, false).await
+}
+
+pub async fn logout_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(query): Form<LogoutQuery>,
+) -> Reply {
+    logout_start(&app, &headers, query, true).await
+}
+
+async fn logout_start(app: &App, headers: &HeaderMap, query: LogoutQuery, post: bool) -> Reply {
+    let LogoutQuery {
+        mut client_id,
+        post_logout_redirect_uri: redirect_uri,
+        state,
+        id_token_hint,
+    } = query;
+    let hint = id_token_hint
+        .as_deref()
+        .map(|token| {
+            app.keys
+                .verify_id_hint(token, &app.issuer)
+                .ok_or_else(invalid)
+        })
+        .transpose()?;
+    if let Some(hint) = &hint {
+        if client_id.as_ref().is_some_and(|client| client != &hint.aud) {
+            return Err(invalid());
+        }
+        client_id = Some(hint.aud.clone());
+    }
+    if state.as_deref().is_some_and(|state| !bounded(state)) {
+        return Err(invalid());
+    }
+
+    let mut tx = app.db.begin().await?;
+    if let Some(id) = &client_id {
+        if !client::identifier(id) || client::lookup(&mut tx, id, Lock::Share).await?.is_none() {
+            return Err(invalid());
+        }
+        if let Some(uri) = &redirect_uri
+            && (!client::https_uri(uri) || !valid_redirect(&mut tx, id, uri, true).await?)
+        {
+            return Err(invalid());
+        }
+    } else if redirect_uri.is_some() {
+        return Err(invalid());
+    }
+    let Some(session) = current(&mut tx, headers).await? else {
+        if post {
+            return Ok(html(
+                StatusCode::OK,
+                "请在账号中心确认退出",
+                "<p><a href=\"/oauth/logout\">打开退出页面</a></p>",
+            ));
+        }
+        return Ok(logout_result());
+    };
+    if hint
+        .as_ref()
+        .is_some_and(|hint| hint.sid != session.id || hint.sub != session.account_id)
+    {
+        return Err(invalid());
+    }
+    let logout = Logout {
+        client_id,
+        redirect_uri,
+        state,
+    };
+    let binding = FormBinding::fresh(headers);
+    binding
+        .insert(
+            &mut tx,
+            "logout",
+            logout.client_id.as_deref(),
+            Some(session.id),
+            &logout,
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(binding.form(
+        "退出账号中心",
+        "/session/logout",
+        "<p>退出将结束此浏览器中的统一登录。</p><button type=\"submit\">确认退出</button>",
+    ))
+}
+
+fn logout_result() -> Response {
+    html(
+        StatusCode::OK,
+        "已退出",
+        "<p>此浏览器的账号中心会话已结束。</p>",
+    )
+}
+
+pub async fn logout_confirm(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<LogoutForm>,
+) -> Reply {
+    let ix = interaction(
+        &app,
+        &headers,
+        &form.interaction,
+        &form.csrf_token,
+        "logout",
+    )
+    .await?;
+    let logout: Logout = params(&ix)?;
+    let sid = ix.session_id.ok_or_else(stale)?;
+    let raw = cookie(&headers, SSO);
+    let mut tx = app.db.begin().await?;
+    let sso: Option<Uuid> = if let Some(value) = &raw {
+        sqlx::query_scalar("select id from login_session where cookie_digest=$1")
+            .bind(sha256(value))
+            .fetch_optional(&mut *tx)
+            .await?
+    } else {
+        None
+    };
+    if raw.is_some() && sso != Some(sid) {
+        return Err(Failure::api(409, "SESSION_CHANGED"));
+    }
+    if !ix.consumed {
+        if sso != Some(sid) {
+            return Err(stale());
+        }
+        let session = lock_session(&mut tx, sid).await?;
+        // A concurrent successful logout may consume the form before this request locks the session.
+        let result = sqlx::query(
+            "update oidc_browser_interaction set consumed_at=clock_timestamp()
+            where interaction_digest=$1 and consumed_at is null and expires_at>clock_timestamp()",
+        )
+        .bind(sha256(&form.interaction))
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            let done: bool = sqlx::query_scalar("select exists(select 1 from oidc_browser_interaction
+                where interaction_digest=$1 and consumed_at is not null and expires_at>clock_timestamp())")
+                .bind(sha256(&form.interaction)).fetch_one(&mut *tx).await?;
+            if !done {
+                return Err(stale());
+            }
+        } else if let Some(session) = session {
+            revoke_sessions(&mut tx, session.account_id, Some(sid), None).await?;
+            let id = sid.to_string();
+            let mut audit =
+                Audit::new("logout", Some(session.account_id), Some(session.account_id));
+            audit.target = Some(("login_session", &id));
+            audit.insert(&mut tx).await?;
+        }
+    }
+    tx.commit().await?;
+    let mut response = logout_result();
+    if let (Some(client), Some(uri)) = (logout.client_id, logout.redirect_uri) {
+        let mut db = app.db.acquire().await?;
+        if valid_redirect(&mut db, &client, &uri, true).await? {
+            let pairs = logout.state.as_deref().map(|s| [("state", s)]);
+            response = redirect(
+                &uri,
+                pairs.as_ref().map_or(&[], |a| a.as_slice()),
+                StatusCode::SEE_OTHER,
+            )?;
+        }
+    }
+    let mut response = complete_form_navigation(&headers, response)?;
+    set_cookie(&mut response, SSO, "", 0);
+    Ok(response)
+}

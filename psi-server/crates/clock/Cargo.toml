@@ -1,0 +1,12 @@
+[package]
+name = "psi-clock"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["process"] }
+toml = "0.9"
+tracing = "0.1"

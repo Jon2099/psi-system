@@ -1,0 +1,8 @@
+[clock]
+clock_skew_tolerance = { warn_ms = 100, stop_ms = 1000 }
+sample_interval_ms = 2000
+stale_after_ms = 7000
+probe_timeout_ms = 1000
+database_rtt_limit_ms = 250
+reference_max_age_seconds = 3600
+recovery_samples = 3

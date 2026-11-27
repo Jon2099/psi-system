@@ -1,0 +1,13 @@
+[package]
+name = "account-storage"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+account-identity = { path = "../identity" }

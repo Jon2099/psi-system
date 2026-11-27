@@ -1,0 +1,81 @@
+// @env browser
+import type { Credential, Domain, Page } from './types'
+import { servicePaths } from './config'
+
+export class ApiError extends Error {
+  constructor(readonly status: number, readonly code?: string) {
+    super(`HTTP ${status}`)
+  }
+}
+
+export type Query = Record<string, string | undefined>
+export type Read = <T>(path: string, query?: Query) => Promise<T>
+export type ScopedRead = <T>(path: string, signal: AbortSignal, query?: Query) => Promise<T>
+export type Write = <T>(path: string, key: string, body: string, signal: AbortSignal) => Promise<T>
+export interface Mutation { key: string, body: string }
+
+export function message(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 401) return '会话已过期，请重新登录。'
+    if (error.status === 403) return '当前权限无法读取此范围。'
+    if (error.status === 404) return '记录不可见或不存在。'
+    if (error.status === 410) return '查询已过期，请重新读取第一页。'
+    if (error.code === 'VERSION_CONFLICT') return '单据版本已变化，请核对最新状态后再办理。'
+    if (error.code === 'COUNT_FROZEN') return '指定仓库的商品正在盘点，暂不能过账。'
+    if (error.code === 'IDEMPOTENCY_CONFLICT') return '该提交键已绑定其他内容，请先核对单据。'
+    if (error.status === 409) return '单据状态、剩余数量或追踪标识已变化，请重新核对。'
+    if (error.status === 400 || error.status === 422) return '单据内容未通过校验，请检查数量、日期和追踪标识。'
+  }
+  return '服务暂不可用，请重试。'
+}
+
+export async function request<T>(
+  domain: Domain,
+  credential: Credential,
+  path: string,
+  org: string | undefined,
+  signal: AbortSignal,
+  query?: Query,
+  mutation?: Mutation,
+): Promise<T> {
+  if (credential.expiresAt <= Date.now()) throw new ApiError(401)
+  const base = servicePaths[domain]
+  if (!base?.startsWith('/') || base.startsWith('//')) throw new Error('业务地址需要配置同源网关路径')
+  const url = new URL(`${base.replace(/\/$/, '')}/${path}`, location.origin)
+  if (url.origin !== location.origin) throw new Error('业务网关地址必须同源')
+  for (const [key, value] of Object.entries(query || {})) {
+    if (value) url.searchParams.set(key, value)
+  }
+  const response = await fetch(url, {
+    method: mutation ? 'POST' : 'GET',
+    body: mutation?.body,
+    headers: {
+      Authorization: `Bearer ${credential.accessToken}`,
+      ...(org ? { 'X-Org-Id': org } : {}),
+      ...(mutation ? { 'Content-Type': 'application/json', 'Idempotency-Key': mutation.key } : {}),
+    },
+    credentials: 'omit',
+    cache: 'no-store',
+    redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+  })
+  if (!response.ok) {
+    const body = await response.json().catch(() => null)
+    throw new ApiError(response.status, body?.code)
+  }
+  return response.json()
+}
+
+export async function allPages<T>(read: Read, path: string, query?: Query): Promise<T[]> {
+  const items: T[] = []
+  const visited = new Set<string>()
+  let cursor: string | undefined
+  do {
+    const page: Page<T> = await read<Page<T>>(path, { ...query, limit: '100', cursor })
+    items.push(...page.items)
+    cursor = page.next_cursor || undefined
+    if (cursor && visited.has(cursor)) throw new Error('服务返回了重复的分页游标')
+    if (cursor) visited.add(cursor)
+  } while (cursor)
+  return items
+}

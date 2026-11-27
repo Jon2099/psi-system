@@ -1,0 +1,28 @@
+[package]
+name = "psi-http"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+object_store.workspace = true
+psi-clock = { path = "../clock" }
+psi-observability = { path = "../observability" }
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+hmac = "0.12"
+psi-grpc = { path = "../grpc" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+sqlx.workspace = true
+uuid.workspace = true
+tracing = "0.1"
+psi-application = { path = "../application" }
+tokio.workspace = true
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

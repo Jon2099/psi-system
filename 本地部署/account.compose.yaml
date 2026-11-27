@@ -1,0 +1,84 @@
+services:
+  account:
+    image: psi-local-account
+    build:
+      context: ../account-server
+    user: "${PSI_RUN_USER}"
+    restart: unless-stopped
+    environment:
+      ACCOUNT_ISSUER: ${PSI_ACCOUNT_ISSUER:?run setup.py}
+      ACCOUNT_DATABASE_URL: postgres://psi_account_runtime:${PSI_RUNTIME_PASSWORD}@postgres:5432/psi_account
+      ACCOUNT_PROXY_TOKEN: ${PSI_ACCOUNT_PROXY_TOKEN}
+      ACCOUNT_DPOP_NONCE_KEY: ${PSI_ACCOUNT_DPOP_NONCE_KEY:-}
+      ACCOUNT_DPOP_PREVIOUS_NONCE_KEY: ${PSI_ACCOUNT_DPOP_PREVIOUS_NONCE_KEY:-}
+      ACCOUNT_AGENT_ADMISSION_KEYS_JSON: ${PSI_ACCOUNT_AGENT_ADMISSION_KEYS_JSON:-}
+      ACCOUNT_ALLOWED_ORIGINS: ${PSI_ACCOUNT_ALLOWED_ORIGINS:-}
+      ACCOUNT_HMAC_KEY: ${PSI_ACCOUNT_HMAC_KEY}
+      ACCOUNT_NAME_HMAC_KEY: ${PSI_ACCOUNT_NAME_HMAC_KEY}
+      ACCOUNT_RATE_HMAC_KEY: ${PSI_ACCOUNT_RATE_HMAC_KEY}
+      ACCOUNT_GRPC_BIND: 0.0.0.0:50051
+      ACCOUNT_MCP_BIND: 0.0.0.0:9443
+      ACCOUNT_MTLS_CA: /run/psi/workload-ca.crt
+      ACCOUNT_MTLS_CERT: /run/psi/workload-server.crt
+      ACCOUNT_MTLS_KEY: /run/psi/workload-server.key
+      ACCOUNT_NACOS_ADDR: nacos:8848
+      ACCOUNT_NACOS_NAMESPACE: dev
+      ACCOUNT_RUNTIME_CACHE: /var/lib/psi/runtime.toml
+      HOME: /var/lib/psi
+      ACCOUNT_SIGNING_KEY: /run/psi/signing-private.pem
+      ACCOUNT_PUBLIC_KEY: /run/psi/signing-public.pem
+    ports:
+      - "127.0.0.1:15051:50051"
+      - "127.0.0.1:19443:9443"
+    volumes:
+      - ./.local/keys:/run/psi:ro
+      - ./.local/runtime:/var/lib/psi
+    depends_on:
+      account-bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      PSI_ACCOUNT_HOST: ${PSI_ACCOUNT_HOST}
+      PSI_ACCOUNT_PROXY_TOKEN: ${PSI_ACCOUNT_PROXY_TOKEN}
+    ports:
+      - "${PSI_HTTPS_PORT}:443"
+    volumes:
+      - ./gateway:/etc/caddy:ro
+      - gatewaydata:/data
+    depends_on:
+      account:
+        condition: service_healthy
+
+  account-bootstrap:
+    image: psi-local-account
+    pull_policy: never
+    command: [ensure-initial-admin]
+    restart: "no"
+    environment:
+      ACCOUNT_INITIAL_ADMIN_PASSWORD: ${ACCOUNT_INITIAL_ADMIN_PASSWORD:-}
+      ACCOUNT_NAME_HMAC_KEY: ${PSI_ACCOUNT_NAME_HMAC_KEY}
+      ACCOUNT_MAINTENANCE_DATABASE_URL: postgres://psi_account_migrator:${PSI_MIGRATION_PASSWORD}@postgres:5432/psi_account
+    depends_on:
+      flyway:
+        condition: service_completed_successfully
+
+  account-maintenance:
+    image: psi-local-account
+    pull_policy: never
+    command: [maintain-loop]
+    restart: unless-stopped
+    environment:
+      ACCOUNT_MAINTENANCE_DATABASE_URL: postgres://psi_account_cleanup:${PSI_CLEANUP_PASSWORD}@postgres:5432/psi_account
+    depends_on:
+      account:
+        condition: service_healthy
+
+volumes:
+  gatewaydata:

@@ -1,0 +1,18 @@
+syntax = "proto3";
+package integration.v1;
+
+service EventInbox {
+  rpc Deliver(EventEnvelope) returns (DeliveryReceipt);
+}
+message EventEnvelope {
+  string event_id = 1;
+  string type = 2;
+  string producer = 3;
+  string org_id = 4;
+  string aggregate_id = 5;
+  int64 aggregate_version = 6;
+  string occurred_at = 7;
+  string correlation_id = 8;
+  bytes payload_json = 9;
+}
+message DeliveryReceipt { string event_id = 1; }

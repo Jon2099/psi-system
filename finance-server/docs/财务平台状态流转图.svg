@@ -1,0 +1,339 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="3680" viewBox="0 0 1320 3680" role="img" aria-labelledby="title desc">
+<title id="title">财务平台状态流转图</title>
+<desc id="desc">依项目设计展示往来项、资金指令、凭证、核销、冲销和对账，以及期初导入、账户与成员的正常及异常状态。</desc>
+<defs><marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#64818A"/></marker></defs>
+<rect width="100%" height="100%" fill="#FCFDFB"/>
+<rect x="0" y="0" width="1320" height="206" rx="0" fill="#163B41" stroke="none"/>
+<text x="52" y="69" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="48" font-weight="650" text-anchor="start" fill="#FFFFFF">财务平台状态流转图</text>
+<text x="54" y="113" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="22" font-weight="400" text-anchor="start" fill="#D8EAE6">进销存按实物过账建立往来项，财务按实收实付建立凭证，核销把同一本账里的借贷两端配对。</text>
+<text x="54" y="164" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="19" font-weight="650" text-anchor="start" fill="#A6DCCC">本期正式账套</text>
+<text x="196" y="164" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#FFFFFF">核实线下流水后记账</text>
+<text x="490" y="164" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="19" font-weight="650" text-anchor="start" fill="#A6DCCC">隔离测试账套</text>
+<text x="632" y="164" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#FFFFFF">占位支付同步成功</text>
+<text x="926" y="164" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="19" font-weight="650" text-anchor="start" fill="#A6DCCC">真实渠道阶段</text>
+<text x="1068" y="164" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="400" text-anchor="start" fill="#FFFFFF">按资金结果入账</text>
+<rect x="0" y="206" width="1320" height="66" rx="0" fill="#E6EFED" stroke="none"/>
+<rect x="0" y="206" width="9" height="66" rx="0" fill="#1B6E63" stroke="none"/>
+<text x="50" y="248" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="650" text-anchor="start" fill="#153F40">业务入口与结清路径</text>
+<text x="1268" y="247" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="end" fill="#3E5C60">沿任一入口读到右侧，往来项与凭证可以先后到达</text>
+<rect x="52" y="309" width="208" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="156.0" y="333" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">进销存过账</text>
+<text x="156.0" y="355" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">收货、发货、退货</text>
+<rect x="372" y="309" width="216" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="480.0" y="333" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">往来项</text>
+<text x="480.0" y="355" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">应收、应付或退货项</text>
+<rect x="731" y="309" width="216" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="839.0" y="333" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">往来项直接抵扣</text>
+<text x="839.0" y="355" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">退货项与原欠款配对</text>
+<polyline points="261,338.0 368,338.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="316.0" y="328.0" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="500" text-anchor="middle" fill="#48636D">逐行入账</text>
+<polyline points="589,338.0 727,338.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="659.5" y="328.0" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="500" text-anchor="middle" fill="#48636D">双方确认</text>
+<rect x="52" y="427" width="208" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="156.0" y="451" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">实际收付</text>
+<text x="156.0" y="473" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">线下流水或渠道结果</text>
+<rect x="372" y="427" width="216" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="480.0" y="451" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">资金凭证</text>
+<text x="480.0" y="473" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">按流水或操作号去重</text>
+<rect x="731" y="427" width="216" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="839.0" y="451" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">凭证核销往来项</text>
+<text x="839.0" y="473" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">按来源自动或人工分配</text>
+<polyline points="261,456.0 368,456.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="316.0" y="446.0" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="500" text-anchor="middle" fill="#48636D">核实后建证</text>
+<polyline points="589,456.0 727,456.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="659.5" y="446.0" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="500" text-anchor="middle" fill="#48636D">分配金额</text>
+<polyline points="533,367 533,391 839,391 839,423" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1047" y="371" width="221" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="1157.5" y="395" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">更新两端余额</text>
+<text x="1157.5" y="417" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">部分核销或结清</text>
+<polyline points="947,338 994,338 994,386 1043,386" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<polyline points="947,456 994,456 994,414 1043,414" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="52" y="533" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">销售退货</text>
+<text x="228" y="533" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">仍有应收可用退货贷项抵欠款。需还客户款时，核实线下退款或凭原成功收款发起原路退款。</text>
+<text x="52" y="568" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">采购退货</text>
+<text x="228" y="568" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">退货借项可抵未付应付。已付部分等供应商返款到账后核销。部分已付时可先抵欠款，再收差额。</text>
+<rect x="0" y="598" width="1320" height="66" rx="0" fill="#E6EFED" stroke="none"/>
+<rect x="0" y="598" width="9" height="66" rx="0" fill="#1B6E63" stroke="none"/>
+<text x="50" y="640" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="650" text-anchor="start" fill="#153F40">交易入账与跨服务回执</text>
+<text x="1268" y="639" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="end" fill="#3E5C60">进销存回执记录入账进度，财务收件箱记录事件处理进度</text>
+<text x="52" y="729" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">进销存回执</text>
+<rect x="252" y="693" width="190" height="58" rx="7" fill="#FFF3DA" stroke="#D7B574"/>
+<text x="347.0" y="717" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#70501B">待入账</text>
+<text x="347.0" y="739" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#70501B">pending</text>
+<rect x="680" y="693" width="206" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="783.0" y="717" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已入账</text>
+<text x="783.0" y="739" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">booked</text>
+<rect x="1062" y="693" width="206" height="58" rx="7" fill="#FCEBE5" stroke="#DDA592"/>
+<text x="1165.0" y="717" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#863F32">待复核</text>
+<text x="1165.0" y="739" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#863F32">needs_review</text>
+<polyline points="443,722.0 676,722.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<polyline points="530,722 530,766 1165,766 1165,754" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="792" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">财务按行回送分录 ID 或拒账原因。进销存凭业务回执更新入账进度。</text>
+<text x="52" y="846" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">财务收件箱</text>
+<rect x="252" y="810" width="190" height="58" rx="7" fill="#FFF3DA" stroke="#D7B574"/>
+<text x="347.0" y="834" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#70501B">待处理</text>
+<text x="347.0" y="856" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#70501B">pending</text>
+<rect x="680" y="810" width="206" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="783.0" y="834" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已应用</text>
+<text x="783.0" y="856" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">applied</text>
+<rect x="1062" y="810" width="206" height="58" rx="7" fill="#FCEBE5" stroke="#DDA592"/>
+<text x="1165.0" y="834" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#863F32">业务拒绝</text>
+<text x="1165.0" y="856" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#863F32">rejected</text>
+<polyline points="443,839.0 676,839.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<polyline points="530,839 530,883 1165,883 1165,871" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="909" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">采购收货记应付，销售发货记应收，退货形成反方向往来项。内部仓库调拨跳过往来入账。</text>
+<text x="52" y="935" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">拒绝或重试</text>
+<text x="228" y="935" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">缺少原行、事件乱序或暂时故障 → 留在 pending 退避重试。重复事件按原 ID 和内容核对。</text>
+<text x="52" y="970" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">投递与死信</text>
+<text x="228" y="970" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">收件重试耗尽 → dead。发件待投递 → 对端确认或转死信。修复后沿用原事件 ID 重放，重复送达只应用一次。</text>
+<rect x="0" y="999" width="1320" height="66" rx="0" fill="#E6EFED" stroke="none"/>
+<rect x="0" y="999" width="9" height="66" rx="0" fill="#1B6E63" stroke="none"/>
+<text x="50" y="1041" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="650" text-anchor="start" fill="#153F40">资金指令与来源额度</text>
+<text x="1268" y="1040" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="end" fill="#3E5C60">收款 collection　／　付款 payout　／　客户原路退款 refund</text>
+<rect x="52.0" y="1104" width="190" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="147.0" y="1128" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">草稿</text>
+<text x="147.0" y="1150" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">draft</text>
+<rect x="394.0" y="1104" width="190" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="489.0" y="1128" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已授权</text>
+<text x="489.0" y="1150" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">approved</text>
+<polyline points="243.0,1133.0 390.0,1133.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="736.0" y="1104" width="190" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="831.0" y="1128" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">执行中</text>
+<text x="831.0" y="1150" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">processing</text>
+<polyline points="585.0,1133.0 732.0,1133.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1078.0" y="1104" width="190" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="1173.0" y="1128" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">确认成功</text>
+<text x="1173.0" y="1150" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">succeeded</text>
+<polyline points="927.0,1133.0 1074.0,1133.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="52" y="1194" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="16" font-weight="400" text-anchor="start" fill="#516D77">收款、付款、退款均由另一人审批。批准时按行占额并写入待发命令。隔离测试账套走同步模拟成功，同一指令只记一次测试凭证。</text>
+<text x="52" y="1260" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">审批驳回</text>
+<rect x="252.0" y="1224" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="1248" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">草稿</text>
+<text x="354.5" y="1270" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">draft</text>
+<rect x="1063.0" y="1224" width="205" height="58" rx="7" fill="#FCEBE5" stroke="#DDA592"/>
+<text x="1165.5" y="1248" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#863F32">已驳回</text>
+<text x="1165.5" y="1270" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#863F32">rejected</text>
+<polyline points="458.0,1253.0 1059.0,1253.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="1310" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">驳回保留申请明细。余额不足、来源冻结或付款账户版本冲突返回 409，指令仍是草稿。</text>
+<text x="52" y="1375" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">渠道未决</text>
+<rect x="252.0" y="1339" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="1363" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">已授权或执行中</text>
+<text x="354.5" y="1385" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">已发送，未获确证</text>
+<rect x="657.5" y="1339" width="205" height="58" rx="7" fill="#FFF3DA" stroke="#D7B574"/>
+<text x="760.0" y="1363" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#70501B">结果未知</text>
+<text x="760.0" y="1385" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#70501B">unknown</text>
+<polyline points="458.0,1368.0 653.5,1368.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1063.0" y="1339" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="1165.5" y="1363" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">查明确切结果</text>
+<text x="1165.5" y="1385" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">succeeded / failed</text>
+<polyline points="863.5,1368.0 1059.0,1368.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="1425" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">超时用原指令号查单，必要时同键补投。结果仍未知时保留占用，暂缓建证。</text>
+<text x="52" y="1490" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">确认失败</text>
+<rect x="252.0" y="1454" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="1478" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">执行中或结果未知</text>
+<text x="354.5" y="1500" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">processing / unknown</text>
+<rect x="1063.0" y="1454" width="205" height="58" rx="7" fill="#FCEBE5" stroke="#DDA592"/>
+<text x="1165.5" y="1478" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#863F32">已失败</text>
+<text x="1165.5" y="1500" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#863F32">failed</text>
+<polyline points="458.0,1483.0 1059.0,1483.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="1540" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">释放本次占用。重新付款或退款须用新指令重新授权。重新付款用 retry_of 关联失败原单。</text>
+<text x="52" y="1605" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">逐行额度占用</text>
+<rect x="252.0" y="1569" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="1593" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">已申请</text>
+<text x="354.5" y="1615" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">requested</text>
+<rect x="657.5" y="1569" width="205" height="58" rx="7" fill="#FFF3DA" stroke="#D7B574"/>
+<text x="760.0" y="1593" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#70501B">已占用</text>
+<text x="760.0" y="1615" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#70501B">held</text>
+<polyline points="458.0,1598.0 653.5,1598.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1063.0" y="1569" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="1165.5" y="1593" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已消费</text>
+<text x="1165.5" y="1615" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">consumed</text>
+<polyline points="863.5,1598.0 1059.0,1598.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="1655" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">申请和驳回均未占款。成功时同步建凭证、消费占用并按原明细核销。明确失败则 held → released。</text>
+<text x="52" y="1693" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">来源额度</text>
+<text x="228" y="1693" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">付款、退款明细须覆盖全额。客户预收允许无来源或只分配部分，余款留在凭证上待核销。</text>
+<text x="52" y="1728" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">退款额度</text>
+<text x="228" y="1728" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">每次退款同时受退货贷项可分配额和原收款渠道可退额约束。分次退款逐笔审批、逐笔建证。</text>
+<text x="52" y="1763" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">支付结果核对</text>
+<text x="228" y="1763" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">金额、币种、交易对象或关联号不符 → 登记对账差异并暂停自动建证和核销。</text>
+<text x="52" y="1798" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">执行前账户失效</text>
+<text x="228" y="1798" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">供应商、收款账户被停用或合作关系解除 → 未执行的付款指令转人工复核。</text>
+<rect x="0" y="1828" width="1320" height="66" rx="0" fill="#E6EFED" stroke="none"/>
+<rect x="0" y="1828" width="9" height="66" rx="0" fill="#1B6E63" stroke="none"/>
+<text x="50" y="1870" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="650" text-anchor="start" fill="#153F40">核销、反核销与业务冲销</text>
+<text x="1268" y="1869" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="end" fill="#3E5C60">余额描述从金额计算，资金占用与整行冻结分别跟踪</text>
+<text x="52" y="1963" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">往来项与凭证</text>
+<rect x="252.0" y="1927" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="1951" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">未核销</text>
+<text x="354.5" y="1973" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">已核销额为零</text>
+<rect x="657.5" y="1927" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="760.0" y="1951" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">部分核销</text>
+<text x="760.0" y="1973" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">已核销额介于零与原额之间</text>
+<polyline points="458.0,1956.0 653.5,1956.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1063.0" y="1927" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="1165.5" y="1951" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已结清</text>
+<text x="1165.5" y="1973" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">未核销额为零</text>
+<polyline points="863.5,1956.0 1059.0,1956.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="2013" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">可一次全额结清，也可分次、一款多单或多款一单。客户预收可先挂账，等往来项入账后再配对；供应商预付款走线下凭证。</text>
+<text x="52" y="2053" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">可分配余额</text>
+<text x="228" y="2053" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">未核销额 = 原额 − 累计已核销额。可分配额 = 未核销额 − 在途占用。仅占用额度时，账龄仍按未核销额计算。</text>
+<text x="52" y="2089" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">提交核销</text>
+<text x="228" y="2089" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">同企业、往来单位、账簿及币种，借贷相反，行有效且未冻结。预览只试算，版本冲突或余额不足则整批回滚。</text>
+<text x="52" y="2166" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">指定配对反核销</text>
+<rect x="252.0" y="2130" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="2154" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">选原核销记录</text>
+<text x="354.5" y="2176" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">allocation_id</text>
+<rect x="657.5" y="2130" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="760.0" y="2154" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">全额冲回该配对</text>
+<text x="760.0" y="2176" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">追加反向记录</text>
+<polyline points="458.0,2159.0 653.5,2159.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1063.0" y="2130" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="1165.5" y="2154" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">重新计算两端</text>
+<text x="1165.5" y="2176" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">可回到部分或未核销</text>
+<polyline points="863.5,2159.0 1059.0,2159.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="2216" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">原配对只能冲回一次。要改其中一部分，先撤销整笔配对，再重新分配。资金凭证原额和其他配对保留。</text>
+<text x="52" y="2281" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">进销存业务冲销</text>
+<rect x="252.0" y="2245" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="2269" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">原行预检</text>
+<text x="354.5" y="2291" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">检查已核销额及在途占用</text>
+<rect x="657.5" y="2245" width="205" height="58" rx="7" fill="#FFF3DA" stroke="#D7B574"/>
+<text x="760.0" y="2269" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#70501B">整行冻结</text>
+<text x="760.0" y="2291" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#70501B">held</text>
+<polyline points="458.0,2274.0 653.5,2274.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1063.0" y="2245" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="1165.5" y="2269" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">冻结已消费</text>
+<text x="1165.5" y="2291" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">consumed</text>
+<polyline points="863.5,2274.0 1059.0,2274.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="2331" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">有核销先反核销，有在途指令先查清结果。预检通过后阻止新核销和占款，反向过账到达后生成反向往来项并核销原行。</text>
+<text x="52" y="2373" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">取消或超时</text>
+<text x="228" y="2373" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">确认更正单未提交后，冻结由 held → released。请求超时先反查进销存最终状态，期间保持冻结。</text>
+<rect x="0" y="2403" width="1320" height="66" rx="0" fill="#E6EFED" stroke="none"/>
+<rect x="0" y="2403" width="9" height="66" rx="0" fill="#1B6E63" stroke="none"/>
+<text x="50" y="2445" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="650" text-anchor="start" fill="#153F40">对账差异</text>
+<text x="1268" y="2444" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="end" fill="#3E5C60">核对来源过账行、支付或退款结果、资金凭证与银行流水</text>
+<text x="52" y="2538" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">差异处置</text>
+<rect x="252.0" y="2502" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="2526" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">逐笔勾稽</text>
+<text x="354.5" y="2548" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">对平即完成</text>
+<rect x="657.5" y="2502" width="205" height="58" rx="7" fill="#FFF3DA" stroke="#D7B574"/>
+<text x="760.0" y="2526" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#70501B">发现差额或缺项</text>
+<text x="760.0" y="2548" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#70501B">open</text>
+<polyline points="458.0,2531.0 653.5,2531.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1063.0" y="2502" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="1165.5" y="2526" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已解决</text>
+<text x="1165.5" y="2548" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">resolved</text>
+<polyline points="863.5,2531.0 1059.0,2531.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="2588" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">对账岗凭账单、流水和处置依据关闭差异。手续费单列，按净结算额对银行到账，客户与供应商按本金核销。</text>
+<rect x="0" y="2621" width="1320" height="66" rx="0" fill="#E6EFED" stroke="none"/>
+<rect x="0" y="2621" width="9" height="66" rx="0" fill="#1B6E63" stroke="none"/>
+<text x="50" y="2663" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="650" text-anchor="start" fill="#153F40">期初建账与迁移</text>
+<text x="1268" y="2662" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="end" fill="#3E5C60">应收、应付按批次过账，银行及现金按账户建立期初基线</text>
+<text x="52" y="2756" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">往来期初批次</text>
+<rect x="252.0" y="2720" width="164" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="334.0" y="2744" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">草稿</text>
+<text x="334.0" y="2766" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">draft</text>
+<rect x="465.0" y="2720" width="164" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="547.0" y="2744" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">校验中</text>
+<text x="547.0" y="2766" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">validating</text>
+<polyline points="417.0,2749.0 461.0,2749.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="678.0" y="2720" width="164" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="760.0" y="2744" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">校验通过</text>
+<text x="760.0" y="2766" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">validated</text>
+<polyline points="630.0,2749.0 674.0,2749.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="891.0" y="2720" width="164" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="973.0" y="2744" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">已审批</text>
+<text x="973.0" y="2766" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">approved</text>
+<polyline points="843.0,2749.0 887.0,2749.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1104.0" y="2720" width="164" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="1186.0" y="2744" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已过账</text>
+<text x="1186.0" y="2766" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">posted</text>
+<polyline points="1056.0,2749.0 1100.0,2749.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="2806" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">校验有错 → failed。过账前可取消 → cancelled。修正文件后另建批次，由另一人审批，通过后整批过账。</text>
+<text x="52" y="2847" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="650" text-anchor="start" fill="#245F59">过账后纠错</text>
+<text x="228" y="2847" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="start" fill="#263F49">posted → reversed，保留反向分录后可重导。同一企业、同一类型同时只允许一批已过账。</text>
+<text x="52" y="2923" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">期初导入行</text>
+<rect x="252.0" y="2887" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="2911" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">待校验</text>
+<text x="354.5" y="2933" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">pending</text>
+<rect x="657.5" y="2887" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="760.0" y="2911" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">有效</text>
+<text x="760.0" y="2933" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">valid</text>
+<polyline points="458.0,2916.0 653.5,2916.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1063.0" y="2887" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="1165.5" y="2911" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已入账</text>
+<text x="1165.5" y="2933" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">posted</text>
+<polyline points="863.5,2916.0 1059.0,2916.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="2973" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">错误行由 pending → invalid，按行号返回原因，整批停止入账。有效行随批次过账生成期初往来项。</text>
+<text x="52" y="3038" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">账户期初余额</text>
+<rect x="252.0" y="3002" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="3026" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">草稿</text>
+<text x="354.5" y="3048" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">draft</text>
+<rect x="522.3333333333333" y="3002" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="624.8333333333333" y="3026" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">已审批</text>
+<text x="624.8333333333333" y="3048" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">approved</text>
+<polyline points="458.0,3031.0 518.3333333333333,3031.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="792.6666666666666" y="3002" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="895.1666666666666" y="3026" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已入账</text>
+<text x="895.1666666666666" y="3048" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">posted</text>
+<polyline points="728.3333333333333,3031.0 788.6666666666666,3031.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1063.0" y="3002" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="1165.5" y="3026" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">已冲销</text>
+<text x="1165.5" y="3048" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">reversed</text>
+<polyline points="998.6666666666666,3031.0 1059.0,3031.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="3088" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">按账户与业务日建立唯一有效基线。更正先冲销，再录入新基线。</text>
+<rect x="0" y="3120" width="1320" height="66" rx="0" fill="#E6EFED" stroke="none"/>
+<rect x="0" y="3120" width="9" height="66" rx="0" fill="#1B6E63" stroke="none"/>
+<text x="50" y="3162" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="28" font-weight="650" text-anchor="start" fill="#153F40">账户与财务成员</text>
+<text x="1268" y="3161" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" font-weight="400" text-anchor="end" fill="#3E5C60">付款审批时复核收款方归属、核验状态及账户版本</text>
+<text x="52" y="3254" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">公司银行／现金</text>
+<rect x="252.0" y="3218" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="354.5" y="3242" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">启用</text>
+<text x="354.5" y="3264" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">active</text>
+<rect x="1063.0" y="3218" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="1165.5" y="3242" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">已关闭</text>
+<text x="1165.5" y="3264" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">closed</text>
+<polyline points="458.0,3247.0 1059.0,3247.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="3304" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">关闭后停止登记新资金凭证，原流水和凭证仍归属该账户。</text>
+<text x="52" y="3369" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">往来单位收款账户</text>
+<rect x="252.0" y="3333" width="205" height="58" rx="7" fill="#FFF3DA" stroke="#D7B574"/>
+<text x="354.5" y="3357" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#70501B">待核验</text>
+<text x="354.5" y="3379" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#70501B">pending</text>
+<rect x="657.5" y="3333" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="760.0" y="3357" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已核验</text>
+<text x="760.0" y="3379" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">verified</text>
+<polyline points="458.0,3362.0 653.5,3362.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1063.0" y="3333" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="1165.5" y="3357" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">已停用</text>
+<text x="1165.5" y="3379" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">disabled</text>
+<polyline points="863.5,3362.0 1059.0,3362.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="3419" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">核实开户证明、授权书或对公验证后可用于付款。更换或停用须走账户变更审批。</text>
+<text x="52" y="3484" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">收款账户变更单</text>
+<rect x="252.0" y="3448" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="354.5" y="3472" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">草稿</text>
+<text x="354.5" y="3494" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">draft</text>
+<rect x="522.3333333333333" y="3448" width="205" height="58" rx="7" fill="#FFF3DA" stroke="#D7B574"/>
+<text x="624.8333333333333" y="3472" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#70501B">待复核</text>
+<text x="624.8333333333333" y="3494" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#70501B">pending</text>
+<polyline points="458.0,3477.0 518.3333333333333,3477.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="792.6666666666666" y="3448" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="895.1666666666666" y="3472" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">已批准</text>
+<text x="895.1666666666666" y="3494" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">approved</text>
+<polyline points="728.3333333333333,3477.0 788.6666666666666,3477.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="1063.0" y="3448" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="1165.5" y="3472" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已生效</text>
+<text x="1165.5" y="3494" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">applied</text>
+<polyline points="998.6666666666666,3477.0 1059.0,3477.0" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="252" y="3534" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">复核驳回由 pending → rejected。已生效的变更通过新变更单更正。</text>
+<text x="52" y="3599" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="21" font-weight="600" text-anchor="start" fill="#204E51">财务成员</text>
+<rect x="252" y="3563" width="205" height="58" rx="7" fill="#E4F4ED" stroke="#96C7B5"/>
+<text x="354.5" y="3587" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#165D4C">已启用</text>
+<text x="354.5" y="3609" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#165D4C">enabled = true</text>
+<rect x="1063" y="3563" width="205" height="58" rx="7" fill="#F1F5F6" stroke="#B5C6CB"/>
+<text x="1165.5" y="3587" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="20" font-weight="600" text-anchor="middle" fill="#243F4C">已停用</text>
+<text x="1165.5" y="3609" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="400" text-anchor="middle" fill="#243F4C">enabled = false</text>
+<polyline points="458,3581 1059,3581" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<polyline points="1062,3610 461,3610" fill="none" stroke="#64818A" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arr)"/>
+<text x="756" y="3574" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="500" text-anchor="middle" fill="#48636D">管理员停用</text>
+<text x="756" y="3604" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="15" font-weight="500" text-anchor="middle" fill="#48636D">保有岗位，可重新启用</text>
+<text x="252" y="3649" font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" font-weight="400" text-anchor="start" fill="#435D67">停用保留岗位及历史，岗位变更和启停均须保留至少一名启用中的管理员。</text>
+</svg>

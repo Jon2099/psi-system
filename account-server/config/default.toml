@@ -1,0 +1,7 @@
+schema_version = 1
+revision = 1
+login_window_secs = 300
+login_source = 120
+login_source_name = 10
+login_name = 60
+rate_lock_timeout_ms = 1000

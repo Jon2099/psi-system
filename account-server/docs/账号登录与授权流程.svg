@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="2802" viewBox="0 0 600 2802" style="max-width:100%;height:auto" role="img" aria-labelledby="title desc">
+<title id="title">账号登录与授权流程</title>
+<desc id="desc">从上到下阅读。账号中心复用会话或验证口令，按需请求用户同意，签发一次性授权码。应用换取令牌，业务服务校验权限。末尾分别展示续期和退出。</desc>
+<defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#548079"/></marker></defs>
+<rect width="100%" height="100%" fill="#F6F9F8"/>
+<g font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<text x="26" y="48" font-size="31" fill="#162F40" font-weight="700">账号登录与授权流程</text>
+<text x="26" y="78" font-size="16" fill="#405B69" font-weight="400">以统一 Web 工作台访问财务 API 为例。框首标明执行方。</text>
+<text x="26" y="121" font-size="22" fill="#136A63" font-weight="700">一　登录与取得授权码</text>
+<rect x="26" y="135" width="548" height="140" rx="10" fill="#FFFFFF" stroke="#B9CBCB"/>
+<text x="41" y="158" font-size="14" fill="#136A63" font-weight="650">浏览器 · 统一 Web 工作台（psi-web）</text>
+<text x="41" y="182" font-size="19" fill="#162F40" font-weight="650">发起登录，跳转到账号站点</text>
+<text x="41" y="207" font-size="16" fill="#233D49" font-weight="400">工作台生成 state、nonce 和 PKCE 验证串，保留原验证串。</text>
+<text x="41" y="230" font-size="16" fill="#233D49" font-weight="400">跳转至账号站点 GET /oauth/authorize，携带 S256 challenge、</text>
+<text x="41" y="253" font-size="16" fill="#233D49" font-weight="400">客户端标识、回调地址和目标资源。浏览器自动附上账号域 Cookie。</text>
+<path d="M300 275 v22" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="26" y="301" width="548" height="159" rx="10" fill="#EBF6F2" stroke="#92BAB0"/>
+<text x="41" y="324" font-size="14" fill="#136A63" font-weight="650">账号服务 · account-server</text>
+<text x="41" y="348" font-size="19" fill="#162F40" font-weight="650">校验请求，决定是否需要登录</text>
+<text x="41" y="373" font-size="16" fill="#233D49" font-weight="400">校验客户端、精确回调地址、受众和范围。用 Cookie 摘要查账号主库，</text>
+<text x="41" y="396" font-size="16" fill="#233D49" font-weight="400">检查账号与会话。prompt=login 或超过 max_age 时须重新认证。</text>
+<text x="41" y="419" font-size="14" fill="#794825" font-weight="400">回调地址未登记 → 在账号站点结束。prompt=none 需要交互 → 返回对应错误：</text>
+<text x="41" y="440" font-size="14" fill="#794825" font-weight="400">login_required / consent_required / interaction_required。</text>
+<path d="M300 460 V471 H158 V484" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M300 460 V471 H442 V484" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="26" y="487" width="264" height="140" rx="10" fill="#EBF6F2" stroke="#92BAB0"/>
+<text x="41" y="510" font-size="14" fill="#136A63" font-weight="650">账号服务 · account-server</text>
+<text x="41" y="534" font-size="19" fill="#162F40" font-weight="650">会话可复用</text>
+<text x="41" y="559" font-size="16" fill="#233D49" font-weight="400">账号服务沿用 sid、认证时刻</text>
+<text x="41" y="582" font-size="16" fill="#233D49" font-weight="400">和原到期时间，继续处理授权。</text>
+<text x="41" y="605" font-size="16" fill="#233D49" font-weight="400">会话默认有效 8 小时。</text>
+<rect x="310" y="487" width="264" height="207" rx="10" fill="#EBF6F2" stroke="#92BAB0"/>
+<text x="325" y="510" font-size="14" fill="#136A63" font-weight="650">浏览器账号页 → 账号服务</text>
+<text x="325" y="534" font-size="19" fill="#162F40" font-weight="650">首次登录或重新认证</text>
+<text x="325" y="559" font-size="16" fill="#233D49" font-weight="400">用户在账号页输入口令，</text>
+<text x="325" y="582" font-size="16" fill="#233D49" font-weight="400">表单 POST /session/login。</text>
+<text x="325" y="605" font-size="16" fill="#233D49" font-weight="400">服务校验交互凭证及 CSRF，</text>
+<text x="325" y="628" font-size="16" fill="#233D49" font-weight="400">主库限流后验密、建会话。</text>
+<text x="325" y="651" font-size="16" fill="#233D49" font-weight="400">提交后浏览器保存 Cookie。</text>
+<text x="325" y="674" font-size="14" fill="#794825" font-weight="400">超限 → 429；计数不可用 → 503。</text>
+<path d="M158 627 V717 H300" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M442 694 V717 H300" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M300 717 v22" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="26" y="743" width="548" height="117" rx="10" fill="#EBF6F2" stroke="#92BAB0"/>
+<text x="41" y="766" font-size="14" fill="#136A63" font-weight="650">账号服务 · account-server</text>
+<text x="41" y="790" font-size="19" fill="#162F40" font-weight="650">判断本次授权是否需要用户确认</text>
+<text x="41" y="815" font-size="16" fill="#233D49" font-weight="400">账号服务根据客户端、目标 API 和申请范围决定是否展示确认页。</text>
+<text x="41" y="838" font-size="16" fill="#233D49" font-weight="400">经营对话场景还需核对用户确认的企业与只读范围。</text>
+<path d="M300 860 V871 H158 V884" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M300 860 V871 H442 V884" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="26" y="887" width="264" height="94" rx="10" fill="#EBF6F2" stroke="#92BAB0"/>
+<text x="41" y="910" font-size="14" fill="#136A63" font-weight="650">账号服务 · account-server</text>
+<text x="41" y="934" font-size="19" fill="#162F40" font-weight="650">已满足授权条件</text>
+<text x="41" y="959" font-size="16" fill="#233D49" font-weight="400">账号服务直接进入发码步骤。</text>
+<rect x="310" y="887" width="264" height="161" rx="10" fill="#EBF6F2" stroke="#92BAB0"/>
+<text x="325" y="910" font-size="14" fill="#136A63" font-weight="650">浏览器账号页 → 账号服务</text>
+<text x="325" y="934" font-size="19" fill="#162F40" font-weight="650">需要用户批准</text>
+<text x="325" y="959" font-size="16" fill="#233D49" font-weight="400">用户在账号页选择同意或拒绝。</text>
+<text x="325" y="982" font-size="16" fill="#233D49" font-weight="400">POST /session/authorize。</text>
+<text x="325" y="1005" font-size="16" fill="#233D49" font-weight="400">账号服务复核会话与交互绑定。</text>
+<text x="325" y="1028" font-size="14" fill="#794825" font-weight="400">拒绝 → access_denied 与 state。</text>
+<path d="M158 981 V1071 H300" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M442 1048 V1071 H300" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M300 1071 v22" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="26" y="1097" width="548" height="140" rx="10" fill="#EBF6F2" stroke="#92BAB0"/>
+<text x="41" y="1120" font-size="14" fill="#136A63" font-weight="650">账号服务 → 浏览器 · 工作台回调页</text>
+<text x="41" y="1144" font-size="19" fill="#162F40" font-weight="650">签发一次性授权码，跳回工作台</text>
+<text x="41" y="1169" font-size="16" fill="#233D49" font-weight="400">账号服务在主库写入本次 oauth_grant 和授权码。即使复用同一会话，</text>
+<text x="41" y="1192" font-size="16" fill="#233D49" font-weight="400">每次请求也分别建授权。事务提交后返回重定向，浏览器按登记的回调</text>
+<text x="41" y="1215" font-size="16" fill="#233D49" font-weight="400">地址打开工作台回调页，携带 code 和原 state。</text>
+<path d="M300 1237 v22" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="26" y="1280" font-size="22" fill="#136A63" font-weight="700">二　用授权码换 token</text>
+<rect x="26" y="1294" width="548" height="161" rx="10" fill="#FFFFFF" stroke="#B9CBCB"/>
+<text x="41" y="1317" font-size="14" fill="#136A63" font-weight="650">浏览器 · 统一 Web 工作台（psi-web） → 账号服务</text>
+<text x="41" y="1341" font-size="19" fill="#162F40" font-weight="650">校验回调并发起换票</text>
+<text x="41" y="1366" font-size="16" fill="#233D49" font-weight="400">工作台比对 state。匹配后，向账号服务 POST /oauth/token，</text>
+<text x="41" y="1389" font-size="16" fill="#233D49" font-weight="400">提交 code、原 code_verifier、client_id 和原 redirect_uri。</text>
+<text x="41" y="1412" font-size="16" fill="#233D49" font-weight="400">项目 Web 是公开客户端，在浏览器中发起此 HTTPS 请求。</text>
+<text x="41" y="1435" font-size="14" fill="#794825" font-weight="400">state 不匹配 → 前端终止登录。</text>
+<path d="M300 1455 v22" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="26" y="1481" width="548" height="163" rx="10" fill="#EBF6F2" stroke="#92BAB0"/>
+<text x="41" y="1504" font-size="14" fill="#136A63" font-weight="650">账号服务 · account-server</text>
+<text x="41" y="1528" font-size="19" fill="#162F40" font-weight="650">消费授权码并签发令牌</text>
+<text x="41" y="1553" font-size="16" fill="#233D49" font-weight="400">账号服务校验 PKCE、客户端和回调地址，复核账号、会话及授权。</text>
+<text x="41" y="1576" font-size="16" fill="#233D49" font-weight="400">在账号主库事务中消费授权码；并发兑换同一码最多成功一次。</text>
+<text x="41" y="1599" font-size="16" fill="#233D49" font-weight="400">通过 HTTPS 响应将 ID Token、Access Token 返回工作台。</text>
+<text x="41" y="1622" font-size="16" fill="#233D49" font-weight="400">客户端允许刷新且获准 offline_access 时，一并返回 Refresh Token。</text>
+<path d="M300 1644 v22" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="26" y="1670" width="548" height="140" rx="10" fill="#FFFFFF" stroke="#B9CBCB"/>
+<text x="41" y="1693" font-size="14" fill="#136A63" font-weight="650">浏览器 · 统一 Web 工作台（psi-web） → 财务服务</text>
+<text x="41" y="1717" font-size="19" fill="#162F40" font-weight="650">确认登录身份，发起财务请求</text>
+<text x="41" y="1742" font-size="16" fill="#233D49" font-weight="400">前端校验 ID Token 的签名、iss、aud、exp 和 nonce。</text>
+<text x="41" y="1765" font-size="16" fill="#233D49" font-weight="400">令牌保存在浏览器内存。请求财务 API 时，携带选中的企业 ID，</text>
+<text x="41" y="1788" font-size="16" fill="#233D49" font-weight="400">将 finance-api 的访问令牌放入 Authorization 请求头。</text>
+<path d="M300 1810 v22" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="26" y="1853" font-size="22" fill="#136A63" font-weight="700">三　核验令牌与财务权限</text>
+<rect x="26" y="1867" width="548" height="117" rx="10" fill="#FFFFFF" stroke="#B9CBCB"/>
+<text x="41" y="1890" font-size="14" fill="#136A63" font-weight="650">财务服务 · finance-server</text>
+<text x="41" y="1914" font-size="19" fill="#162F40" font-weight="650">验证这枚令牌能否用于财务 API</text>
+<text x="41" y="1939" font-size="16" fill="#233D49" font-weight="400">用账号服务的公钥验签，检查令牌类型、签发方、受众与到期时间。</text>
+<text x="41" y="1962" font-size="16" fill="#233D49" font-weight="400">访问令牌最长有效 300 秒，同时受会话及适用授权的到期时间限制。</text>
+<path d="M300 1984 V1995 H158 V2008" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M300 1984 V1995 H442 V2008" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="26" y="2011" width="264" height="117" rx="10" fill="#FFFFFF" stroke="#B9CBCB"/>
+<text x="41" y="2034" font-size="14" fill="#136A63" font-weight="650">财务服务 · finance-server</text>
+<text x="41" y="2058" font-size="19" fill="#162F40" font-weight="650">普通入口</text>
+<text x="41" y="2083" font-size="16" fill="#233D49" font-weight="400">财务服务在本地完成验签，</text>
+<text x="41" y="2106" font-size="16" fill="#233D49" font-weight="400">随后检查财务权限。</text>
+<rect x="310" y="2011" width="264" height="184" rx="10" fill="#EBF6F2" stroke="#92BAB0"/>
+<text x="325" y="2034" font-size="14" fill="#136A63" font-weight="650">财务服务 → 账号服务</text>
+<text x="325" y="2058" font-size="19" fill="#162F40" font-weight="650">要求实时判活的入口</text>
+<text x="325" y="2083" font-size="16" fill="#233D49" font-weight="400">财务服务经 mTLS 调用</text>
+<text x="325" y="2106" font-size="16" fill="#233D49" font-weight="400">TokenService/Introspect。</text>
+<text x="325" y="2129" font-size="16" fill="#233D49" font-weight="400">账号服务查账号主库，向财务</text>
+<text x="325" y="2152" font-size="16" fill="#233D49" font-weight="400">服务返回当前有效状态。</text>
+<text x="325" y="2175" font-size="14" fill="#794825" font-weight="400">判活服务不可用 → 503。</text>
+<path d="M158 2128 V2218 H300" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M442 2195 V2218 H300" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M300 2218 v22" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="26" y="2244" width="548" height="138" rx="10" fill="#FFFFFF" stroke="#B9CBCB"/>
+<text x="41" y="2267" font-size="14" fill="#136A63" font-weight="650">财务服务 · finance-server</text>
+<text x="41" y="2291" font-size="19" fill="#162F40" font-weight="650">决定是否允许本次财务操作</text>
+<text x="41" y="2316" font-size="16" fill="#233D49" font-weight="400">财务服务在财务库核对所选企业的成员状态、岗位及单据权限。</text>
+<text x="41" y="2339" font-size="16" fill="#233D49" font-weight="400">例如审批付款还要检查审批权与制单人身份，再向工作台返回结果。</text>
+<text x="41" y="2362" font-size="14" fill="#794825" font-weight="400">身份有效但缺少操作权限 → 403。</text>
+<path d="M300 2382 v22" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="26" y="2425" font-size="22" fill="#136A63" font-weight="700">四　续期与退出</text>
+<path d="M300 2440 V2451 H158 V2464" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M300 2440 V2451 H442 V2464" fill="none" stroke="#548079" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="26" y="2467" width="264" height="228" rx="10" fill="#FFFFFF" stroke="#B9CBCB"/>
+<text x="41" y="2490" font-size="14" fill="#136A63" font-weight="650">工作台 → 账号服务</text>
+<text x="41" y="2514" font-size="19" fill="#162F40" font-weight="650">访问令牌续期</text>
+<text x="41" y="2539" font-size="16" fill="#233D49" font-weight="400">前端提交刷新令牌至</text>
+<text x="41" y="2562" font-size="16" fill="#233D49" font-weight="400">账号服务 POST /oauth/token。</text>
+<text x="41" y="2585" font-size="16" fill="#233D49" font-weight="400">账号服务复核授权并在主库</text>
+<text x="41" y="2608" font-size="16" fill="#233D49" font-weight="400">轮换刷新令牌，发新访问令牌。</text>
+<text x="41" y="2631" font-size="16" fill="#233D49" font-weight="400">前端替换内存中的令牌。</text>
+<text x="41" y="2654" font-size="14" fill="#794825" font-weight="400">沿用原受众及会话到期时间。</text>
+<text x="41" y="2675" font-size="14" fill="#794825" font-weight="400">旧刷新令牌重放会撤销该授权。</text>
+<rect x="310" y="2467" width="264" height="209" rx="10" fill="#FFFFFF" stroke="#B9CBCB"/>
+<text x="325" y="2490" font-size="14" fill="#136A63" font-weight="650">工作台 → 账号页 → 账号服务</text>
+<text x="325" y="2514" font-size="19" fill="#162F40" font-weight="650">用户统一退出</text>
+<text x="325" y="2539" font-size="16" fill="#233D49" font-weight="400">前端清令牌、敏感数据和订阅。</text>
+<text x="325" y="2562" font-size="16" fill="#233D49" font-weight="400">浏览器跳到 /oauth/logout。</text>
+<text x="325" y="2585" font-size="16" fill="#233D49" font-weight="400">确认后 POST /session/logout</text>
+<text x="325" y="2608" font-size="16" fill="#233D49" font-weight="400">账号服务在主库撤销当前会话</text>
+<text x="325" y="2631" font-size="16" fill="#233D49" font-weight="400">和全部关联授权，再清账号域</text>
+<text x="325" y="2654" font-size="16" fill="#233D49" font-weight="400">Cookie。前端核对回跳 state。</text>
+<text x="26" y="2730" font-size="17" fill="#136A63" font-weight="650">退出后，财务服务何时拒绝旧令牌？</text>
+<text x="26" y="2755" font-size="15" fill="#405B69" font-weight="400">实时入口在下一次判活时拒绝。离线验签入口最迟在原访问令牌到期时拒绝。</text>
+<text x="26" y="2778" font-size="15" fill="#405B69" font-weight="400">如只需撤销一份刷新授权，客户端可向账号服务调用 POST /oauth/revoke。</text>
+</g>
+</svg>

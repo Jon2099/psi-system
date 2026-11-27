@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package directory.v1;
+
+service MemberScopeService {
+  rpc ValidateTargetRef(ValidateTargetRefRequest) returns (ValidateTargetRefResponse);
+}
+
+message ValidateTargetRefRequest {
+  string target_ref = 1;
+  string caller_issuer = 2;
+  string caller_subject = 3;
+  string org_id = 4;
+  string audience = 5;
+}
+
+message ValidateTargetRefResponse {
+  bool visible = 1;
+  string issuer = 2;
+  string subject = 3;
+}

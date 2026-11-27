@@ -1,0 +1,65 @@
+syntax = "proto3";
+package finance.v1;
+import "trade_scan.proto";
+
+service ReversalHoldService {
+  rpc Acquire(AcquireRequest) returns (HoldResponse);
+  rpc Release(ReleaseRequest) returns (HoldResponse);
+}
+
+message AcquireRequest {
+  string org_id = 1;
+  string request_id = 2;
+  repeated string original_line_ids = 3;
+}
+message ReleaseRequest {
+  string org_id = 1;
+  string request_id = 2;
+  string hold_id = 3;
+  string reason = 4;
+}
+message HoldResponse {
+  string hold_id = 1;
+  string status = 2;
+}
+
+service TradeReconciliationService {
+  rpc ListPostings(trade_scan.v1.ListPostingsRequest) returns (trade_scan.v1.PostingPage);
+  rpc GetReceipt(TradeReceiptRequest) returns (TradeReceiptEvidence);
+}
+message TradeReceiptRequest {
+  string org_id = 1;
+  string posting_id = 2;
+  int64 aggregate_version = 3;
+}
+message TradeReceiptEvidence {
+  string org_id = 1;
+  string posting_id = 2;
+  int64 aggregate_version = 3;
+  string status = 4; // missing, pending, dead, booked or rejected
+  string received_event_id = 5;
+  string received_at = 6;
+  string read_at = 7;
+  string source_watermark = 8;
+  string dead_reason = 9;
+  TradeReceiptEnvelope receipt = 10;
+  repeated TradeReceiptLine lines = 11;
+  bool current_rejection_without_entries = 12; // the whole posting is still eligible for a new inventory correction
+}
+message TradeReceiptEnvelope {
+  string event_id = 1;
+  string event_type = 2;
+  string occurred_at = 3;
+  string correlation_id = 4;
+  bytes payload_json = 5;
+}
+message TradeReceiptLine {
+  string entry_id = 1;
+  string line_id = 2;
+  string order_line_id = 3;
+  string original_line_id = 4;
+  string currency = 5;
+  string entry_type = 6;
+  int64 amount_minor = 7;
+  int64 cost_minor = 8;
+}

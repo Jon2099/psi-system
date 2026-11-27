@@ -1,0 +1,8 @@
+[package]
+name = "psi-domain"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+num-bigint = "0.4"
+num-traits = "0.2"

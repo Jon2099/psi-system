@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="638" viewBox="0 0 960 638" style="max-width:100%;height:auto" role="img" aria-labelledby="title desc">
+  <title id="title">Agent框架工作原理图</title>
+  <desc id="desc">宿主传入一轮消息，框架组装上下文并获取下一步决定。若需要工具，执行后保存结果，回到同一轮的上下文组装。若缺少必要信息，提交问句，等用户补充后开启新一轮。若可以回答，核验引用并提交答复。</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#3b7168"/></marker>
+  </defs>
+  <rect width="960" height="638" fill="#fafbf7"/>
+  <g font-family="PingFang SC, Microsoft YaHei, sans-serif" fill="#193a38">
+    <rect width="960" height="74" fill="#183f3b"/>
+    <text x="30" y="48" font-size="30" font-weight="650" fill="#fff">Agent框架工作原理图</text>
+    <g stroke="#bad0c8">
+      <rect x="136" y="96" width="688" height="62" rx="8" fill="#fff"/>
+      <rect x="136" y="186" width="688" height="70" rx="8" fill="#e9f2eb"/>
+      <rect x="136" y="284" width="688" height="70" rx="8" fill="#ecebf4"/>
+      <rect x="66" y="399" width="263" height="119" rx="8" fill="#e6f1e9"/>
+      <rect x="352" y="399" width="260" height="119" rx="8" fill="#fbf0dd"/>
+      <rect x="635" y="399" width="263" height="119" rx="8" fill="#eaf1f7"/>
+    </g>
+    <g fill="none" stroke="#3b7168" stroke-width="2.2" stroke-linejoin="round">
+      <g marker-end="url(#arr)">
+        <path d="M480 158v24"/><path d="M480 256v24"/>
+        <path d="M480 354v20H197v21"/><path d="M480 374v21"/><path d="M480 374H766v21"/>
+        <path d="M66 460H30V221h101"/>
+      </g>
+    </g>
+    <g font-size="22" font-weight="650">
+      <text x="155" y="122">接收本轮输入 · AgentRuntime.drive</text>
+      <text x="155" y="215">组装本次上下文</text>
+      <text x="155" y="313">获取并核验下一步决定</text>
+      <text x="82" y="431">需要工具</text>
+      <text x="368" y="431">需要用户补充</text>
+      <text x="651" y="431">可以回答</text>
+    </g>
+    <g font-size="18">
+      <text x="155" y="147">宿主传入用户消息、运行标识、时间锚点和执行权。</text>
+      <text x="155" y="242">检查预算与取消信号，选取可见历史、待补条件、工具定义和已有结果。</text>
+      <text x="155" y="340">调用模型或应用确定性规则，检查返回的动作和参数。</text>
+      <text x="82" y="462">核验计划，执行工具。</text>
+      <text x="82" y="490">存结果与检查点，再次决策。</text>
+      <text x="368" y="462">存问句与待补项，结束本轮。</text>
+      <text x="368" y="490">用户回复后开启新一轮。</text>
+      <text x="651" y="462">核对答案引用的来源。</text>
+      <text x="651" y="490">提交最终答复，由宿主交付。</text>
+    </g>
+    <text x="40" y="211" font-size="16" fill="#316859">同一轮</text>
+    <path d="M66 552H898" stroke="#cadaD3"/>
+    <text x="66" y="585" font-size="18" font-weight="600">中断与恢复</text>
+    <text x="66" y="611" font-size="17">取消或预算耗尽时停止发起新调用。执行权失效时退出，接手者从最近提交的检查点继续。</text>
+  </g>
+</svg>

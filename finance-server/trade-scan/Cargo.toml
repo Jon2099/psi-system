@@ -1,0 +1,16 @@
+[package]
+name = "trade-scan"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = "0.4"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "chrono", "uuid", "json", "derive"] }
+tonic = { version = "0.14", default-features = false }
+uuid = { version = "1", features = ["v7"] }
+
+[build-dependencies]
+prost-build = "0.14"
+protoc-bin-vendored = "3"

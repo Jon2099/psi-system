@@ -1,0 +1,15 @@
+[package]
+name = "psi-api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+psi-clock = { path = "../../crates/clock" }
+psi-observability = { path = "../../crates/observability" }
+anyhow.workspace = true
+axum.workspace = true
+psi-grpc = { path = "../../crates/grpc" }
+psi-http = { path = "../../crates/http" }
+sqlx.workspace = true
+tokio.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

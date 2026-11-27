@@ -1,0 +1,29 @@
+SELECT d.id, jsonb_build_object(
+    'kind',d.kind,'doc_no',d.doc_no,'status',d.status,'version',d.version,
+    'business_date',d.business_date,'partner_id',d.partner_id,'reason',d.reason,'evidence_ref',d.evidence_ref,
+    'coverage',CASE WHEN v.complete THEN 'full' ELSE 'partial' END,
+    'posting_id',p.id,'finance_status',t.finance_status,'source_refs',v.sources,
+    'allowed_actions',CASE WHEN d.status='draft' AND v.complete AND v.active AND EXISTS(
+        SELECT FROM member_role WHERE org_id=d.org_id AND member_id=$2 AND role_code='warehouse_operator')
+        THEN jsonb_build_array(d.kind||'.post') ELSE '[]'::jsonb END
+) AS summary
+FROM stock_doc d
+CROSS JOIN LATERAL (
+    SELECT bool_and(g.member_id IS NOT NULL) AS complete,bool_and(w.enabled) AS active,
+           bool_or(g.member_id IS NOT NULL AND ($4::uuid IS NULL OR r.warehouse_id=$4)
+                   AND ($5::uuid IS NULL OR orig.doc_id=$5 OR orig.doc_line_id=$5)) AS matches,
+           jsonb_agg(DISTINCT jsonb_build_object('kind',h.trade_type,'id',orig.doc_id)
+                     ORDER BY jsonb_build_object('kind',h.trade_type,'id',orig.doc_id))
+                     FILTER (WHERE g.member_id IS NOT NULL) AS sources
+    FROM stock_doc_line l JOIN return_source r ON (r.org_id,r.doc_line_id)=(l.org_id,l.id)
+    JOIN trade_line orig ON (orig.org_id,orig.doc_line_id)=(r.org_id,r.original_line_id)
+    JOIN trade_posting h ON (h.org_id,h.posting_id)=(orig.org_id,orig.posting_id)
+    JOIN warehouse w ON (w.org_id,w.id)=(r.org_id,r.warehouse_id)
+    LEFT JOIN warehouse_grant g ON (g.org_id,g.warehouse_id)=(r.org_id,r.warehouse_id) AND g.member_id=$2
+    WHERE l.org_id=d.org_id AND l.doc_id=d.id
+) v
+LEFT JOIN posting p ON (p.org_id,p.doc_id)=(d.org_id,d.id)
+LEFT JOIN trade_posting t ON (t.org_id,t.posting_id)=(p.org_id,p.id)
+WHERE d.org_id=$1 AND d.kind=$10 AND v.matches AND ($3::text IS NULL OR d.status=$3)
+  AND ($6::uuid IS NULL OR d.id>$6) AND ($7::uuid IS NULL OR d.id=$7) AND ($9::text IS NULL OR d.doc_no=$9)
+ORDER BY d.id LIMIT $8

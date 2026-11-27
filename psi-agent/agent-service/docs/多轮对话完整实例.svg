@@ -1,0 +1,364 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="5018" viewBox="0 0 1000 5018" style="max-width:100%;height:auto" role="img" aria-labelledby="title desc">
+<title id="title">小林查一周的损耗 · 对话与后台步骤对照图</title>
+<desc id="desc">五段对话实例。左栏是聊天画面和状态，右栏是后台每一步在做什么。第 1 段对照聊天编号、幂等键与回答任务编号在首次发送、重试和追问时的变化，并展示如何入队、领取、处理空队列与满额，再演示提问清晰与先反问两条路，第 5 段演示助手反问后怎样接着查。</desc>
+<g font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
+<rect x="0" y="0" width="1000" height="174" rx="0" fill="#163c39"/>
+<text x="32" y="39" fill="#c1dbcb" font-size="19" font-weight="550">经营对话实例    /    甲公司 · 进销存</text>
+<text x="30" y="100" fill="#ffffff" font-size="46" font-weight="680">小林查一周的损耗</text>
+<text x="32" y="148" fill="#f0f6ee" font-size="21" font-weight="400">小林直接说商品名称。他能查看甲公司 A、B 两仓的数量和成本。</text>
+<text x="776" y="55" fill="#c1dbcb" font-size="17" font-weight="400">上海时间   /   周一为周首</text>
+<text x="776" y="87" fill="#c1dbcb" font-size="17" font-weight="400">图中数量与金额为示例</text>
+<rect x="0" y="174" width="1000" height="76" rx="0" fill="#e3ece1"/>
+<rect x="0" y="174" width="7" height="76" rx="0" fill="#166443"/>
+<text x="32" y="220" fill="#166443" font-size="25" font-weight="650">01</text>
+<text x="86" y="222" fill="#163c39" font-size="30" font-weight="700">从一句提问到一份周报</text>
+<text x="670" y="221" fill="#4c655e" font-size="17" font-weight="500">会话一   /   第 1 轮   /   11 月 29 日 · 周日</text>
+<g id="submission-ids" transform="translate(0 250)">
+<rect width="1000" height="360" fill="#f6f8f4"/>
+<text x="32" y="41" fill="#163c39" font-size="26" font-weight="650">一次对话里的三个编号</text>
+<text x="310" y="89" fill="#163c39" font-size="21" font-weight="650">聊天编号</text>
+<text x="310" y="117" fill="#486660" font-size="17" font-weight="400">conversation_id</text>
+<text x="310" y="146" fill="#163c39" font-size="16" font-weight="400">服务端创建新聊天时生成</text>
+<text x="535" y="89" fill="#163c39" font-size="21" font-weight="650">幂等键（防重编号）</text>
+<text x="535" y="117" fill="#486660" font-size="17" font-weight="400">Idempotency-Key</text>
+<text x="535" y="146" fill="#163c39" font-size="16" font-weight="400">前端首次发送这条消息前生成</text>
+<text x="777" y="89" fill="#163c39" font-size="21" font-weight="650">回答任务编号</text>
+<text x="777" y="117" fill="#486660" font-size="17" font-weight="400">run_id</text>
+<text x="777" y="146" fill="#163c39" font-size="16" font-weight="400">服务端首次受理消息时生成</text>
+<text x="32" y="146" fill="#163c39" font-size="19" font-weight="600">同一段聊天中的三次操作</text>
+<rect x="22" y="162" width="956" height="47" fill="#e7efe8"/>
+<text x="32" y="192" fill="#163c39" font-size="19" font-weight="400">首次发送“纯牛奶损耗多少？”</text>
+<text x="310" y="192" fill="#163c39" font-size="20" font-weight="600">S1 · 已创建</text>
+<text x="535" y="192" fill="#166443" font-size="20" font-weight="600">K1 · 新生成</text>
+<text x="777" y="192" fill="#166443" font-size="20" font-weight="600">R1 · 新生成</text>
+<rect x="22" y="210" width="956" height="47" fill="#ffffff"/>
+<text x="32" y="240" fill="#163c39" font-size="19" font-weight="400">回执丢失，原样重试</text>
+<text x="310" y="240" fill="#163c39" font-size="20" font-weight="600">S1 · 沿用</text>
+<text x="535" y="240" fill="#163c39" font-size="20" font-weight="600">K1 · 沿用</text>
+<text x="777" y="240" fill="#163c39" font-size="20" font-weight="600">R1 · 返回原任务</text>
+<rect x="22" y="258" width="956" height="47" fill="#e7efe8"/>
+<text x="32" y="288" fill="#163c39" font-size="19" font-weight="400">主动追问“只看 A 仓呢？”</text>
+<text x="310" y="288" fill="#163c39" font-size="20" font-weight="600">S1 · 沿用</text>
+<text x="535" y="288" fill="#166443" font-size="20" font-weight="600">K2 · 新生成</text>
+<text x="777" y="288" fill="#166443" font-size="20" font-weight="600">R2 · 新生成</text>
+<text x="32" y="338" fill="#4c655e" font-size="18" font-weight="400">S、K、R 是本图使用的示例编号。另开一段聊天时，服务端会给新聊天分配 S2。</text>
+</g>
+<g transform="translate(0 360)">
+<rect x="0" y="250" width="1000" height="125" rx="0" fill="#fff"/>
+<rect x="0" y="250" width="366" height="125" rx="0" fill="#edf3f8"/>
+<text x="32" y="280" fill="#26577a" font-size="17" font-weight="650">小林 · 在聊天里提问</text>
+<text x="32" y="316" fill="#163c39" font-size="23" font-weight="600">上周纯牛奶损耗了几件，</text>
+<text x="32" y="347" fill="#163c39" font-size="23" font-weight="600">成本多少？</text>
+<path d="M356 307 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="280" fill="#26577a" font-size="17" font-weight="650">浏览器 → 对话接口</text>
+<text x="405" y="313" fill="#163c39" font-size="20" font-weight="400">带上原话、聊天编号和防重编号（幂等键），避免重试重复。</text>
+<text x="405" y="342" fill="#163c39" font-size="20" font-weight="400">接口核对身份、企业、聊天归属，并检查内容是否合规。</text>
+<path d="M0 374 L1000 374" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<g transform="translate(0 375)">
+<rect x="0" y="0" width="1000" height="150" rx="0" fill="#ffffff"/>
+<rect x="0" y="0" width="366" height="150" rx="0" fill="#edf3f8"/>
+<text x="32" y="30" fill="#26577a" font-size="17" font-weight="650">对话接口 · 判断是否受理</text>
+<text x="32" y="68" fill="#163c39" font-size="23" font-weight="600">还有地方排队吗？</text>
+<text x="405" y="30" fill="#26577a" font-size="17" font-weight="650">先查防重编号，再看本企业的等待队列</text>
+<text x="405" y="56" fill="#163c39" font-size="20" font-weight="400">已受理过的同键同参请求，即使队满也返回原回执。</text>
+<text x="405" y="82" fill="#163c39" font-size="20" font-weight="400">新请求遇到队列满，返回 429 和 Retry-After，提示稍后再试。</text>
+<text x="405" y="108" fill="#163c39" font-size="20" font-weight="400">本次不建任务；已有的排队任务仍由 Worker 正常领取。</text>
+<text x="405" y="134" fill="#163c39" font-size="20" font-weight="400">有地方排队就继续受理，返回 202 和任务编号。</text>
+</g>
+<g transform="translate(0 150)">
+<rect x="0" y="375" width="1000" height="175" rx="0" fill="#fff"/>
+<rect x="0" y="375" width="366" height="175" rx="0" fill="#f1f5ed"/>
+<text x="32" y="405" fill="#166443" font-size="17" font-weight="650">受理回执</text>
+<text x="32" y="441" fill="#163c39" font-size="23" font-weight="600">分配任务编号 R1。</text>
+<text x="32" y="472" fill="#163c39" font-size="23" font-weight="600">断网重发也不重复处理。</text>
+<path d="M356 432 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="405" fill="#166443" font-size="17" font-weight="650">对话接口 → 数据库 · 同一事务写入三条记录</text>
+<text x="405" y="438" fill="#163c39" font-size="20" font-weight="400">存好用户原话，并为这一轮建好排队任务 R1。</text>
+<text x="405" y="467" fill="#163c39" font-size="20" font-weight="400">写入幂等记录：网络重试时直接返回已建好的 R1，</text>
+<text x="405" y="496" fill="#163c39" font-size="20" font-weight="400">若同一幂等键换了不同内容，就返回冲突。</text>
+<text x="405" y="525" fill="#163c39" font-size="20" font-weight="400">回执同时返回任务编号、轮次、排队状态和受理时间。</text>
+<path d="M0 549 L1000 549" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+</g>
+<g transform="translate(0 700)">
+<rect x="0" y="0" width="1000" height="374" rx="0" fill="#f0f4ed"/>
+<text x="32" y="40" fill="#163c39" font-size="27" font-weight="650">Worker 怎样从数据库领取 R1？</text>
+<text x="32" y="73" fill="#163c39" font-size="20" font-weight="400">有空闲执行位置时，扫描自己负责的会话。按轮次找队首，跳过已被其他 Worker 锁住的会话。</text>
+<path d="M52 101 V87 H692 V101 M372 87 V101" fill="none" stroke="#77918a" stroke-width="2"/>
+<rect x="32" y="101" width="296" height="147" rx="6" fill="#fff"/>
+<text x="44" y="137" fill="#4c655e" font-size="21" font-weight="650">没有可领任务</text>
+<text x="44" y="169" fill="#163c39" font-size="18" font-weight="400">结束扫描，归还连接。</text>
+<text x="44" y="197" fill="#163c39" font-size="18" font-weight="400">等下次定时扫描；启用通知时，</text>
+<text x="44" y="225" fill="#163c39" font-size="18" font-weight="400">新任务入队后可以提前唤醒。</text>
+<rect x="352" y="101" width="296" height="147" rx="6" fill="#fcf0e1"/>
+<text x="364" y="137" fill="#904825" font-size="21" font-weight="650">企业执行名额已满</text>
+<text x="364" y="169" fill="#163c39" font-size="18" font-weight="400">例如甲公司 8 个名额都在用。</text>
+<text x="364" y="197" fill="#163c39" font-size="18" font-weight="400">R1 继续排队，先查其他企业。</text>
+<text x="364" y="225" fill="#163c39" font-size="18" font-weight="400">甲公司释放名额后再尝试。</text>
+<rect x="672" y="101" width="296" height="147" rx="6" fill="#e1eee4"/>
+<text x="684" y="137" fill="#166443" font-size="21" font-weight="650">队首可领且企业有名额</text>
+<text x="684" y="169" fill="#163c39" font-size="18" font-weight="400">锁住会话，重读队首并锁任务。</text>
+<text x="684" y="197" fill="#163c39" font-size="18" font-weight="400">同一事务占用名额、写租约，</text>
+<text x="684" y="225" fill="#163c39" font-size="18" font-weight="400">将 R1 从排队改为执行中。</text>
+<path d="M692 248 V272" fill="none" stroke="#166443" stroke-width="2"/>
+<rect x="32" y="272" width="936" height="80" rx="6" fill="#ffffff"/>
+<text x="48" y="304" fill="#166443" font-size="22" font-weight="650">领取成功后，先提交事务，再调用模型。</text>
+<text x="48" y="334" fill="#163c39" font-size="18" font-weight="400">同一聊天的下一句等 R1 结束；其他聊天可同时执行。即使唤醒通知丢失，定时扫描也能找到任务。</text>
+</g>
+<g transform="translate(0 524)">
+<rect x="0" y="550" width="1000" height="146" rx="0" fill="#fff"/>
+<rect x="0" y="550" width="366" height="146" rx="0" fill="#f4f1f6"/>
+<text x="32" y="580" fill="#65537c" font-size="17" font-weight="650">后台处理器（Worker）</text>
+<text x="32" y="616" fill="#163c39" font-size="23" font-weight="600">发给模型哪些信息？</text>
+<path d="M356 607 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="580" fill="#65537c" font-size="17" font-weight="650">Worker 领取 R1 → 框架 drive → 第一次问模型</text>
+<text x="405" y="613" fill="#163c39" font-size="20" font-weight="400">领取事务已经提交，后台处理器开始执行 R1。</text>
+<text x="405" y="642" fill="#163c39" font-size="20" font-weight="400">此时无历史和默认仓，只发规则、原话和可用工具。</text>
+<text x="405" y="671" fill="#163c39" font-size="20" font-weight="400">模型看懂了意图：查“上周”的净报损数量和成本。</text>
+<path d="M0 695 L1000 695" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="696" width="1000" height="246" rx="0" fill="#faf8f2"/>
+<text x="33" y="735" fill="#163c39" font-size="25" font-weight="650">模型听明白小林要查什么了吗？</text>
+<path d="M44 747 L44 762" stroke="#4c655e" stroke-width="2" fill="none"/>
+<path d="M44 762 L523 762" stroke="#4c655e" stroke-width="2" fill="none"/>
+<path d="M42 762 L42 777" stroke="#4c655e" stroke-width="2" fill="none"/>
+<rect x="32" y="777" width="451" height="145" rx="6" fill="#e5f2e7"/>
+<text x="47" y="811" fill="#166443" font-size="23" font-weight="650">听明白了  →  查数据</text>
+<text x="47" y="846" fill="#163c39" font-size="19" font-weight="400">这句话说清了“几件、成本多少”。</text>
+<text x="47" y="873" fill="#163c39" font-size="19" font-weight="400">先按名称找商品，再按日期查数据。</text>
+<path d="M526 762 L526 777" stroke="#4c655e" stroke-width="2" fill="none"/>
+<rect x="516" y="777" width="451" height="145" rx="6" fill="#f9e8d5"/>
+<text x="531" y="811" fill="#904825" font-size="23" font-weight="650">不够清楚  →  先反问</text>
+<text x="531" y="846" fill="#163c39" font-size="19" font-weight="400">如果只说“看看上周的情况”，助手先问：</text>
+<text x="531" y="873" fill="#163c39" font-size="19" font-weight="400">“你想看期末库存，还是损耗？”</text>
+<text x="531" y="900" fill="#163c39" font-size="19" font-weight="400">等用户补全指标，下一轮再接着查。</text>
+<rect x="0" y="942" width="1000" height="146" rx="0" fill="#fff"/>
+<rect x="0" y="942" width="366" height="146" rx="0" fill="#f1f5ed"/>
+<text x="32" y="972" fill="#166443" font-size="17" font-weight="650">按名称找商品</text>
+<text x="32" y="1008" fill="#163c39" font-size="23" font-weight="600">小林说的是“纯牛奶”。</text>
+<text x="32" y="1039" fill="#163c39" font-size="23" font-weight="600">本例只匹配到一款。</text>
+<path d="M356 999 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="972" fill="#166443" font-size="17" font-weight="650">框架调度工具 → 服务适配器查可见商品（待接入）</text>
+<text x="405" y="1005" fill="#163c39" font-size="20" font-weight="400">用“纯牛奶”在商品库里搜，正好只匹配到一款。</text>
+<text x="405" y="1034" fill="#163c39" font-size="20" font-weight="400">规格是 250 mL，后台记下它的商品编号（SKU）P。</text>
+<text x="405" y="1063" fill="#163c39" font-size="20" font-weight="400">查周报时只查编号 P，回复时写清名称和规格。</text>
+<path d="M0 1087 L1000 1087" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="1088" width="1000" height="146" rx="0" fill="#fff"/>
+<rect x="0" y="1088" width="366" height="146" rx="0" fill="#fff1e2"/>
+<text x="32" y="1118" fill="#904825" font-size="17" font-weight="650">如果同名商品有好几款</text>
+<text x="32" y="1154" fill="#163c39" font-size="23" font-weight="600">助手问：“你指 250 mL 装，</text>
+<text x="32" y="1185" fill="#163c39" font-size="23" font-weight="600">还是 1 L 装？”</text>
+<path d="M356 1145 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="1118" fill="#904825" font-size="17" font-weight="650">有多个或近似匹配时才确认规格</text>
+<text x="405" y="1151" fill="#163c39" font-size="20" font-weight="400">只列出小林有权查看的候选商品，让他选定规格。</text>
+<text x="405" y="1180" fill="#163c39" font-size="20" font-weight="400">他回复“250 mL 装”后，沿用之前的日期和指标继续查。</text>
+<text x="405" y="1209" fill="#163c39" font-size="20" font-weight="400">若一款都没找到，就请他补充完整名称或规格再搜。</text>
+<path d="M0 1233 L1000 1233" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="1234" width="1000" height="175" rx="0" fill="#fff"/>
+<rect x="0" y="1234" width="366" height="175" rx="0" fill="#f9faf5"/>
+<text x="32" y="1264" fill="#4c655e" font-size="17" font-weight="650">条件齐了 → 查周报</text>
+<text x="32" y="1300" fill="#163c39" font-size="23" font-weight="600">把“上周”换成具体日期。</text>
+<text x="32" y="1331" fill="#163c39" font-size="23" font-weight="600">这次查哪些仓库？</text>
+<path d="M356 1291 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="1264" fill="#4c655e" font-size="17" font-weight="650">Worker → 时间解析器 → MCP 网关 → 进销存</text>
+<text x="405" y="1297" fill="#163c39" font-size="20" font-weight="400">按提问时刻算出“上周”是 11 月 16 至 22 日，记入 R1。</text>
+<text x="405" y="1326" fill="#163c39" font-size="20" font-weight="400">小林没指定仓库，查询时不限仓。</text>
+<text x="405" y="1355" fill="#163c39" font-size="20" font-weight="400">登记调用 C1 并预扣额度，经网关调进销存只读周报工具。</text>
+<text x="405" y="1384" fill="#163c39" font-size="20" font-weight="400">进销存服务会复核小林的仓库和成本查看权限。</text>
+<path d="M0 1408 L1000 1408" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="1409" width="1000" height="175" rx="0" fill="#fff"/>
+<rect x="0" y="1409" width="366" height="175" rx="0" fill="#f1f5ed"/>
+<text x="32" y="1439" fill="#166443" font-size="17" font-weight="650">工具返回 · 收据与检查点</text>
+<text x="32" y="1475" fill="#163c39" font-size="23" font-weight="600">5 件，成本 6000 分</text>
+<text x="32" y="1506" fill="#163c39" font-size="23" font-weight="600">A、B 两仓，同一数据快照</text>
+<path d="M356 1466 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="1439" fill="#166443" font-size="17" font-weight="650">进销存 → Worker → 数据库</text>
+<text x="405" y="1472" fill="#163c39" font-size="20" font-weight="400">进销存按过账时间算出净报损，连同来源和数据水位返回。</text>
+<text x="405" y="1501" fill="#163c39" font-size="20" font-weight="400">后台把 C1 的结果和出处存为工具收据，作回答凭证。</text>
+<text x="405" y="1530" fill="#163c39" font-size="20" font-weight="400">检查点记下进度：已完成哪步、剩余额度和下一步。</text>
+<text x="405" y="1559" fill="#163c39" font-size="20" font-weight="400">步骤状态、收据与检查点同一事务提交，中断可接续。</text>
+<path d="M0 1583 L1000 1583" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="1584" width="1000" height="175" rx="0" fill="#fff"/>
+<rect x="0" y="1584" width="366" height="175" rx="0" fill="#eef6ec"/>
+<text x="32" y="1614" fill="#166443" font-size="17" font-weight="650">助手 · 第一轮答复</text>
+<text x="32" y="1650" fill="#163c39" font-size="23" font-weight="600">纯牛奶（250 mL），</text>
+<text x="32" y="1681" fill="#163c39" font-size="23" font-weight="600">11 月 16 至 22 日两仓合计</text>
+<text x="32" y="1712" fill="#163c39" font-size="23" font-weight="600">净报损 5 件，成本 60 元。</text>
+<path d="M356 1641 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="1614" fill="#166443" font-size="17" font-weight="650">第二次问模型 → 核对数字 → 发给用户</text>
+<text x="405" y="1647" fill="#163c39" font-size="20" font-weight="400">把原问题和 C1 查到的数据发给模型，让它选好回复模板。</text>
+<text x="405" y="1676" fill="#163c39" font-size="20" font-weight="400">后台核对数字是否和凭证一致，再把 6000 分换算成 60 元。</text>
+<text x="405" y="1705" fill="#163c39" font-size="20" font-weight="400">把回复和对应的周报证据 E1 一起存进聊天记录。</text>
+<text x="405" y="1734" fill="#163c39" font-size="20" font-weight="400">把 R1 标为已完成，网页端拿到通知后就能展示答复。</text>
+<path d="M0 1758 L1000 1758" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="1759" width="1000" height="146" rx="0" fill="#fff"/>
+<rect x="0" y="1759" width="366" height="146" rx="0" fill="#f1f5ed"/>
+<text x="32" y="1789" fill="#166443" font-size="17" font-weight="650">小林再次打开聊天</text>
+<text x="32" y="1825" fill="#163c39" font-size="23" font-weight="600">按先后顺序看到提问和答复。</text>
+<path d="M356 1816 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="1789" fill="#166443" font-size="17" font-weight="650">对话接口 → 读取消息与证据</text>
+<text x="405" y="1822" fill="#163c39" font-size="20" font-weight="400">按轮次顺序读出对话记录，其中附带周报证据 E1。</text>
+<text x="405" y="1851" fill="#163c39" font-size="20" font-weight="400">点开 E1 看明细时，会再次核对权限并展示原数据快照。</text>
+<text x="405" y="1880" fill="#163c39" font-size="20" font-weight="400">这轮确认好的商品和日期也一并存下，方便后面追问直接用。</text>
+<path d="M0 1904 L1000 1904" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="1905" width="1000" height="76" rx="0" fill="#e3ece1"/>
+<rect x="0" y="1905" width="7" height="76" rx="0" fill="#166443"/>
+<text x="32" y="1951" fill="#166443" font-size="25" font-weight="650">02</text>
+<text x="86" y="1953" fill="#163c39" font-size="30" font-weight="700">周一追问，仍查原来那一周</text>
+<text x="670" y="1952" fill="#4c655e" font-size="17" font-weight="500">会话一   /   第 2 轮   /   11 月 30 日 · 周一</text>
+<rect x="0" y="1981" width="1000" height="146" rx="0" fill="#fff"/>
+<rect x="0" y="1981" width="366" height="146" rx="0" fill="#edf3f8"/>
+<text x="32" y="2011" fill="#26577a" font-size="17" font-weight="650">小林追问 → 新任务 R2</text>
+<text x="32" y="2047" fill="#163c39" font-size="23" font-weight="600">只看 A 仓呢？</text>
+<path d="M356 2038 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="2011" fill="#26577a" font-size="17" font-weight="650">Worker 读取上一轮的短期记忆</text>
+<text x="405" y="2044" fill="#163c39" font-size="20" font-weight="400">从上一轮直接接回商品 P、净报损和 11 月 16 至 22 日。</text>
+<text x="405" y="2073" fill="#163c39" font-size="20" font-weight="400">只把仓库范围从两仓改成 A 仓，发起新查询 C2 重算。</text>
+<text x="405" y="2102" fill="#163c39" font-size="20" font-weight="400">查出 2 件、2400 分，工具收据和检查点一并提交。</text>
+<path d="M0 2126 L1000 2126" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="2127" width="1000" height="146" rx="0" fill="#fff"/>
+<rect x="0" y="2127" width="366" height="146" rx="0" fill="#f9faf5"/>
+<text x="32" y="2157" fill="#4c655e" font-size="17" font-weight="650">此时 Worker 重启</text>
+<text x="32" y="2193" fill="#163c39" font-size="23" font-weight="600">数据已经查到了，</text>
+<text x="32" y="2224" fill="#163c39" font-size="23" font-weight="600">小林还没收到答复。</text>
+<path d="M356 2184 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="2157" fill="#4c655e" font-size="17" font-weight="650">租约到期 → 新 Worker 接管 R2</text>
+<text x="405" y="2190" fill="#163c39" font-size="20" font-weight="400">旧租约过期，新进程把租约代次从 1 升到 2 接手 R2。</text>
+<text x="405" y="2219" fill="#163c39" font-size="20" font-weight="400">读出 C2 收据并复核快照和权限，有效就直接生成答复。</text>
+<text x="405" y="2248" fill="#163c39" font-size="20" font-weight="400">若收据未提交则在剩余额度内重查；旧代次已无权写入。</text>
+<path d="M0 2272 L1000 2272" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="2273" width="1000" height="125" rx="0" fill="#fff"/>
+<rect x="0" y="2273" width="366" height="125" rx="0" fill="#eef6ec"/>
+<text x="32" y="2303" fill="#166443" font-size="17" font-weight="650">助手 · 第二轮答复</text>
+<text x="32" y="2339" fill="#163c39" font-size="23" font-weight="600">同一周，A 仓净报损 2 件，</text>
+<text x="32" y="2370" fill="#163c39" font-size="23" font-weight="600">成本 24 元。</text>
+<path d="M356 2330 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="2303" fill="#166443" font-size="17" font-weight="650">Worker → 保存答复和证据</text>
+<text x="405" y="2336" fill="#163c39" font-size="20" font-weight="400">存好本轮答复、“A 仓”条件和单仓周报证据 E2。</text>
+<text x="405" y="2365" fill="#163c39" font-size="20" font-weight="400">下一句再说“刚才那个仓”时，就能从这里找回 A 仓。</text>
+<path d="M0 2397 L1000 2397" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="2398" width="1000" height="76" rx="0" fill="#e3ece1"/>
+<rect x="0" y="2398" width="7" height="76" rx="0" fill="#166443"/>
+<text x="32" y="2444" fill="#166443" font-size="25" font-weight="650">03</text>
+<text x="86" y="2446" fill="#163c39" font-size="30" font-weight="700">把一次筛选记为长期偏好</text>
+<text x="670" y="2445" fill="#4c655e" font-size="17" font-weight="500">会话一   /   第 3 轮</text>
+<rect x="0" y="2474" width="1000" height="146" rx="0" fill="#fff"/>
+<rect x="0" y="2474" width="366" height="146" rx="0" fill="#edf3f8"/>
+<text x="32" y="2504" fill="#26577a" font-size="17" font-weight="650">小林 · 要求长期记住</text>
+<text x="32" y="2540" fill="#163c39" font-size="23" font-weight="600">以后查库存和损耗时，</text>
+<text x="32" y="2571" fill="#163c39" font-size="23" font-weight="600">在甲公司默认看刚才那个仓。</text>
+<path d="M356 2531 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="2504" fill="#26577a" font-size="17" font-weight="650">Worker → 写入长期记忆（MemoryStore）</text>
+<text x="405" y="2537" fill="#163c39" font-size="20" font-weight="400">从 E2 找出 A 仓的稳定 ID，并核对小林有 A 仓权限。</text>
+<text x="405" y="2566" fill="#163c39" font-size="20" font-weight="400">按“甲公司 + 小林”绑定存下默认仓 A，记下时间与出处。</text>
+<text x="405" y="2595" fill="#163c39" font-size="20" font-weight="400">用乐观锁版本号防并发写乱；若有冲突则先重新确认。</text>
+<path d="M0 2619 L1000 2619" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="2620" width="1000" height="117" rx="0" fill="#fff"/>
+<rect x="0" y="2620" width="366" height="117" rx="0" fill="#eef6ec"/>
+<text x="32" y="2650" fill="#166443" font-size="17" font-weight="650">助手 · 记住偏好</text>
+<text x="32" y="2686" fill="#163c39" font-size="23" font-weight="600">已记住，甲公司默认查 A 仓。</text>
+<path d="M356 2677 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="2650" fill="#166443" font-size="17" font-weight="650">以后再查时怎么用</text>
+<text x="405" y="2683" fill="#163c39" font-size="20" font-weight="400">下次在甲公司新开聊天，会自动读出默认仓 A 并复核权限。</text>
+<text x="405" y="2712" fill="#163c39" font-size="20" font-weight="400">如果小林当次明确说了别的仓库，就按当次说的算。</text>
+<path d="M0 2736 L1000 2736" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="2737" width="1000" height="76" rx="0" fill="#e3ece1"/>
+<rect x="0" y="2737" width="7" height="76" rx="0" fill="#166443"/>
+<text x="32" y="2783" fill="#166443" font-size="25" font-weight="650">04</text>
+<text x="86" y="2785" fill="#163c39" font-size="30" font-weight="700">聊天变长，模型读哪些历史</text>
+<text x="670" y="2784" fill="#4c655e" font-size="17" font-weight="500">会话一   /   第 11 轮   /   此前核对同一周报</text>
+<rect x="0" y="2813" width="1000" height="146" rx="0" fill="#fff"/>
+<rect x="0" y="2813" width="366" height="146" rx="0" fill="#edf3f8"/>
+<text x="32" y="2843" fill="#26577a" font-size="17" font-weight="650">小林 · 继续追问</text>
+<text x="32" y="2879" fill="#163c39" font-size="23" font-weight="600">刚才那份周报按哪几天算？</text>
+<path d="M356 2870 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="2843" fill="#26577a" font-size="17" font-weight="650">Worker → 按上下文预算挑选历史</text>
+<text x="405" y="2876" fill="#163c39" font-size="20" font-weight="400">上下文窗口 8192，扣掉回答预留，历史最多占 5120。</text>
+<text x="405" y="2905" fill="#163c39" font-size="20" font-weight="400">历史涨到 4352 时就会自动压缩到 3584，避免越来越长。</text>
+<text x="405" y="2934" fill="#163c39" font-size="20" font-weight="400">其中 896 放早先摘要，2688 放近期原话（单位 token）。</text>
+<path d="M0 2958 L1000 2958" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="2959" width="1000" height="175" rx="0" fill="#fff"/>
+<rect x="0" y="2959" width="366" height="175" rx="0" fill="#f1f5ed"/>
+<text x="32" y="2989" fill="#166443" font-size="17" font-weight="650">压缩早先的对话</text>
+<text x="32" y="3025" fill="#163c39" font-size="23" font-weight="600">只留日期、条件与证据来源。</text>
+<path d="M356 3016 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="2989" fill="#166443" font-size="17" font-weight="650">Worker → 更新滚动摘要</text>
+<text x="405" y="3022" fill="#163c39" font-size="20" font-weight="400">程序抽出商品 P、净报损、日期和 A 仓，标明来自哪条消息。</text>
+<text x="405" y="3051" fill="#163c39" font-size="20" font-weight="400">两仓标出 E1，单仓标出 E2；默认仓偏好标明出自第 3 轮。</text>
+<text x="405" y="3080" fill="#163c39" font-size="20" font-weight="400">1–4 轮已做过摘要，这次增量补第 5、6 轮并更新版本。</text>
+<text x="405" y="3109" fill="#163c39" font-size="20" font-weight="400">完整原话一直保留在库里；以后权限有变时，会重算摘要。</text>
+<path d="M0 3133 L1000 3133" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="3134" width="1000" height="122" rx="0" fill="#f4f6ef"/>
+<text x="32" y="3169" fill="#163c39" font-size="21" font-weight="650">第 11 轮发给模型的内容</text>
+<rect x="32" y="3187" width="322" height="47" rx="4" fill="#dceadd"/>
+<text x="47" y="3218" fill="#163c39" font-size="21" font-weight="550">第 1–6 轮  ·  浓缩摘要</text>
+<rect x="366" y="3187" width="322" height="47" rx="4" fill="#dfeaf2"/>
+<text x="381" y="3218" fill="#163c39" font-size="21" font-weight="550">第 7–10 轮  ·  最近原话</text>
+<rect x="700" y="3187" width="268" height="47" rx="4" fill="#f4e6d7"/>
+<text x="715" y="3218" fill="#163c39" font-size="21" font-weight="550">第 11 轮  ·  当前问题</text>
+<rect x="0" y="3256" width="1000" height="125" rx="0" fill="#fff"/>
+<rect x="0" y="3256" width="366" height="125" rx="0" fill="#eef6ec"/>
+<text x="32" y="3286" fill="#166443" font-size="17" font-weight="650">助手 · 直接回答</text>
+<text x="32" y="3322" fill="#163c39" font-size="23" font-weight="600">这份周报统计</text>
+<text x="32" y="3353" fill="#163c39" font-size="23" font-weight="600">11 月 16 日至 22 日。</text>
+<path d="M356 3313 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="3286" fill="#166443" font-size="17" font-weight="650">上下文组装 → 生成答复</text>
+<text x="405" y="3319" fill="#163c39" font-size="20" font-weight="400">摘要和最近原话各管各的轮次，不重复；本轮问题也只放一次。</text>
+<text x="405" y="3348" fill="#163c39" font-size="20" font-weight="400">系统规则和工具定义另计；工具调用与对应收据成对放入。</text>
+<path d="M0 3380 L1000 3380" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="3381" width="1000" height="76" rx="0" fill="#e3ece1"/>
+<rect x="0" y="3381" width="7" height="76" rx="0" fill="#166443"/>
+<text x="32" y="3427" fill="#166443" font-size="25" font-weight="650">05</text>
+<text x="86" y="3429" fill="#163c39" font-size="30" font-weight="700">意图不清，先向用户询问</text>
+<text x="670" y="3428" fill="#4c655e" font-size="17" font-weight="500">会话二   /   周一新开聊天   /   再次问纯牛奶</text>
+<rect x="0" y="3457" width="1000" height="125" rx="0" fill="#fff"/>
+<rect x="0" y="3457" width="366" height="125" rx="0" fill="#edf3f8"/>
+<text x="32" y="3487" fill="#26577a" font-size="17" font-weight="650">小林 · 新聊天第 1 轮</text>
+<text x="32" y="3523" fill="#163c39" font-size="23" font-weight="600">帮我看看纯牛奶</text>
+<text x="32" y="3554" fill="#163c39" font-size="23" font-weight="600">上周的情况。</text>
+<path d="M356 3514 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="3487" fill="#26577a" font-size="17" font-weight="650">Worker → 让模型看缺什么条件</text>
+<text x="405" y="3520" fill="#163c39" font-size="20" font-weight="400">模型看出了“纯牛奶”和“上周”，但“情况”太宽泛，</text>
+<text x="405" y="3549" fill="#163c39" font-size="20" font-weight="400">可能是库存也可能是损耗，所以先请求澄清，暂不调周报工具。</text>
+<path d="M0 3581 L1000 3581" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="3582" width="1000" height="125" rx="0" fill="#fff"/>
+<rect x="0" y="3582" width="366" height="125" rx="0" fill="#fff1e2"/>
+<text x="32" y="3612" fill="#904825" font-size="17" font-weight="650">助手 · 反问小林</text>
+<text x="32" y="3648" fill="#163c39" font-size="23" font-weight="600">你想看期末库存，还是损耗？</text>
+<text x="32" y="3679" fill="#163c39" font-size="23" font-weight="600">也可以告诉我其他指标。</text>
+<path d="M356 3639 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="3612" fill="#904825" font-size="17" font-weight="650">Worker → 记下待补项并结束本轮</text>
+<text x="405" y="3645" fill="#163c39" font-size="20" font-weight="400">存下这句反问，并记下“纯牛奶”、原提问时间和待补指标。</text>
+<text x="405" y="3674" fill="#163c39" font-size="20" font-weight="400">这轮以“等待澄清”状态结束，释放系统运行名额。</text>
+<path d="M0 3706 L1000 3706" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="3707" width="1000" height="146" rx="0" fill="#fff"/>
+<rect x="0" y="3707" width="366" height="146" rx="0" fill="#edf3f8"/>
+<text x="32" y="3737" fill="#26577a" font-size="17" font-weight="650">小林 · 同一聊天第 2 轮</text>
+<text x="32" y="3773" fill="#163c39" font-size="23" font-weight="600">查损耗，件数和成本都要。</text>
+<path d="M356 3764 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="3737" fill="#26577a" font-size="17" font-weight="650">新轮次 → 补全条件 → 调周报工具</text>
+<text x="405" y="3770" fill="#163c39" font-size="20" font-weight="400">用“纯牛奶”匹配到 P，沿用原日期查 11 月 23 至 29 日。</text>
+<text x="405" y="3799" fill="#163c39" font-size="20" font-weight="400">小林没提仓库，于是自动读取他的默认仓 A，并复核权限。</text>
+<text x="405" y="3828" fill="#163c39" font-size="20" font-weight="400">用商品 P、A 仓和这周日期查出结果：1 件，1200 分。</text>
+<path d="M0 3852 L1000 3852" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="3853" width="1000" height="125" rx="0" fill="#fff"/>
+<rect x="0" y="3853" width="366" height="125" rx="0" fill="#eef6ec"/>
+<text x="32" y="3883" fill="#166443" font-size="17" font-weight="650">助手 · 新聊天的第一份周报</text>
+<text x="32" y="3919" fill="#163c39" font-size="23" font-weight="600">默认仓 A，11 月 23 至 29 日</text>
+<text x="32" y="3950" fill="#163c39" font-size="23" font-weight="600">净报损 1 件，成本 12 元。</text>
+<path d="M356 3910 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="3883" fill="#166443" font-size="17" font-weight="650">Worker → 存进会话二</text>
+<text x="405" y="3916" fill="#163c39" font-size="20" font-weight="400">把本轮的答复、条件和证据存进会话二，与会话一独立分开。</text>
+<path d="M0 3977 L1000 3977" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+<rect x="0" y="3978" width="1000" height="156" rx="0" fill="#fff"/>
+<rect x="0" y="3978" width="366" height="156" rx="0" fill="#eef6ec"/>
+<text x="32" y="4008" fill="#166443" font-size="17" font-weight="650">小林改仓 → 助手答复</text>
+<text x="32" y="4044" fill="#163c39" font-size="23" font-weight="600">“这次只看 B 仓。”</text>
+<text x="32" y="4075" fill="#163c39" font-size="23" font-weight="600">“同一周，B 仓净报损 3 件，</text>
+<text x="32" y="4106" fill="#163c39" font-size="23" font-weight="600">成本 36 元。”</text>
+<path d="M356 4035 h23 m-7 -6 7 6 -7 6" fill="none" stroke="#77918a" stroke-width="2"/>
+<text x="405" y="4008" fill="#166443" font-size="17" font-weight="650">Worker → 只临时改查 B 仓</text>
+<text x="405" y="4041" fill="#163c39" font-size="20" font-weight="400">商品 P 和日期不变，这次只临时把仓库换成 B 仓重查。</text>
+<text x="405" y="4070" fill="#163c39" font-size="20" font-weight="400">这轮记录存下 B 仓结果，但长期记忆里的默认仓依然是 A。</text>
+<path d="M0 4133 L1000 4133" stroke="#cdd9d3" stroke-width="1" fill="none"/>
+</g>
+</g>
+</g></svg>

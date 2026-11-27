@@ -20,6 +20,7 @@
 
 - **内网通信**　业务命令和事件使用 gRPC。业务 API 通过账号服务获取验签公钥并检查令牌，Worker 与经营查询网关向账号服务换取委托票。经营查询网关使用 MCP Streamable HTTP 调用账号、进销存、财务及已启用的支付查询工具。两种协议都以 mTLS 验证服务身份。[内部服务通信设计](psi-server/docs/内部服务通信设计.md)
 - **运行配置**　账号、进销存、财务和对话服务的进程分别从 r-nacos 加载并订阅各自的运行配置。支付服务在真实渠道阶段接入。服务发现由本地 Compose DNS 和生产 CoreDNS 提供。[配置加载、热更新与回退](psi-server/docs/分布式部署与运行.md#服务发现与配置中心)
+- **经营 Agent 总体方案**　职责、异步授权、租约与证据、单次发布门槛见[总体设计与验收](psi-agent/agent-service/docs/经营Agent总体设计与验收.md)。
 - **对话任务**　对话服务与API 写入任务，Worker 从对话库领取并写回结果。两个进程分别在本地调用 Agent 框架。[一条消息如何得到答案](psi-agent/agent-service/docs/对话服务架构与接口.md#一条消息如何得到答案)
 - **模型主备**　对话 Worker 按优先级调用主模型和备选模型。主模型故障时启用备选，定时探测确认主模型恢复后，新运行优先切回。[模型主备切换与恢复](psi-agent/agent-service/docs/模型主备切换与恢复设计.md)
 - **本期支付**　虚线框中的独立支付服务随真实渠道上线。本期联调通过财务服务内的占位实现同步返回模拟成功。[本期支付接口约定](payment-server/docs/接口设计.md#本期支付占位)
@@ -116,9 +117,9 @@ flowchart TB
 | 账号服务 | `account-server` | 单点登录/会话、令牌/判活/换票、账号/客户端/受众 | 管理全局账号、密码凭据、OIDC 会话与令牌、代理换票 | [项目架构](account-server/docs/项目架构.md) · [单点登录](account-server/docs/单点登录与会话设计.md) |
 | 进销存服务 | `psi-server` | 订单/履约/预留、商品追踪（数量/批次/序列号）、质检/效期/召回、仓储作业、库存过账/成本、交易快照/Outbox | 管理采购和销售订单、商品追踪、质检、库存预留、实收实发、库存成本和交易快照 | [项目架构](psi-server/docs/项目架构.md) |
 | 财务服务 | `finance-server` | 应收应付/往来、核销/反核销、银行账户/收款对象、资金指令/审批、对账/差异 | 管理应收应付、贷项通知、收付款凭证、核销、账龄统计和资金审批 | [项目架构](finance-server/docs/项目架构.md) |
-| 支付服务 | `payment-server` | 支付/退款单、渠道/回调/查单、人工复核、渠道对账 | 管理支付单、渠道请求尝试、退款、异步回调和渠道对账 | [项目架构](payment-server/docs/项目架构.md) |
+| 支付服务 | `payment-server` | 支付/退款单、产品路由、渠道/回调/查单、人工复核、交互动作、渠道对账 | 管理支付单、默认产品版本、渠道请求尝试、退款、异步回调、人工复核和渠道对账 | [项目架构](payment-server/docs/项目架构.md) |
 | 对话服务 | `psi-agent/agent-service` | 对话 API/Worker、模型/工具/记忆、经营查询 MCP 网关、证据 | 管理会话、单次运行、大模型与工具编排、经营查询网关和证据记录 | [对话服务架构](psi-agent/agent-service/docs/对话服务架构与接口.md) |
-| 通用对话框架 | `psi-agent/agent-framework` | 运行时、时间解析、记忆/并发 | 可嵌入业务服务的 Agent 运行时，提供时间解析、记忆和并发控制接口 | [通用对话框架](psi-agent/agent-framework/docs/通用对话框架设计.md) |
+| 通用对话框架 | `psi-agent/agent-framework` | 运行循环、工具调度、上下文 | 可嵌入的 Agent 库，提供通用工具、预算与恢复契约 | [通用对话框架](psi-agent/agent-framework/docs/通用对话框架设计.md) |
 | Web 工作台 | `psi-web` | 业务工作台、财务/审批、成员/权限、经营对话 | 提供登录、切换企业、业务操作页面、批量录入、审批和经营对话侧边栏 | [Web 架构](psi-web/docs/项目架构与模块职责.md) |
 
 > **什么是“预留”**：销售接单确认后、实际发货前，系统会按订单行把合格库存的可用量提前锁定（普通品占数量，批次品按临期先出锁定具体批次，序列号品锁定单件），防止被其他订单、调拨或报损抢占。预留只占可用量，不扣减实物库存和货值，也不产生财务应收；仓库实发过账时才核销预留并扣账，关单或冲销发货则释放或恢复对应预留。详见[业务流程与验收](psi-server/docs/业务流程与验收.md#从下单到结算)与[数据模型与库存过账](psi-server/docs/数据模型与库存过账.md#关系与约束)。
@@ -162,7 +163,7 @@ flowchart TB
 | 进销存 | [项目架构](psi-server/docs/项目架构.md) | [接口设计](psi-server/docs/接口设计.md) | [表结构](psi-server/docs/数据库表结构设计.md) | [分布式部署](psi-server/docs/分布式部署与运行.md) | [进销存 MCP](psi-server/docs/进销存服务MCP设计.md) |
 | 财务 | [项目架构](finance-server/docs/项目架构.md) | [接口设计](finance-server/docs/接口设计.md) | [表结构](finance-server/docs/数据库表结构设计.md) | [部署与运行](finance-server/docs/部署与运行.md) | [财务 MCP](finance-server/docs/财务服务MCP设计.md) |
 | 支付 | [项目架构](payment-server/docs/项目架构.md) | [接口设计](payment-server/docs/接口设计.md) | [表结构](payment-server/docs/数据库表结构设计.md) | [部署与运行](payment-server/docs/部署与运行.md) | [支付 MCP](payment-server/docs/支付服务MCP设计.md) |
-| 对话 | [对话服务](psi-agent/agent-service/docs/对话服务架构与接口.md) · [通用框架](psi-agent/agent-framework/docs/通用对话框架设计.md) | [经营查询与指标口径](psi-agent/agent-service/docs/经营查询工具与指标口径.md) · [网关调用流程](psi-agent/agent-service/docs/网关与四个服务的MCP调用流程.md) | [Agent 表结构](psi-agent/agent-service/docs/数据库表结构设计.md) | 随宿主服务部署，见[并发与记忆](psi-agent/agent-framework/docs/并发与记忆设计.md) | 四个域 MCP 入口见[工具目录](psi-agent/agent-service/docs/经营查询工具与指标口径.md#各服务的-mcp-入口) |
+| 对话 | [对话服务](psi-agent/agent-service/docs/对话服务架构与接口.md) · [通用框架](psi-agent/agent-framework/docs/通用对话框架设计.md) | [经营查询与指标口径](psi-agent/agent-service/docs/经营查询工具与指标口径.md) · [网关调用流程](psi-agent/agent-service/docs/网关与四个服务的MCP调用流程.md) | [Agent 表结构](psi-agent/agent-service/docs/数据库表结构设计.md) | [部署与运行](psi-agent/agent-service/docs/部署与运行.md) | 四个域 MCP 入口见[工具目录](psi-agent/agent-service/docs/经营查询工具与指标口径.md#各服务的-mcp-入口) |
 | Web | [模块职责](psi-web/docs/项目架构与模块职责.md) | [接口接入与权限](psi-web/docs/接口接入与权限设计.md) · [页面与流程](psi-web/docs/业务页面与操作流程.md) · [对话交互](psi-web/docs/经营对话与证据交互.md) | 无独立数据库 | 静态站点，见[模块职责](psi-web/docs/项目架构与模块职责.md#状态归属与部署) | 不在浏览器直连 |
 
 ### 跨域专题
@@ -175,13 +176,16 @@ flowchart TB
 | [安全与合规](psi-server/docs/安全与合规.md) | 潜在安全风险怎么防、岗位职责怎么分离、数据分级、操作审计、密钥管理和 Agent 的权限边界 |
 | [测试策略](psi-server/docs/测试策略.md) | 测试怎么分层、测试数据怎么准备、核心验收场景、契约测试、性能压测、故障注入和 CI 门禁 |
 | [期初建账与迁移](psi-server/docs/期初建账与迁移.md) | 系统刚上线时，旧系统的库存、应收应付、银行账户和基础档案怎么导入、对账并平滑切换 |
+| [设计决定与一期边界](finance-server/docs/设计决定与一期边界.md) | 双人复核、指令审批分离、账户快照、核销约束、事件消费、预收/预付边界和一期不做的总账/税务/发票 |
+| [物流费用与库存损耗](finance-server/docs/物流费用与库存损耗设计.md) | 报损计价、调拨途损、运费等归属、承运商应付与核销 |
 | [资金账户与收款对象](finance-server/docs/资金账户与收款对象.md) | 公司银行账户、供应商收款账号怎么管、改账号为什么要复核，以及渠道手续费怎么记 |
 | [运行与数据生命周期](psi-server/docs/运行与数据生命周期.md) | 消息发失败了怎么进死信队列和重放、报表怎么投影、监控告警、数据库分区归档、SLO 和故障演练 |
 | [相似开源项目调研](psi-server/docs/相似开源项目调研.md) | 参考了 Odoo 的效期管理、ERPNext 的分次退货、Hyperswitch 的退款查单 |
+| [UUID 主键与时钟回拨调研](psi-server/docs/UUID主键与时钟回拨开源调研.md) | 为什么用 UUIDv7、各开源实现如何处理时钟回拨、跨进程顺序边界与最小验证 |
 | [应收应付与核销调研](finance-server/docs/应收应付与核销开源调研.md) | 参考了 Odoo 和 ERPNext 在核销、反核销以及回溯历史账龄上的做法 |
 | [账号权限调研](account-server/docs/账号权限开源调研.md) | 参考了 Keycloak 的受众映射、Casbin 的按企业/仓库隔离角色 |
 | [国内支付渠道调研](payment-server/docs/国内支付渠道开源调研.md) | 银联、支付宝、微信支付在退款和对账上的具体差异和踩坑点 |
-| [Agent 开源调研](psi-agent/agent-framework/docs/开源调研与验证.md) | 参考了 LangGraph 的检查点机制和 MCP 官方 Rust SDK |
+| [Agent 开源调研](psi-agent/agent-service/docs/开源调研与验证.md) | 参考了 LangGraph 的检查点机制和 MCP 官方 Rust SDK |
 
 ## 阅读顺序
 
@@ -192,7 +196,7 @@ flowchart TB
 - **前端开发**：Web 模块职责 → 接口接入与权限 → 业务页面与流程 → 经营对话与证据交互。
 - **财务与资金**：财务项目架构 → 财务表结构 → 核销验收用例 → 资金账户与收款对象 → 支付项目架构。
 - **运维与安全**：分布式部署与运行 → 运行与数据生命周期 → 安全与合规 → 期初建账与迁移。
-- **Agent 开发**：通用对话框架 → 时间解析器 → 并发与记忆 → 对话服务 → Agent 表结构 → 经营查询工具与指标口径。
+- **Agent 开发**：[通用对话框架](psi-agent/agent-framework/docs/通用对话框架设计.md) → [经营对话运行流程与长图](psi-agent/agent-service/docs/经营对话运行流程.md) → 对话服务接口 → Agent 表结构 → 经营查询工具与指标口径。
 
 ## 全局约定
 
@@ -213,6 +217,8 @@ flowchart TB
 
 把目前已经做到哪一步、还有哪些坑没填说清楚，方便后续接手的人心里有数：
 
+- **一期定位是应收应付与资金收付子账**：登记往来、收付款、核销、对账和资金指令；**不含**总账、会计期间关账、税务申报、发票管理和法定财务报表。金额按含税成交价记录，报表必须标明使用提交时间还是银行日期。详见[设计决定与一期边界](finance-server/docs/设计决定与一期边界.md)。
+- **资金控制已收紧**：手工银行/现金凭证必须由制单人以外的审批人或对账员复核后才计入可分配额；收款、付款、退款三类资金指令都必须由申请人以外的另一人审批；付款使用审批时的账户快照。详见[财务岗位与收付款流程分工](finance-server/docs/财务岗位与收付款流程分工.md)。
 - **本期支付先走模拟**：在联调环境里，调用收款、付款和退款接口会同步返回模拟成功的结果；真实的银行/三方渠道接入留到下一阶段再上，正式账套目前只录入核实过的线下资金凭证。详见[本期支付接口约定](payment-server/docs/接口设计.md#本期支付占位)。
 - **设计进度**　文档覆盖四条核心业务链路、Agent 经营查询、Web 工作台、内部通信和各服务的数据库表结构。
 - **已有验证只是本地跑的**：文档里提到的 L3 实验（用 PGlite 跑建表、验证余额和状态流转）是作者在本地手动跑通的，还不是自动化的持续集成结果；真正的双连接并发抢锁、支付渠道沙箱和端到端联调要等编码阶段去验证。

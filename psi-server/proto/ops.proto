@@ -1,0 +1,71 @@
+syntax = "proto3";
+package ops.v1;
+
+service DeadLetterService {
+  rpc List(ListDeadLettersRequest) returns (ListDeadLettersResponse);
+  rpc Replay(ReplayDeadLetterRequest) returns (ReplayDeadLetterResponse);
+  rpc Discard(DiscardDeadLetterRequest) returns (ReplayDeadLetterResponse);
+}
+
+message DeadLetterKey {
+  string org_id = 1;
+  string event_id = 2;
+  // outbox destination or inbox producer. PSI currently uses finance in both directions.
+  string peer = 3;
+  string direction = 4;
+}
+
+message DeadLetterCursor {
+  string failed_at = 1;
+  string event_id = 2;
+}
+
+message ListDeadLettersRequest {
+  string org_id = 1;
+  string direction = 2;
+  string peer = 3;
+  string status = 4;
+  string event_type = 5;
+  string from = 6;
+  string until = 7;
+  uint32 limit = 8;
+  DeadLetterCursor cursor = 9;
+}
+
+message DeadLetter {
+  DeadLetterKey key = 1;
+  string aggregate_id = 2;
+  int64 aggregate_version = 3;
+  string event_type = 4;
+  string failed_at = 5;
+  int32 attempts = 6;
+  string status = 7;
+  string error_code = 8;
+}
+
+message ListDeadLettersResponse {
+  repeated DeadLetter items = 1;
+  DeadLetterCursor next_cursor = 2;
+}
+
+message ReplayDeadLetterRequest {
+  DeadLetterKey key = 1;
+  string idempotency_key = 2;
+  string expected_failed_at = 3;
+  string reason = 4;
+}
+
+message ReplayDeadLetterResponse {
+  DeadLetterKey key = 1;
+  string aggregate_id = 2;
+  int64 aggregate_version = 3;
+  string failed_at = 4;
+  string status = 5;
+}
+
+message DiscardDeadLetterRequest {
+  DeadLetterKey key = 1;
+  string idempotency_key = 2;
+  string reason = 3;
+  string approved_by = 4;
+}
