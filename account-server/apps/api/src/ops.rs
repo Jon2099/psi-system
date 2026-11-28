@@ -100,7 +100,7 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<()> {
     }
     let [first, ..] = args.as_slice() else {
         bail!(
-            "usage: account-api bootstrap-admin LOGIN | register-client ID REDIRECT AUDIENCE [LOGOUT] | erase-login-name SUBJECT"
+            "usage: account-api bootstrap-admin LOGIN | register-client ID REDIRECT AUDIENCE [LOGOUT] | add-client-audience ID AUDIENCE | erase-login-name SUBJECT"
         );
     };
     let url =
@@ -149,6 +149,37 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<()> {
             audit.insert(&mut tx).await?;
             tx.commit().await?;
             println!("{}", json!({"client_id":id,"audience":audience}));
+        }
+        "add-client-audience" if args.len() == 2 => {
+            let audience = &args[1];
+            ensure!(
+                client::identifier(first)
+                    && !client::reserved_workload(first)
+                    && resources(&issuer()?)?
+                        .values()
+                        .any(|known| known == audience),
+                "unknown client or resource audience"
+            );
+            let mut tx = db.begin().await?;
+            let public: Option<String> = sqlx::query_scalar(
+                "select kind from oauth_client where client_id=$1 and enabled for update",
+            )
+            .bind(first)
+            .fetch_optional(&mut *tx)
+            .await?;
+            ensure!(
+                public.as_deref() == Some("public"),
+                "enabled public client required"
+            );
+            let inserted = sqlx::query("insert into client_audience(client_id,audience) values($1,$2) on conflict do nothing")
+                .bind(first).bind(audience).execute(&mut *tx).await?;
+            if inserted.rows_affected() == 1 {
+                let mut audit = Audit::new("client_config", None, None);
+                audit.target = Some(("oauth_client", first));
+                audit.detail = json!({"version":1,"operation":"add_audience","audience":audience});
+                audit.insert(&mut tx).await?;
+            }
+            tx.commit().await?;
         }
         "erase-login-name" if args.len() == 1 => {
             let sub: Uuid = first.parse()?;
@@ -247,7 +278,7 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<()> {
             audit.insert(&mut tx).await?;
             tx.commit().await?;
         }
-        "configure-agent-edge" if args.len() == 2 => {
+        "configure-agent-edge" | "ensure-agent-edge" if args.len() == 2 => {
             let target = first.as_str();
             let enabled = match args[1].as_str() {
                 "enable" => true,
@@ -291,6 +322,15 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<()> {
                 .await?;
             sqlx::query("insert into client_audience(client_id,audience) values($1,$2) on conflict do nothing")
                 .bind(actor).bind(target).execute(&mut *tx).await?;
+            if command == "ensure-agent-edge" {
+                let same: bool = sqlx::query_scalar("select exists (select 1 from delegation_edge
+                    where actor_client=$1 and source_aud=$2 and target_aud=$3 and enabled=$4 and allowed_scopes=$5)")
+                    .bind(actor).bind(source).bind(target).bind(enabled).bind(&scopes).fetch_one(&mut *tx).await?;
+                if same {
+                    tx.commit().await?;
+                    return Ok(());
+                }
+            }
             let version: i64 = sqlx::query_scalar("insert into delegation_edge(actor_client,source_aud,target_aud,enabled,allowed_scopes)
                 values($1,$2,$3,$4,$5) on conflict(actor_client,source_aud,target_aud) do update
                 set enabled=excluded.enabled,allowed_scopes=excluded.allowed_scopes,version=delegation_edge.version+1,updated_at=clock_timestamp()

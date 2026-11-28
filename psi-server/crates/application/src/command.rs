@@ -15,6 +15,7 @@ pub enum Error {
     Invalid,
     Denied,
     Hidden,
+    WarehouseScopeUnavailable,
     Conflict,
     MemberExists,
     MemberVersion(i64),

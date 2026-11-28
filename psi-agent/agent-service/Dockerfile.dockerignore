@@ -1,0 +1,16 @@
+**
+!psi-agent/
+!psi-agent/**
+!account-server/
+!account-server/Cargo.toml
+!account-server/Cargo.lock
+!account-server/proto/
+!account-server/proto/**
+!account-server/apps/
+!account-server/apps/api/
+!account-server/apps/api/Cargo.toml
+!account-server/crates/
+!account-server/crates/**
+psi-agent/target
+psi-agent/**/.DS_Store
+psi-agent/**/docs

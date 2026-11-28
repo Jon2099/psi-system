@@ -1,0 +1,38 @@
+{
+	auto_https disable_redirects
+	default_sni {$PSI_ACCOUNT_HOST}
+	skip_install_trust
+}
+
+https://{$PSI_ACCOUNT_HOST}:443 {
+	tls internal
+
+	handle /agent/api/v1/* {
+		uri strip_prefix /agent
+		reverse_proxy agent-api:8080 {
+			header_up X-PSI-Agent-Edge {$PSI_AGENT_EDGE_TOKEN}
+			flush_interval -1
+		}
+	}
+
+	handle /finance/api/v1/* {
+		uri strip_prefix /finance
+		reverse_proxy {$PSI_AGENT_FINANCE_WEB:host.docker.internal:8082}
+	}
+
+	handle /api/v1/* {
+		reverse_proxy {$PSI_AGENT_PSI_WEB:host.docker.internal:8081}
+	}
+
+	@account path /readyz /healthz /admin/* /oauth/* /session/* /.well-known/* /jwks /jwks.json /assets/account/*
+	handle @account {
+		reverse_proxy account:8080 {
+			header_up X-PSI-Client-IP {remote_host}
+			header_up X-PSI-Proxy-Token {$PSI_ACCOUNT_PROXY_TOKEN}
+		}
+	}
+
+	handle {
+		reverse_proxy workbench:8080
+	}
+}

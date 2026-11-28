@@ -2,7 +2,7 @@ use crate::{
     App, Failure, Reply,
     admin::verify_with_budget,
     client::{self, Lock},
-    token::lock_audience,
+    token::{LOGIN_NAME_SCOPE, lock_audience, login_name_audience},
 };
 use account_identity::{digest, is_token, login_name, random_token, sha256};
 use account_storage::{Audit, Session, cookie_session, lock_session, now, revoke_sessions};
@@ -343,10 +343,24 @@ fn known_scopes(input: &str, audience: &str) -> Option<Vec<String>> {
     (scopes.contains("openid")
         && scopes.iter().all(|scope| match *scope {
             "openid" | "offline_access" => true,
+            LOGIN_NAME_SCOPE => login_name_audience(audience),
             "account.admin" | "account.read" | "client.write" => audience == "psi-account-admin",
             scope => audience == crate::delegation::ROOT && crate::delegation::read_scope(scope),
         }))
     .then(|| scopes.into_iter().map(str::to_owned).collect())
+}
+
+#[cfg(test)]
+#[test]
+fn login_name_scope_is_limited_to_business_sign_in() {
+    let request = format!("openid {LOGIN_NAME_SCOPE}");
+    for audience in ["psi-api", "finance-api"] {
+        assert!(known_scopes(&request, audience).is_some());
+    }
+    for audience in ["psi-account-admin", crate::delegation::ROOT] {
+        assert!(known_scopes(&request, audience).is_none());
+        assert!(known_scopes("openid", audience).is_some());
+    }
 }
 
 async fn check_admin(db: &mut PgConnection, session: &Session, audience: &str) -> Reply<bool> {
@@ -369,7 +383,11 @@ async fn consent_needed(
     if request.org_id.is_some() {
         return Ok(true);
     }
-    if !request.scopes.iter().any(|scope| scope == "offline_access") {
+    if !request
+        .scopes
+        .iter()
+        .any(|scope| scope == "offline_access" || scope == LOGIN_NAME_SCOPE)
+    {
         return Ok(false);
     }
     let approved: bool = sqlx::query_scalar("select exists(select 1 from oauth_grant
@@ -404,8 +422,13 @@ async fn consent_page(
     } else {
         ""
     };
+    let identity = if request.scopes.iter().any(|s| s == LOGIN_NAME_SCOPE) {
+        "<p>此应用可在工作台显示你的登录名。</p>"
+    } else {
+        ""
+    };
     let content = format!(
-        "<p>允许 {} 访问 {}{refresh}。</p>{org}<p>权限范围：{}</p>\
+        "<p>允许 {} 访问 {}{refresh}。</p>{org}{identity}<p>权限范围：{}</p>\
         <button name=\"decision\" value=\"allow\">同意</button> <button name=\"decision\" value=\"deny\">拒绝</button>",
         escaped(client_name),
         escaped(&request.audience),

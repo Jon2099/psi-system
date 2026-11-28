@@ -9,6 +9,7 @@ const props = defineProps<{
   resource: 'skus' | 'partners'
   read: ScopedRead
   locked: boolean
+  optional?: boolean
 }>()
 const selection = defineModel<Item>()
 const inputId = useId()
@@ -74,7 +75,7 @@ onUnmounted(() => request.abort())
     </div>
     <label class="form-label" :for="choiceId">{{ label }}</label>
     <div class="search">
-      <select :id="choiceId" :value="selection?.id || ''" required :disabled="locked" @change="choose(($event.target as HTMLSelectElement).value)">
+      <select :id="choiceId" :value="selection?.id || ''" :required="!optional" :disabled="locked" @change="choose(($event.target as HTMLSelectElement).value)">
         <option value="">请选择{{ label }}</option>
         <option v-for="item in choices" :key="item.id" :value="item.id">{{ item.name }} · {{ item.code }}</option>
       </select>

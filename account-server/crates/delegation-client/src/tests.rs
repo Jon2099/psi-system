@@ -3,13 +3,17 @@ use rpc::{
     token_service_server::{TokenService, TokenServiceServer},
     *,
 };
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tonic::{Request, Response, transport::Server};
 
 #[derive(Default)]
 struct Issuer {
     calls: AtomicU32,
+    verified_calls: AtomicU32,
+    busy_replies: AtomicU32,
     ttl: AtomicU32,
+    verified_unavailable: AtomicBool,
+    identity_unavailable: AtomicBool,
 }
 #[tonic::async_trait]
 impl TokenService for Issuer {
@@ -18,6 +22,18 @@ impl TokenService for Issuer {
         _: Request<ExchangeRequest>,
     ) -> Result<Response<ExchangeResponse>, Status> {
         let sequence = self.calls.fetch_add(1, Ordering::SeqCst);
+        if self
+            .busy_replies
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(Status::unavailable("EXCHANGE_BUSY"));
+        }
+        if self.identity_unavailable.load(Ordering::SeqCst) {
+            return Err(Status::unavailable("IDENTITY_UNAVAILABLE"));
+        }
         tokio::time::sleep(Duration::from_millis(15)).await;
         Ok(Response::new(ExchangeResponse {
             access_token: sequence.to_string(),
@@ -29,6 +45,10 @@ impl TokenService for Issuer {
         &self,
         req: Request<ExchangeVerifiedRequest>,
     ) -> Result<Response<ExchangeResponse>, Status> {
+        self.verified_calls.fetch_add(1, Ordering::SeqCst);
+        if self.verified_unavailable.load(Ordering::SeqCst) {
+            return Err(Status::unimplemented("verified exchange unavailable"));
+        }
         let req = req.into_inner();
         let context = req.operation.expect("operation");
         if req.admission != context.run_id {
@@ -54,10 +74,12 @@ impl TokenService for Issuer {
     }
 }
 
-#[tokio::test]
-async fn reuse_on_the_wire_and_isolate_the_parent_and_permissions() {
-    let issuer = Arc::new(Issuer::default());
-    issuer.ttl.store(120, Ordering::SeqCst);
+async fn start_issuer(
+    issuer: &Arc<Issuer>,
+) -> (
+    Channel,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let service = TokenServiceServer::from_arc(issuer.clone());
@@ -71,6 +93,14 @@ async fn reuse_on_the_wire_and_isolate_the_parent_and_permissions() {
         .connect()
         .await
         .unwrap();
+    (channel, server)
+}
+
+#[tokio::test]
+async fn reuse_on_the_wire_and_isolate_the_parent_and_permissions() {
+    let issuer = Arc::new(Issuer::default());
+    issuer.ttl.store(120, Ordering::SeqCst);
+    let (channel, server) = start_issuer(&issuer).await;
     let gateway = DelegationClient::gateway(channel.clone());
     let grant = GrantContext {
         grant_id: Uuid::now_v7(),
@@ -207,11 +237,84 @@ async fn reuse_on_the_wire_and_isolate_the_parent_and_permissions() {
             .bearer(),
         first.bearer()
     );
+    issuer.verified_unavailable.store(true, Ordering::SeqCst);
+    let legacy = AdmissionOperation {
+        run_id: "legacy-replica".into(),
+        ..other
+    };
+    let calls = issuer.calls.load(Ordering::SeqCst);
+    assert!(matches!(
+        worker.verified_ticket(grant, "bound", &scopes, "legacy-replica", &legacy).await,
+        Err(error) if error.code() == tonic::Code::Unimplemented
+    ));
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), calls);
     let _busy = worker.exchanges.acquire_many(2).await.unwrap();
     let calls = issuer.calls.load(Ordering::SeqCst);
     assert!(
         matches!(worker.ticket(grant,"root","agent-mcp",&scopes).await, Err(e) if e.code()==tonic::Code::Unavailable)
     );
     assert_eq!(issuer.calls.load(Ordering::SeqCst), calls);
+    server.abort();
+}
+
+#[tokio::test]
+async fn retries_only_one_typed_capacity_rejection() {
+    let issuer = Arc::new(Issuer::default());
+    issuer.ttl.store(120, Ordering::SeqCst);
+    let (channel, server) = start_issuer(&issuer).await;
+    let worker = DelegationClient::worker(channel.clone());
+    let gateway = DelegationClient::gateway(channel);
+    let grant = GrantContext {
+        grant_id: Uuid::now_v7(),
+        subject: Uuid::now_v7(),
+        org_id: Uuid::now_v7(),
+    };
+    let scopes = vec!["inventory.read".into()];
+    let op = AdmissionOperation {
+        run_id: "first".into(),
+        ..Default::default()
+    };
+
+    issuer.busy_replies.store(1, Ordering::SeqCst);
+    let ticket = worker
+        .verified_ticket(grant, "bound", &scopes, "first", &op)
+        .await
+        .unwrap();
+    assert_eq!(ticket.bearer(), "1");
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(issuer.verified_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        worker
+            .verified_ticket(grant, "bound", &scopes, "first", &op)
+            .await
+            .unwrap()
+            .bearer(),
+        "1"
+    );
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 2);
+
+    issuer.busy_replies.store(3, Ordering::SeqCst);
+    let result = gateway.ticket(grant, "parent", "psi-mcp", &scopes).await;
+    assert!(
+        matches!(result, Err(e) if e.code() == Code::Unavailable && e.message() == "EXCHANGE_BUSY")
+    );
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(issuer.busy_replies.load(Ordering::SeqCst), 1);
+
+    issuer.busy_replies.store(0, Ordering::SeqCst);
+    issuer.identity_unavailable.store(true, Ordering::SeqCst);
+    let result = gateway.ticket(grant, "parent", "psi-mcp", &scopes).await;
+    assert!(
+        matches!(result, Err(e) if e.code() == Code::Unavailable && e.message() == "IDENTITY_UNAVAILABLE")
+    );
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 5);
+    issuer.identity_unavailable.store(false, Ordering::SeqCst);
+    assert!(
+        gateway
+            .ticket(grant, "parent", "psi-mcp", &scopes)
+            .await
+            .is_ok()
+    );
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 6);
     server.abort();
 }

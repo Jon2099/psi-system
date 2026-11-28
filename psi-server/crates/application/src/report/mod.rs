@@ -38,6 +38,14 @@ pub struct InventoryPeriod {
     #[serde(flatten)]
     pub period: Period,
     pub include_transit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<InventoryGrouping>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InventoryGrouping {
+    Warehouse,
 }
 
 #[derive(Default, Clone, Copy, Deserialize, Serialize)]
@@ -102,6 +110,11 @@ const SUMMARY_FIELDS: &[&str] = &[
     "missing",
     "sku_id",
     "sku_name",
+    "sku_specification",
+    "warehouse_id",
+    "warehouse_name",
+    "warehouse_code",
+    "in_transit",
     "base_unit",
     "opening_qty",
     "closing_qty",
@@ -271,6 +284,13 @@ pub struct Evidence {
     #[serde(flatten)]
     pub data: Value,
 }
+
+#[derive(Clone, Copy)]
+pub enum EvidenceRows {
+    All,
+    NetLoss,
+}
+
 pub async fn evidence(
     kind: Kind,
     db: &mut PgConnection,
@@ -280,9 +300,11 @@ pub async fn evidence(
     after: i32,
     limit: i64,
 ) -> Result<Vec<Evidence>> {
-    Ok(evidence_page(kind, db, org, member, id, after, limit)
-        .await?
-        .0)
+    Ok(
+        evidence_page(kind, db, org, member, id, after, limit, EvidenceRows::All)
+            .await?
+            .0,
+    )
 }
 
 pub async fn evidence_page(
@@ -293,24 +315,90 @@ pub async fn evidence_page(
     id: Uuid,
     after: i32,
     limit: i64,
+    selection: EvidenceRows,
 ) -> Result<(Vec<Evidence>, Value)> {
     let (header, cost) = access(kind, db, org, member, id, false).await?;
+    let net_loss = matches!(selection, EvidenceRows::NetLoss);
+    if net_loss && header.params["loss_basis"] != "net_posted_loss" {
+        return Err(Error::Hidden);
+    }
     let (plain, costs): (&[&str], &[&str]) = match kind {
         Kind::Inventory => (EVIDENCE_FIELDS, &["delta_value_minor"]),
         Kind::Sales => (SALES_EVIDENCE, SALES_COST),
     };
-    let rows:Vec<Evidence>=sqlx::query_as("SELECT r.row_no,(SELECT coalesce(jsonb_object_agg(f.key,f.value),'{}')
+    let rows: Vec<Evidence> = sqlx::query_as(
+        "SELECT r.row_no,(SELECT coalesce(jsonb_object_agg(f.key,f.value),'{}')
         FROM jsonb_each(r.data) f WHERE (f.key=ANY($5) AND NOT (r.field_tags ? f.key))
             OR ($6 AND f.key=ANY($7) AND r.field_tags->>f.key='cost')) AS data
-        FROM report_snapshot_row r WHERE r.org_id=$1 AND r.snapshot_id=$2 AND r.row_no>$3 ORDER BY r.row_no LIMIT $4")
-        .bind(org).bind(id).bind(after).bind(limit).bind(plain).bind(cost).bind(costs).fetch_all(db).await?;
-    Ok((rows, header.metadata(id, cost)?))
+        FROM report_snapshot_row r WHERE r.org_id=$1 AND r.snapshot_id=$2 AND r.row_no>$3
+            AND (NOT $8 OR r.data->'loss' = 'true'::jsonb) ORDER BY r.row_no LIMIT $4",
+    )
+    .bind(org)
+    .bind(id)
+    .bind(after)
+    .bind(limit)
+    .bind(plain)
+    .bind(cost)
+    .bind(costs)
+    .bind(net_loss)
+    .fetch_all(db)
+    .await?;
+    let mut metadata = header.metadata(id, cost)?;
+    if net_loss {
+        metadata["row_kind"] = json!("net_loss");
+    }
+    Ok((rows, metadata))
 }
+pub async fn agent_loss_ranking(
+    db: &mut PgConnection,
+    org: Uuid,
+    member: Uuid,
+    snapshot: Uuid,
+    by_cost: bool,
+    limit: i64,
+) -> Result<Value> {
+    let (header, cost) = access(Kind::Inventory, db, org, member, snapshot, false).await?;
+    if header.params["loss_basis"] != "net_posted_loss" {
+        return Err(Error::Hidden);
+    }
+    if by_cost && !cost {
+        return Err(Error::Denied);
+    }
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "WITH totals AS (
+            SELECT data->>'sku_id' sku_id,data->>'lot_id' lot_id,data->>'internal_no' lot_no,
+                data->>'base_unit' unit,-sum((data->>'delta_qty')::numeric) qty,
+                CASE WHEN $4 THEN -sum((data->>'delta_value_minor')::numeric) END amount
+            FROM report_snapshot_row WHERE org_id=$1 AND snapshot_id=$2 AND data->>'loss'='true'
+                AND data ? 'lot_id'
+            GROUP BY 1,2,3,4
+         ), ranked AS (
+            SELECT *,row_number() OVER (PARTITION BY CASE WHEN $4 THEN NULL ELSE unit END
+                ORDER BY CASE WHEN $4 THEN amount ELSE qty END DESC,sku_id,lot_id) rank
+            FROM totals WHERE CASE WHEN $4 THEN amount ELSE qty END>0
+         )
+         SELECT jsonb_strip_nulls(jsonb_build_object('sku_id',sku_id,'lot_id',lot_id,'lot_no',lot_no,
+            'base_unit',unit,'loss_qty',qty::text,'loss_value_minor',amount::text,'rank',rank))
+         FROM ranked WHERE rank<=$3 ORDER BY unit,rank",
+    ).bind(org).bind(snapshot).bind(limit).bind(by_cost).fetch_all(db).await?;
+    let mut result = header.metadata(snapshot, cost)?;
+    result["rows"] = json!(rows);
+    result["rank_by"] = json!(if by_cost { "cost" } else { "quantity" });
+    Ok(result)
+}
+
 pub async fn create(pool: &PgPool, cmd: Command<'_>, input: InventoryPeriod) -> Result<Value> {
-    build(pool, cmd, Input::Inventory(input)).await
+    build(pool, cmd, Input::Inventory(input), false).await
+}
+pub async fn create_agent_inventory(
+    pool: &PgPool,
+    cmd: Command<'_>,
+    input: InventoryPeriod,
+) -> Result<Value> {
+    build(pool, cmd, Input::Inventory(input), true).await
 }
 pub async fn sales(pool: &PgPool, cmd: Command<'_>, input: SalesPeriod) -> Result<Value> {
-    build(pool, cmd, Input::Sales(input)).await
+    build(pool, cmd, Input::Sales(input), false).await
 }
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -318,7 +406,12 @@ enum Input {
     Inventory(InventoryPeriod),
     Sales(SalesPeriod),
 }
-async fn build(pool: &PgPool, cmd: Command<'_>, mut request: Input) -> Result<Value> {
+async fn build(
+    pool: &PgPool,
+    cmd: Command<'_>,
+    mut request: Input,
+    agent_loss_basis: bool,
+) -> Result<Value> {
     let (kind, input) = match &mut request {
         Input::Inventory(i) => (Kind::Inventory, &mut i.period),
         Input::Sales(s) => (Kind::Sales, &mut s.period),
@@ -366,7 +459,11 @@ async fn build(pool: &PgPool, cmd: Command<'_>, mut request: Input) -> Result<Va
     let org = cmd.org;
     let member = cmd.require_any_role(&mut tx, kind.roles()).await?;
     let id = Uuid::now_v7();
-    let hash = Sha256::digest(serde_json::to_vec(&request).expect("serializable report query"));
+    let mut logical_request = serde_json::to_vec(&request).expect("serializable report query");
+    if agent_loss_basis {
+        logical_request.extend_from_slice(b"\0net_posted_loss");
+    }
+    let hash = Sha256::digest(logical_request);
     if let Some(receipt) = cmd.claim(&mut tx, member, kind.action(), id, &hash).await? {
         let existing = serde_json::from_value(receipt["id"].clone()).map_err(|_| Error::State)?;
         let reply = summary(kind, &mut tx, org, member, existing).await?;
@@ -388,7 +485,10 @@ async fn build(pool: &PgPool, cmd: Command<'_>, mut request: Input) -> Result<Va
     }
     cmd.authorize_warehouses(&mut tx, member, &mut wh, false)
         .await
-        .map_err(Error::hide_denied)?;
+        .map_err(|error| match error {
+            Error::Denied if agent_loss_basis && !implicit => Error::WarehouseScopeUnavailable,
+            other => other.hide_denied(),
+        })?;
     let (cost,zone):(bool,bool)=sqlx::query_as("SELECT cost_access,EXISTS(SELECT FROM pg_timezone_names WHERE name=$3) FROM member WHERE org_id=$1 AND id=$2")
         .bind(org).bind(member).bind(&input.timezone).fetch_one(&mut *tx).await?;
     if kind == Kind::Sales && !cost {
@@ -415,6 +515,12 @@ async fn build(pool: &PgPool, cmd: Command<'_>, mut request: Input) -> Result<Va
     match &request {
         Input::Inventory(i) => {
             let transit = i.include_transit.unwrap_or(implicit);
+            if let Some(group) = i.group_by {
+                params["group_by"] = json!(group);
+            }
+            if agent_loss_basis {
+                params["loss_basis"] = json!("net_posted_loss");
+            }
             params["include_transit"] = json!(transit);
             params["time_field"] = json!(if start_day.is_some() {
                 "stock_doc.business_date"
@@ -437,6 +543,8 @@ async fn build(pool: &PgPool, cmd: Command<'_>, mut request: Input) -> Result<Va
                 .bind(end_time)
                 .bind(cost)
                 .bind(params)
+                .bind(agent_loss_basis)
+                .bind(i.group_by.is_some())
                 .execute(&mut *tx)
                 .await?;
         }

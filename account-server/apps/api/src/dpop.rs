@@ -106,6 +106,7 @@ fn protected<T: DeserializeOwned>(jwt: &str) -> Option<T> {
 pub struct NonceKeys {
     current: Vec<u8>,
     previous: Option<Vec<u8>>,
+    intake_after: Option<DateTime<Utc>>,
 }
 
 impl NonceKeys {
@@ -127,7 +128,22 @@ impl NonceKeys {
                 None => crate::hmac_key("ACCOUNT_HMAC_KEY")?,
             },
             previous: configured("ACCOUNT_DPOP_PREVIOUS_NONCE_KEY")?,
+            intake_after: env::var("ACCOUNT_DPOP_INTAKE_AFTER")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|value| value.parse())
+                .transpose()
+                .context("invalid ACCOUNT_DPOP_INTAKE_AFTER")?,
         })
+    }
+
+    pub async fn check_intake(&self, db: &mut PgConnection) -> Reply<()> {
+        if let Some(after) = self.intake_after
+            && account_storage::now(db).await? < after
+        {
+            return Err(Failure::oauth(503, "temporarily_unavailable"));
+        }
+        Ok(())
     }
 
     fn challenge(key: &[u8], issuer: &str, jkt: &str, window: i64) -> String {
@@ -327,6 +343,17 @@ pub fn admission_expiry(
                 && op.read_id.is_empty()
                 && op.evidence_id.is_empty()
         }
+        "organization_read" => {
+            receipt.read_id.is_some()
+                && receipt.evidence_id.is_none()
+                && receipt.read_id == Uuid::parse_str(&op.read_id).ok()
+                && op.evidence_id.is_empty()
+                && scopes.len() == 1
+                && matches!(
+                    scopes[0].as_str(),
+                    "psi.inventory.read" | "finance.items.read"
+                )
+        }
         "evidence_read" => {
             receipt.read_id.is_some()
                 && receipt.evidence_id.is_some()
@@ -350,6 +377,7 @@ mod tests {
         let keys = NonceKeys {
             current: vec![1; 32],
             previous: Some(vec![2; 32]),
+            intake_after: None,
         };
         let challenge = NonceKeys::challenge(&[2; 32], "issuer", "key", 100);
         assert!(keys.accepts(&challenge, "issuer", "key", 100));
@@ -360,6 +388,7 @@ mod tests {
         let retired = NonceKeys {
             current: keys.current,
             previous: None,
+            intake_after: None,
         };
         assert!(!retired.accepts(&challenge, "issuer", "key", 100));
     }

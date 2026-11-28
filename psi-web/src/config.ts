@@ -1,7 +1,7 @@
 import type { Domain } from './types'
 
 export const servicePaths: Record<Domain, string | undefined> = {
-  psi: import.meta.env.VITE_PSI_PATH || '/api/v1',
+  psi: (import.meta.env.VITE_PSI_PATH ?? '/api/v1') || undefined,
   finance: import.meta.env.VITE_FINANCE_PATH || undefined,
 }
 export const audiences: Record<Domain, string> = { psi: 'psi-api', finance: 'finance-api' }
@@ -10,3 +10,12 @@ export const oidcClientId: string = import.meta.env.VITE_OIDC_CLIENT_ID || 'psi-
 export const issuers = {
   account: new URL(import.meta.env.VITE_ACCOUNT_ISSUER || window.location.origin).href.replace(/\/$/, ''),
 }
+
+export const agentPath: string | undefined = import.meta.env.VITE_AGENT_PATH || undefined
+export const agentPreferencesPath = '/agent/preferences'
+export const agentAudience = 'agent-api'
+export const agentScopes: string = import.meta.env.VITE_AGENT_SCOPES || [
+  'psi.inventory.read', 'psi.lot.read', 'psi.order.read', 'finance.items.read',
+  'finance.allocations.read', 'finance.instructions.read', 'finance.differences.read',
+  'account.self.read',
+].join(' ')

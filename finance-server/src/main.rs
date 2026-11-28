@@ -1,6 +1,6 @@
 use anyhow::{Context, anyhow, ensure};
 use finance_server::{
-    App, bootstrap_admin, issue_snapshot, migrate, router, run_grpc, run_mcp, run_worker,
+    App, bootstrap_admin, issue_snapshot_at, migrate, router, run_grpc, run_mcp, run_worker,
     seed_simulation, verify_mode,
 };
 use finance_server::{
@@ -62,16 +62,48 @@ async fn main() -> anyhow::Result<()> {
     let simulation = mode == "simulation";
     let mut args = env::args().skip(1);
     let action = args.next().unwrap_or_else(|| "serve".into());
+    let database_setting = match action.as_str() {
+        "history-bootstrap" | "history-worker" => "FINANCE_HISTORY_DATABASE_URL",
+        _ => "FINANCE_DATABASE_URL",
+    };
+    let database_url = required(database_setting)?;
     let db = PgPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(Duration::from_secs(5))
-        .connect(&required("FINANCE_DATABASE_URL")?)
+        .connect(&database_url)
         .await?;
     if action == "migrate" {
         return migrate(&db, simulation).await;
     }
     verify_mode(&db, simulation).await?;
     match action.as_str() {
+        "history-bootstrap" => {
+            let slot = args.next().context("expected logical slot name")?;
+            let snapshot = args.next().context("expected exported snapshot name")?;
+            let lsn = args
+                .next()
+                .context("expected slot consistent WAL position")?;
+            let timeline = args.next().context("expected source timeline")?.parse()?;
+            ensure!(
+                args.next().is_none(),
+                "unexpected finance history arguments"
+            );
+            println!(
+                "{}",
+                finance_server::bootstrap_history(&db, &slot, &snapshot, &lsn, timeline).await?
+            );
+            return Ok(());
+        }
+        "history-worker" => {
+            let once = match args.next().as_deref() {
+                None => false,
+                Some("--once") => true,
+                _ => return Err(anyhow!("unexpected history-worker argument")),
+            };
+            ensure!(args.next().is_none(), "unexpected history-worker arguments");
+            db.close().await;
+            return finance_server::consume_history(&database_url, once).await;
+        }
         "seed-simulation" => {
             println!("{}", seed_simulation(&db).await?);
             return Ok(());
@@ -85,7 +117,9 @@ async fn main() -> anyhow::Result<()> {
         }
         "issue-snapshot" => {
             let org = args.next().context("expected org_id")?.parse()?;
-            println!("{}", issue_snapshot(&db, org).await?);
+            let cutoff = args.next().map(|value| value.parse()).transpose()?;
+            ensure!(args.next().is_none(), "expected at most one cutoff");
+            println!("{}", issue_snapshot_at(&db, org, cutoff).await?);
             return Ok(());
         }
         "prepare-audit-partitions" => return prepare_audit_partitions(&db).await,

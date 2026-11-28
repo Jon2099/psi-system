@@ -34,16 +34,7 @@ pub(crate) async fn aging(
         if at > read_at {
             return Err(Error::invalid("INVALID_CUTOFF"));
         }
-        Some(
-            sqlx::query_scalar(
-                "SELECT snapshot_id FROM finance_snapshot WHERE org_id=$1 AND cutoff=$2",
-            )
-            .bind(actor.org)
-            .bind(at)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| Error::invalid("HISTORY_NOT_COVERED"))?,
-        )
+        Some(snapshot(conn, actor.org, at).await?.snapshot_id)
     } else {
         None
     };

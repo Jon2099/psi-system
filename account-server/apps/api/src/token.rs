@@ -5,7 +5,7 @@ use crate::{
 };
 use account_identity::{constant_eq, is_token, is_verifier, pkce, random_token, sha256};
 use account_oidc::{AccessClaims, IdClaims};
-use account_storage::{Audit, Session, lock_session, now};
+use account_storage::{Audit, Session, account, lock_session, now};
 use axum::{
     Form,
     extract::State,
@@ -18,6 +18,12 @@ use serde::Deserialize;
 use serde_json::json;
 use sqlx::{FromRow, PgConnection};
 use uuid::Uuid;
+
+pub(crate) const LOGIN_NAME_SCOPE: &str = "account.self.login_name";
+
+pub(crate) fn login_name_audience(audience: &str) -> bool {
+    matches!(audience, "psi-api" | "finance-api")
+}
 
 #[derive(Default, Deserialize)]
 pub struct TokenRequest {
@@ -241,6 +247,9 @@ pub async fn token(
     {
         return Err(Failure::oauth(400, "invalid_target"));
     }
+    if target.audience == crate::delegation::ROOT {
+        app.nonce_keys.check_intake(&mut tx).await?;
+    }
     if let Some(jkt) = &target.dpop_jkt {
         if let Some(challenge) = crate::dpop::check_token_proof(&app, &headers, jkt).await? {
             return Ok(challenge);
@@ -376,6 +385,18 @@ pub async fn token(
     let token = app.keys.sign("at+jwt", &claim).await?;
     let mut response = json!({"access_token":token,"token_type":if claim.cnf.is_some() {"DPoP"} else {"Bearer"},"expires_in":exp-iat,"scope":claim_scope});
     if let Some(nonce) = nonce {
+        let preferred_username = if login_name_audience(&grant.audience)
+            && scopes.iter().any(|scope| scope == LOGIN_NAME_SCOPE)
+        {
+            Some(
+                account(&mut tx, session.account_id, false)
+                    .await?
+                    .ok_or_else(invalid_grant)?
+                    .login_name,
+            )
+        } else {
+            None
+        };
         response["id_token"] = json!(
             app.keys
                 .sign(
@@ -387,6 +408,7 @@ pub async fn token(
                         sid: session.id,
                         auth_time: session.authenticated_at.timestamp(),
                         nonce,
+                        preferred_username,
                         iat,
                         exp,
                     }

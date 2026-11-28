@@ -44,7 +44,8 @@ def main():
     assert initialize["protocolVersion"] == "2025-11-25"
     names = {tool["name"] for tool in rpc("tools/list", {})["tools"]}
     assert names == {"inventory_period_summary", "inventory_evidence_page", "lot_trace",
-                     "order_fulfillment", "psi_member_scope"}
+                     "order_fulfillment", "psi_member_scope", "inventory_loss_ranking", "inventory_catalogue_match",
+                     "psi_self_organization", "purchase_order_candidates"}
 
     end = datetime.now(timezone.utc)
     summary = call("inventory_period_summary", start=(end - timedelta(days=1)).isoformat(),
@@ -56,6 +57,15 @@ def main():
     assert summary["source_watermark"] and summary["currency"] == "CNY"
     assert tuple(Decimal(row[k]) for k in ("closing_qty", "closing_value_minor", "loss_qty",
                                            "loss_value_minor")) == (14, 16800, 2, 2400)
+    grouped = call("inventory_period_summary", start=(end - timedelta(days=1)).isoformat(),
+                   end=end.isoformat(), timezone="Asia/Shanghai", warehouse_ids=[args.warehouse],
+                   sku_ids=[args.sku], group_by="warehouse")
+    assert grouped["scope"]["group_by"] == "warehouse"
+    warehouse_row, = grouped["rows"]
+    assert warehouse_row["warehouse_id"] == args.warehouse and warehouse_row["warehouse_code"]
+    assert {k: v for k, v in warehouse_row.items() if not k.startswith("warehouse_")} == row
+    grouped_page = call("inventory_evidence_page", evidence_ref=grouped["evidence_ref"], limit=1)
+    assert grouped_page["scope"] == grouped["scope"]
     open_period = call("inventory_period_summary", start=(end - timedelta(days=1)).isoformat(),
                        end=(end + timedelta(days=1)).isoformat(), timezone="Asia/Shanghai",
                        warehouse_ids=[args.warehouse], sku_ids=[args.sku])
@@ -79,6 +89,25 @@ def main():
     assert sum(Decimal(e["delta_qty"]) for e in entries.values()) == 14
     assert sum(int(e["delta_value_minor"]) for e in entries.values()) == 16800
     assert -sum(int(e["delta_value_minor"]) for e in entries.values() if e["loss"]) == 2400
+    loss_entries = {}
+    loss_page = {"evidence_ref": summary["evidence_ref"], "row_kind": "net_loss", "limit": 1}
+    while True:
+        page = call("inventory_evidence_page", **loss_page)
+        assert page["row_kind"] == "net_loss"
+        assert page["source_watermark"] == summary["source_watermark"]
+        assert page["read_at"] == summary["read_at"] and page["scope"] == summary["scope"]
+        for entry in page["items"]:
+            assert entry["entry_id"] not in loss_entries and entry["doc_kind"] in ("loss", "reversal")
+            loss_entries[entry["entry_id"]] = entry
+        if not page["next_cursor"]:
+            break
+        loss_page["cursor"] = page["next_cursor"]
+    assert loss_entries == {key: entry for key, entry in entries.items() if entry["loss"]}
+    wrong_cursor = {**opts, "row_kind": "net_loss"}
+    assert rpc("tools/call", {"name": "inventory_evidence_page", "arguments": wrong_cursor})["isError"]
+    shipment, = (entry for entry in entries.values() if entry["doc_kind"] == "shipment")
+    returned, = (entry for entry in entries.values() if entry["doc_kind"] == "sales_return")
+    assert returned["original_line_id"] == shipment["doc_line_id"]
 
     trace = call("lot_trace", lot_id=args.lot, warehouse_ids=[args.warehouse])
     assert trace["lot"]["lot_id"] == args.lot and trace["lot"]["sku_id"] == args.sku

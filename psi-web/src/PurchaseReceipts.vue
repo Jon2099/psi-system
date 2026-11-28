@@ -1,12 +1,15 @@
 <script setup lang="ts">
+import type { Context } from './agent-api'
 import type { ScopedRead, Write } from './api'
 import type { Order, OrderDetail, Product, Receipt, ReceiptHead, ReceiptInput, Warehouse } from './receiving'
 import type { Access, Page } from './types'
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { allPages, ApiError, message } from './api'
 import { quantity } from './format'
+import { newIdempotencyKey } from './idempotency'
 import ReceiptDraft from './ReceiptDraft.vue'
 import { remaining, unscaled } from './receiving'
+import { navigate } from './navigation'
 
 interface Command {
   kind: 'draft' | 'post' | 'confirm'
@@ -15,7 +18,8 @@ interface Command {
   payload: string
 }
 
-const props = defineProps<{ read: ScopedRead, write: Write }>()
+const props = defineProps<{ read: ScopedRead, write: Write, agentEnabled?: boolean }>()
+const emit = defineEmits<{ ask: [value: { context: Context, label: string }, trigger: HTMLButtonElement] }>()
 const read = props.read
 const write = props.write
 const access = shallowRef<Access>()
@@ -58,7 +62,7 @@ function keepRoute(): void {
     if (value) url.searchParams.set(key, value)
     else url.searchParams.delete(key)
   }
-  history.replaceState(null, '', url)
+  navigate(url)
 }
 
 function canLeave(): boolean {
@@ -193,7 +197,7 @@ async function showReceipt(id: string): Promise<void> {
 
 function makeCommand(kind: Command['kind'], path: string, body: ReceiptInput | { expected_version: number }): void {
   if (locked.value) return
-  operation.value = { kind, path, key: crypto.randomUUID(), payload: JSON.stringify(body) }
+  operation.value = { kind, path, key: newIdempotencyKey(), payload: JSON.stringify(body) }
   void send(false)
 }
 
@@ -390,7 +394,7 @@ onUnmounted(() => {
         <button type="submit">查找采购单</button>
       </form>
       <div class="grid-frame">
-        <div class="table-scroll action-grid" tabindex="0" aria-label="采购单列表，可横向滚动">
+        <div class="table-scroll action-grid" role="region" tabindex="0" aria-label="采购单列表，可横向滚动">
           <table>
             <thead><tr><th scope="col">采购单号</th><th scope="col">订单状态</th><th scope="col">履约进度</th><th scope="col">操作</th></tr></thead>
             <tbody>
@@ -421,10 +425,15 @@ onUnmounted(() => {
           <p class="subline">{{ order.partner_name }} · {{ statusText[order.status] }} · 交货日 {{ order.due_on }}</p>
           <p v-if="order.coverage === 'partial'" class="subline">仅显示当前有权读取的采购行。</p>
         </div>
-        <button v-if="order.allowed_actions.includes('purchase.confirm')" type="button" :disabled="locked"
+        <div class="actions">
+          <button v-if="agentEnabled" type="button" @click="emit('ask', {
+            context: { reference: { kind: 'purchase_order', id: order.id } }, label: '采购单 ' + order.doc_no,
+          }, $event.currentTarget as HTMLButtonElement)">问这张单</button>
+          <button v-if="order.allowed_actions.includes('purchase.confirm')" type="button" :disabled="locked"
           @click="makeCommand('confirm', 'purchase-orders/' + order.id + '/confirm', { expected_version: order.version })">确认采购单</button>
+        </div>
       </div>
-      <div class="table-scroll action-grid" tabindex="0" aria-label="采购明细，可横向滚动">
+      <div class="table-scroll action-grid" role="region" tabindex="0" aria-label="采购明细，可横向滚动">
         <table>
           <thead><tr><th scope="col">商品</th><th scope="col">收货仓库</th><th scope="col" class="number">订购</th><th scope="col" class="number">已收</th><th scope="col" class="number">待收</th><th scope="col">操作</th></tr></thead>
           <tbody>
@@ -456,7 +465,7 @@ onUnmounted(() => {
         <button type="button" :disabled="sending" @click="refreshReceipt">刷新收货状态</button>
       </div>
       <p v-if="receipt.posting_id" class="subline">过账号 <span class="code">{{ receipt.posting_id }}</span></p>
-      <div v-if="receipt.lines.length" class="table-scroll">
+      <div v-if="receipt.lines.length" class="table-scroll" role="region" tabindex="0" aria-label="收货单明细，可横向滚动">
         <table>
           <thead><tr><th scope="col">商品</th><th scope="col">仓库</th><th scope="col">批次／序列号</th><th scope="col" class="number">实收基本量</th><th scope="col">入库质态</th></tr></thead>
           <tbody><tr v-for="line in receipt.lines" :key="line.line_id">

@@ -1,0 +1,12 @@
+services:
+  postgres-mac-dev:
+    image: python:3.12-slim
+    restart: unless-stopped
+    command: [python, -u, /app/postgres-lan.py]
+    ports:
+      - "${PSI_MAC_DEV_LAN_IP:?set the Raspberry Pi LAN address}:${PSI_POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - ./.local/mac-dev/postgres-lan.py:/app/postgres-lan.py:ro
+    depends_on:
+      postgres:
+        condition: service_healthy

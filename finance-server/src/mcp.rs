@@ -58,6 +58,14 @@ struct FinanceTool {
 
 const TOOLS: &[FinanceTool] = &[
     FinanceTool {
+        name: "finance_self_organization",
+        scope: "finance.items.read",
+        description: "核验当前主体在本企业的有效财务成员身份",
+        resource: Resource::Member,
+        fields: &[],
+        required: &[],
+    },
+    FinanceTool {
         name: "finance_open_items",
         scope: "finance.items.read",
         description: "查询应收应付往来",
@@ -67,6 +75,7 @@ const TOOLS: &[FinanceTool] = &[
             "partner_id",
             "posting_id",
             "currency",
+            "outstanding",
             "as_of",
             "cursor",
             "limit",
@@ -80,6 +89,14 @@ const TOOLS: &[FinanceTool] = &[
         resource: Resource::Allocation,
         fields: &["item_id", "allocation_id", "as_of", "cursor", "limit"],
         required: &[],
+    },
+    FinanceTool {
+        name: "finance_settlement_evidence",
+        scope: "finance.allocations.read",
+        description: "按已授权资金凭证读取实际资金来源、状态与核销证据",
+        resource: Resource::Settlement,
+        fields: &["settlement_id", "as_of"],
+        required: &["settlement_id"],
     },
     FinanceTool {
         name: "finance_instruction_status",
@@ -117,7 +134,8 @@ const TOOLS: &[FinanceTool] = &[
 impl FinanceTool {
     fn allowed(&self, actor: &Actor, identity: &Identity) -> bool {
         identity.scopes.iter().any(|scope| scope == self.scope)
-            && actor.require(self.resource.read_roles()).is_ok()
+            && (self.name == "finance_self_organization"
+                || actor.require(self.resource.read_roles()).is_ok())
     }
 
     fn tool(&self) -> Tool {
@@ -129,10 +147,12 @@ impl FinanceTool {
                     (*field).into(),
                     match *field {
                         "limit" => json!({"type":"integer","minimum":1,"maximum":200}),
-                        "include_target_ref" => json!({"type":"boolean"}),
+                        "include_target_ref" | "outstanding" => json!({"type":"boolean"}),
                         "book" => json!({"type":"string","enum":["customer","supplier"]}),
                         "item_id" | "allocation_id" | "instruction_id" | "member_id"
-                        | "partner_id" | "posting_id" => json!({"type":"string","format":"uuid"}),
+                        | "partner_id" | "posting_id" | "settlement_id" => {
+                            json!({"type":"string","format":"uuid"})
+                        }
                         "as_of" => json!({"type":"string","format":"date-time"}),
                         "statement_date" => json!({"type":"string","format":"date"}),
                         _ => json!({"type":"string"}),
@@ -258,7 +278,12 @@ impl ServerHandler for Mcp {
             return Err(invalid());
         }
         let mut target = None;
-        for name in ["allocation_id", "instruction_id", "member_id"] {
+        for name in [
+            "allocation_id",
+            "instruction_id",
+            "member_id",
+            "settlement_id",
+        ] {
             if let Some(value) = args.remove(name) {
                 target = Some(
                     value
@@ -274,30 +299,63 @@ impl ServerHandler for Mcp {
         };
         let mut params = Params::new();
         for (name, value) in args {
-            let text = if name == "limit" {
-                value.as_i64().map(|n| n.to_string())
-            } else {
-                value.as_str().map(str::to_owned)
+            let text = match name.as_str() {
+                "limit" => value.as_i64().map(|n| n.to_string()),
+                "outstanding" => value.as_bool().map(|flag| flag.to_string()),
+                _ => value.as_str().map(str::to_owned),
             }
             .ok_or_else(invalid)?;
             params.insert(name, text);
         }
+        if matches!(tool.resource, Resource::Instruction) {
+            params.insert("include_channel".into(), "true".into());
+        }
         let mut tx = self.0.db.begin().await.map_err(db_error)?;
-        if !reference {
+        let historical = params.contains_key("as_of");
+        if !reference && !historical {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .execute(&mut *tx)
                 .await
                 .map_err(db_error)?;
         }
-        let actor = auth::actor(&mut tx, &cred.identity, cred.org, reference)
+        let actor = auth::actor(&mut tx, &cred.identity, cred.org, reference || historical)
             .await
             .map_err(mcp_error)?;
         if !tool.allowed(&actor, &cred.identity) {
             return Err(mcp_error(Error::forbidden()));
         }
-        let mut payload = read::resource(&self.0, &mut tx, &actor, tool.resource, target, params)
-            .await
-            .map_err(mcp_error)?;
+        let mut payload = if tool.name == "finance_self_organization" {
+            json!({"org_id":cred.org,"active":true})
+        } else {
+            read::resource(&self.0, &mut tx, &actor, tool.resource, target, params)
+                .await
+                .map_err(mcp_error)?
+        };
+        if matches!(tool.resource, Resource::Settlement) {
+            if let Some(fields) = payload.as_object_mut() {
+                fields.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "settlement_id"
+                            | "status"
+                            | "source"
+                            | "book"
+                            | "direction"
+                            | "currency"
+                            | "amount_minor"
+                            | "applied_minor"
+                            | "simulated"
+                            | "booked_at"
+                            | "bank_business_date"
+                            | "reversal_of"
+                            | "instruction_id"
+                            | "mode"
+                            | "snapshot_id"
+                            | "cutoff"
+                    )
+                });
+            }
+        }
         if reference && let Some(id) = target {
             let details = membership::target_ref(&mut tx, &actor, id)
                 .await

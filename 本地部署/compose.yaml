@@ -29,6 +29,7 @@ services:
     ports:
       - "127.0.0.1:${PSI_NACOS_PORT:-18848}:8848"
       - "127.0.0.1:${PSI_NACOS_GRPC_PORT:-19848}:9848"
+      - "${PSI_NACOS_CONSOLE_BIND:-127.0.0.1}:${PSI_NACOS_CONSOLE_PORT:-20848}:10848"
     volumes:
       - nacosdata:/io
   flyway:

@@ -63,4 +63,5 @@ export interface Credential {
   subject: string
   sessionId: string
   expiresAt: number
+  loginName?: string
 }

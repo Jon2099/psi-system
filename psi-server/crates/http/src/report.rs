@@ -86,6 +86,7 @@ pub(super) async fn evidence(
         kind,
         id,
         query.map_err(|_| Error::Invalid)?.0,
+        report::EvidenceRows::All,
     )
     .await
 }
@@ -96,13 +97,17 @@ pub(super) async fn read_evidence(
     kind: report::Kind,
     id: Uuid,
     page: Page,
+    rows: report::EvidenceRows,
 ) -> Result<Json<Value>, Error> {
     let (mut tx, member) = reader(app, user, org, kind.roles()).await?;
     let prefix = match kind {
         report::Kind::Inventory => "inventory-evidence",
         report::Kind::Sales => "sales-evidence",
     };
-    let binding = format!("{prefix}/{id}");
+    let binding = match rows {
+        report::EvidenceRows::All => format!("{prefix}/{id}"),
+        report::EvidenceRows::NetLoss => format!("{prefix}/{id}/net-loss"),
+    };
     let (limit, after, scope) = super::page_start_at::<i32>(app, user, &binding, Some(org), page)?;
     let (rows, metadata) = report::evidence_page(
         kind,
@@ -112,6 +117,7 @@ pub(super) async fn read_evidence(
         id,
         after.unwrap_or(0),
         limit + 1,
+        rows,
     )
     .await?;
     tx.commit().await?;

@@ -1,10 +1,15 @@
 <script setup lang="ts">
 import type { Mutation, Query } from './api'
+import type { AgentCredential, Context } from './agent-api'
 import type { Access, Credential, Domain, Organization, Workspace } from './types'
-import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { allPages, ApiError, message, request } from './api'
-import { authorizeAdditional, forgetSession, handleCallback, handleLogoutCallback, rememberedDomain, rememberSession, signIn, signOut } from './auth'
-import { serviceNames, servicePaths } from './config'
+import { AgentApi, agentError } from './agent-api'
+import { AgentKeyUnavailable } from './agent-keys'
+import { authorizeAdditional, authorizeAgent, forgetSession, handleCallback, handleLogoutCallback, logoutGeneration, logoutGenerationKey, recordLogout, rememberedDomain, rememberSession, signIn, signOut } from './auth'
+import { agentPath, agentPreferencesPath, serviceNames, servicePaths } from './config'
+import { acceptLocation, clearScopedFilters, isWorkbenchPath, locationChanged, navigate, restoreAcceptedLocation } from './navigation'
+import AgentView from './AgentView.vue'
 import FinanceAccess from './FinanceAccess.vue'
 import InventoryView from './InventoryView.vue'
 import PurchaseReceipts from './PurchaseReceipts.vue'
@@ -15,14 +20,46 @@ const directories = shallowRef<Partial<Record<Domain, Organization[]>>>({})
 const failure = shallowRef<Partial<Record<Domain, string>>>({})
 const loadingDomains = shallowRef<Domain[]>([])
 const orgId = ref(new URLSearchParams(location.search).get('org') || '')
-const domain = ref<Domain>(location.pathname.startsWith('/finance') ? 'finance' : 'psi')
+const domain = ref<Domain>(location.pathname.startsWith('/finance') ? 'finance' : availableDomains[0] ?? 'psi')
+type AgentPage = 'conversation' | 'preferences'
+function currentAgentPage(): AgentPage | undefined {
+  if (location.pathname === agentPreferencesPath) return 'preferences'
+  if (location.pathname === '/agent') return 'conversation'
+}
+const agentPage = ref(currentAgentPage())
+const missingPage = ref(false)
+const navigationRevision = ref(0)
+const agentPanel = shallowRef<{ context: Context, label: string, trigger: HTMLButtonElement }>()
+const wideAgentMedia = window.matchMedia('(min-width: 1280px)')
+const wideAgent = ref(wideAgentMedia.matches)
+const updateAgentLayout = (event: MediaQueryListEvent) => { wideAgent.value = event.matches }
+const dialogMethods = window.HTMLDialogElement?.prototype
+const nativeAgentDialog = typeof dialogMethods?.showModal === 'function'
+  && typeof dialogMethods.show === 'function' && typeof dialogMethods.close === 'function'
+const agentPanelMode = computed(() => {
+  if (nativeAgentDialog) return wideAgent.value ? 'side' : 'modal'
+  return wideAgent.value ? 'inline' : 'page'
+})
+const agentCredential = shallowRef<AgentCredential>()
+const agentApi = shallowRef<AgentApi>()
+const agentWorkspace = shallowRef<Workspace>()
+const agentNotice = ref('')
+const agentPending = ref(false)
+let agentScope = new AbortController()
 const purchasing = ref(location.pathname === '/purchasing/receipts')
+const payoutOrder = ref(location.pathname === '/finance' ? new URLSearchParams(location.search).get('payout_order') || '' : '')
 const purchasePage = ref<{ canLeave: () => boolean }>()
 const notice = ref('')
 const pending = ref(false)
 const initialized = ref(false)
-const signedIn = computed(() => Object.keys(credentials.value).length > 0)
-const broadcast = new BroadcastChannel('psi-workbench-session')
+const signedIn = computed(() => Object.keys(credentials.value).length > 0 || !!agentCredential.value)
+const accountLabel = computed(() => {
+  const issued = Object.values(credentials.value)
+  return issued.find(credential => credential?.loginName)?.loginName
+    ?? agentCredential.value?.loginName ?? issued[0]?.subject ?? agentCredential.value?.subject
+})
+let broadcast: BroadcastChannel | undefined
+let seenLogout = logoutGeneration()
 let session = new AbortController()
 let scope = new AbortController()
 let expiry: ReturnType<typeof setTimeout> | undefined
@@ -41,20 +78,62 @@ const organizations = computed<Workspace[]>(() => {
       }
     }
   }
+  if (agentCredential.value && agentWorkspace.value && !list.has(agentWorkspace.value.id)) {
+    list.set(agentWorkspace.value.id, agentWorkspace.value)
+  }
   return [...list.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
 })
 const workspace = computed(() => organizations.value.find(item => item.id === orgId.value))
 const purchaseAccess = ref(false)
+const financePaymentAccess = ref(false)
+const canOpenPurchasePayment = computed(() => financePaymentAccess.value && workspace.value?.domains.includes('psi'))
+const financeAccessRefresh = ref(0)
 
-function updateUrl(clearFilters = true): void {
+function updateUrl(clearFilters = true, mode: 'push' | 'replace' = 'replace'): void {
   const url = new URL(location.href)
-  url.pathname = domain.value === 'finance' ? '/finance' : purchasing.value ? '/purchasing/receipts' : '/warehouse/inventory'
+  url.pathname = agentPage.value === 'preferences' ? agentPreferencesPath
+    : agentPage.value === 'conversation' ? '/agent'
+    : domain.value === 'finance' ? '/finance' : purchasing.value ? '/purchasing/receipts' : '/warehouse/inventory'
   if (orgId.value) url.searchParams.set('org', orgId.value)
   else url.searchParams.delete('org')
-  if (clearFilters) {
-    for (const field of ['warehouse', 'sku', 'quality', 'order', 'receipt']) url.searchParams.delete(field)
+  if (clearFilters) clearScopedFilters(url)
+  if (!agentPage.value && domain.value === 'finance' && payoutOrder.value) url.searchParams.set('payout_order', payoutOrder.value)
+  else url.searchParams.delete('payout_order')
+  navigate(url, mode)
+}
+
+function restoreLocation(): void {
+  if (!initialized.value) return
+  if (!locationChanged()) {
+    acceptLocation()
+    return
   }
-  history.replaceState(null, '', url)
+  if (purchasePage.value && !purchasePage.value.canLeave()) {
+    restoreAcceptedLocation()
+    return
+  }
+  acceptLocation()
+  const nextAgentPage = currentAgentPage()
+  if (!agentPage.value || !nextAgentPage) {
+    scope.abort()
+    scope = new AbortController()
+  }
+  agentPanel.value = undefined
+  const url = new URL(location.href)
+  if (url.searchParams.get('org') !== (orgId.value || null)) {
+    clearScopedFilters(url)
+    if (orgId.value) url.searchParams.set('org', orgId.value)
+    else url.searchParams.delete('org')
+    navigate(url)
+  }
+  missingPage.value = !isWorkbenchPath(url.pathname)
+  agentPage.value = nextAgentPage
+  purchasing.value = url.pathname === '/purchasing/receipts'
+  if (url.pathname === '/finance') domain.value = 'finance'
+  else if (purchasing.value || url.pathname === '/warehouse/inventory') domain.value = 'psi'
+  else if (url.pathname === '/') domain.value = workspace.value?.domains[0] ?? availableDomains[0] ?? 'psi'
+  payoutOrder.value = url.pathname === '/finance' ? url.searchParams.get('payout_order') || '' : ''
+  navigationRevision.value += 1
 }
 
 function selectOrg(id: string): void {
@@ -66,20 +145,123 @@ function selectOrg(id: string): void {
   scope.abort()
   scope = new AbortController()
   const entry = organizations.value.find(o => o.id === id)
+  payoutOrder.value = ''
   orgId.value = entry?.id || ''
-  if (entry && !entry.domains.includes(domain.value)) domain.value = entry.domains[0]
+  if (entry?.domains.length && !entry.domains.includes(domain.value)) domain.value = entry.domains[0]
+  missingPage.value = false
   updateUrl()
 }
 
-function chooseDomain(value: Domain, purchase = false): void {
-  if (domain.value === value && purchasing.value === purchase) return
+function chooseDomain(value: Domain, purchase = false, order = ''): void {
+  if (!missingPage.value && !agentPage.value && domain.value === value && purchasing.value === purchase && payoutOrder.value === order) return
   if (purchasePage.value && !purchasePage.value.canLeave()) return
   scope.abort()
   scope = new AbortController()
+  missingPage.value = false
+  agentPage.value = undefined
+  agentPanel.value = undefined
   domain.value = value
   purchasing.value = purchase
-  updateUrl()
+  payoutOrder.value = order
+  updateUrl(true, 'push')
 }
+
+function dropAgentCredential(): Promise<void> {
+  const credential = agentCredential.value
+  agentCredential.value = undefined
+  agentApi.value = undefined
+  return credential?.dispose() ?? Promise.resolve()
+}
+
+function clearAgent(): Promise<void> {
+  agentScope.abort()
+  agentScope = new AbortController()
+  const discarded = dropAgentCredential()
+  agentWorkspace.value = undefined
+  agentPanel.value = undefined
+  agentNotice.value = ''
+  agentPending.value = false
+  return discarded
+}
+
+watch(orgId, clearAgent, { flush: 'sync' })
+
+function openAgentPage(page: AgentPage = 'conversation'): void {
+  const previous = agentPage.value
+  if (previous === page || (purchasePage.value && !purchasePage.value.canLeave())) return
+  agentPanel.value = undefined
+  payoutOrder.value = ''
+  missingPage.value = false
+  agentPage.value = page
+  updateUrl(!previous, 'push')
+}
+
+function openAgentPanel(question: { context: Context, label: string }, trigger: HTMLButtonElement): void {
+  agentPanel.value = { ...question, trigger }
+}
+
+function closeAgentPanel(): void {
+  const trigger = agentPanel.value?.trigger
+  agentPanel.value = undefined
+  void nextTick(() => {
+    if (!agentPanel.value && trigger?.isConnected) trigger.focus({ preventScroll: true })
+  })
+}
+
+async function allowAgent(): Promise<void> {
+  if (!orgId.value || agentPending.value) return
+  const expected = Object.values(credentials.value).find(Boolean)
+  if (!expected) return
+  agentPending.value = true
+  agentNotice.value = ''
+  const active = agentScope.signal
+  try {
+    const credential = await authorizeAgent(orgId.value, expected, active)
+    active.throwIfAborted()
+    const identity = Object.values(credentials.value).find(Boolean)
+    if (credential.subject !== identity?.subject || credential.sessionId !== identity.sessionId) {
+      await credential.dispose()
+      agentNotice.value = '账号中心会话已切换，请重新登录。'
+      return
+    }
+    agentWorkspace.value = { id: credential.organization, name: workspace.value?.name || credential.organization, domains: [] }
+    agentCredential.value = credential
+    agentApi.value = new AgentApi(credential, active, () => {
+      if (agentCredential.value !== credential) return
+      void dropAgentCredential()
+      agentNotice.value = '经营对话授权已失效，请重新授权。'
+    })
+  }
+  catch (error) {
+    if (active.aborted) return
+    if (error instanceof ApiError && error.code === 'DPOP_REPLAY_UNAVAILABLE') {
+      agentNotice.value = agentError(error)
+      return
+    }
+    agentNotice.value = error instanceof AgentKeyUnavailable
+      || error instanceof Error && /请允许|窗口已关闭|账号中心会话已切换/.test(error.message)
+      ? error.message : '经营对话授权未完成，请重试。'
+  }
+  finally {
+    if (!active.aborted) agentPending.value = false
+  }
+}
+
+async function checkAgentExpiry(): Promise<void> {
+  const credential = agentCredential.value
+  if (!credential || credential.expiresAt > Date.now() + 45_000) return
+  try { await credential.ensure(agentScope.signal) }
+  catch (error) {
+    if (error instanceof ApiError && error.code === 'DPOP_REPLAY_UNAVAILABLE') return
+  }
+  if (agentCredential.value === credential && credential.expiresAt <= Date.now()) {
+    void dropAgentCredential()
+    agentNotice.value = '经营对话授权已到期，请重新授权。'
+  }
+}
+
+const agentExpiry = window.setInterval(() => { void checkAgentExpiry() }, 10_000)
+
 
 function scheduleExpiry(): void {
   clearTimeout(expiry)
@@ -135,6 +317,45 @@ watch([() => workspace.value?.domains.includes('psi') ? orgId.value : '', domain
   }).catch(() => {})
 })
 
+watch([orgId, () => credentials.value.finance, () => workspace.value?.domains.includes('finance'), financeAccessRefresh],
+  ([org, credential, enabled], _, onCleanup) => {
+    financePaymentAccess.value = false
+    if (!org || !credential || !enabled) return
+    const request = new AbortController()
+    onCleanup(() => request.abort())
+    void read<Access>('finance', org, 'me/access', request.signal).then(access => {
+      if (!request.signal.aborted) financePaymentAccess.value = access.capabilities.includes('settlement.create')
+    }).catch(() => {})
+  }, { flush: 'sync', immediate: true })
+
+async function openPurchasePayment(order: string): Promise<void> {
+  if (!canOpenPurchasePayment.value || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(order)) return
+  const signal = scope.signal
+  try {
+    const access = await read<Access>('finance', orgId.value, 'me/access', signal)
+    if (!access.capabilities.includes('settlement.create')) {
+      financePaymentAccess.value = false
+      return
+    }
+    const source = await read<{ id: string, coverage: string, status: string }>('psi', orgId.value, `purchase-orders/${order}`, signal)
+    if (source.id !== order || source.coverage !== 'full' || !['confirmed', 'closed'].includes(source.status)) {
+      notice.value = '请从可完整读取的已确认或已关闭采购单办理付款。'
+      return
+    }
+    chooseDomain('finance', false, order)
+  }
+  catch (error) {
+    if (!signal.aborted) {
+      financePaymentAccess.value = false
+      notice.value = message(error)
+    }
+  }
+}
+
+function refreshFinancePaymentAccess(): void {
+  if (!document.hidden) financeAccessRefresh.value += 1
+}
+
 async function loadDirectory(source: Domain): Promise<void> {
   const signal = session.signal
   loadingDomains.value = [...loadingDomains.value, source]
@@ -164,11 +385,11 @@ async function login(source: Domain): Promise<void> {
   try {
     if (!signedIn.value) await signIn(source, false, active)
     else {
-      const identity = Object.values(credentials.value).find(Boolean)!
+      const identity = Object.values(credentials.value).find(Boolean) || agentCredential.value
       const credential = await authorizeAdditional(source, active)
       active.throwIfAborted()
-      if (identity.subject !== credential.subject || identity.sessionId !== credential.sessionId) {
-        clearSession()
+      if (identity?.subject !== credential.subject || identity.sessionId !== credential.sessionId) {
+        await clearSession()
         notice.value = '账号中心会话已切换，请重新登录。'
         return
       }
@@ -187,7 +408,7 @@ async function login(source: Domain): Promise<void> {
   }
 }
 
-function clearSession(): void {
+function clearSession(): Promise<void> {
   session.abort()
   session = new AbortController()
   scope.abort()
@@ -196,16 +417,21 @@ function clearSession(): void {
   credentials.value = {}
   directories.value = {}
   failure.value = {}
+  const discarded = clearAgent()
   loadingDomains.value = []
+  payoutOrder.value = ''
   orgId.value = ''
   forgetSession()
+  return discarded
 }
 
 async function logout(): Promise<void> {
   if (purchasePage.value && !purchasePage.value.canLeave()) return
-  clearSession()
-  broadcast.postMessage('logout')
+  const discarded = clearSession()
+  seenLogout = recordLogout()
+  broadcast?.postMessage('logout')
   try {
+    await discarded
     await signOut()
   }
   catch {
@@ -213,14 +439,47 @@ async function logout(): Promise<void> {
   }
 }
 
-broadcast.addEventListener('message', event => {
-  if (event.data === 'logout') {
-    clearSession()
-    notice.value = '此浏览器中的工作台已退出。'
+function receiveLogout(generation?: string): void {
+  if (generation === seenLogout) return
+  if (generation) seenLogout = generation
+  void clearSession()
+  notice.value = '此浏览器中的工作台已退出。'
+}
+
+function storageChanged(event: StorageEvent): void {
+  if (event.key === logoutGenerationKey && event.newValue && event.newValue === logoutGeneration()) receiveLogout(event.newValue)
+}
+
+function leave(event: PageTransitionEvent): void {
+  if (event.persisted) {
+    // The browser can freeze the old DOM before Vue flushes its updates.
+    document.getElementById('app')?.setAttribute('hidden', '')
+    session.abort()
+    scope.abort()
   }
-})
+  void clearAgent()
+}
+
+function restorePage(event: PageTransitionEvent): void {
+  if (event.persisted) location.reload()
+}
 
 onMounted(async () => {
+  wideAgentMedia.addEventListener('change', updateAgentLayout)
+  window.addEventListener('popstate', restoreLocation)
+  window.addEventListener('storage', storageChanged)
+  window.addEventListener('pagehide', leave)
+  window.addEventListener('pageshow', restorePage)
+  document.addEventListener('visibilitychange', refreshFinancePaymentAccess)
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      broadcast = new BroadcastChannel('psi-workbench-session')
+      broadcast.onmessage = event => {
+        if (event.data === 'logout') receiveLogout()
+      }
+    }
+  }
+  catch { /* The storage event can deliver logout when the channel cannot be opened. */ }
   const callback = location.pathname === '/auth/callback'
   const active = session.signal
   try {
@@ -230,20 +489,26 @@ onMounted(async () => {
     }
     const result = await handleCallback()
     active.throwIfAborted()
+    acceptLocation()
+    missingPage.value = !isWorkbenchPath(location.pathname)
+    if (missingPage.value) return
     if (result) {
       rememberSession(result.domain)
       credentials.value = { [result.domain]: result.credential }
       domain.value = result.domain
       orgId.value = new URLSearchParams(location.search).get('org') || ''
+      agentPage.value = currentAgentPage()
       purchasing.value = location.pathname === '/purchasing/receipts'
+      payoutOrder.value = result.domain === 'finance' ? new URLSearchParams(location.search).get('payout_order') || '' : ''
       scheduleExpiry()
       await loadDirectory(result.domain)
     }
     else if (!callback) {
       const remembered = rememberedDomain()
       if (remembered) {
-        const requested = location.pathname === '/' ? remembered : domain.value
-        if (servicePaths[requested]) await signIn(requested, true, active)
+        const requested = location.pathname === '/' || agentPage.value ? remembered : domain.value
+        const source = servicePaths[requested] ? requested : availableDomains[0]
+        if (source) await signIn(source, true, active)
       }
     }
   }
@@ -258,9 +523,17 @@ onMounted(async () => {
   }
 })
 onUnmounted(() => {
+  wideAgentMedia.removeEventListener('change', updateAgentLayout)
+  window.removeEventListener('popstate', restoreLocation)
   session.abort()
   clearTimeout(expiry)
-  broadcast.close()
+  broadcast?.close()
+  clearInterval(agentExpiry)
+  window.removeEventListener('storage', storageChanged)
+  window.removeEventListener('pagehide', leave)
+  window.removeEventListener('pageshow', restorePage)
+  document.removeEventListener('visibilitychange', refreshFinancePaymentAccess)
+  void clearAgent()
 })
 
 function scopedReader(source: Domain) {
@@ -275,6 +548,10 @@ const writePurchase = computed(() => {
   const selected = orgId.value
   return <T>(path: string, key: string, body: string, signal: AbortSignal) => read<T>('psi', selected, path, signal, undefined, { key, body })
 })
+const writeFinance = computed(() => {
+  const selected = orgId.value
+  return <T>(path: string, key: string, body: string, signal: AbortSignal) => read<T>('finance', selected, path, signal, undefined, { key, body })
+})
 </script>
 
 <template>
@@ -283,31 +560,39 @@ const writePurchase = computed(() => {
     <header class="topbar">
       <a href="/" class="brand" aria-label="PSI 进销存工作台"><span class="mark" aria-hidden="true" /> PSI 进销存</a>
       <div v-if="signedIn" class="context">
-        <label for="organization">当前企业</label>
-        <select id="organization" aria-label="当前企业" :value="orgId" @change="selectOrg(($event.target as HTMLSelectElement).value)">
-          <option value="" disabled>请选择企业</option>
-          <option v-for="org in organizations" :key="org.id" :value="org.id">{{ org.name }}</option>
-        </select>
-        <button type="button" class="quiet" @click="logout">退出登录</button>
+        <div class="organization-picker">
+          <label for="organization">当前企业</label>
+          <select id="organization" aria-label="当前企业" :value="orgId" @change="selectOrg(($event.target as HTMLSelectElement).value)">
+            <option value="" disabled>请选择企业</option>
+            <option v-for="org in organizations" :key="org.id" :value="org.id">{{ org.name }}</option>
+          </select>
+        </div>
+        <button v-if="agentPath && workspace" type="button" class="agent-entry quiet" :aria-current="agentPage ? 'page' : undefined" @click="openAgentPage()">经营对话</button>
+        <span v-if="accountLabel" class="account-name" :title="accountLabel"><span class="visually-hidden">当前登录账号 </span><bdi>{{ accountLabel }}</bdi></span>
+        <button type="button" class="account-logout quiet" @click="logout">退出登录</button>
       </div>
     </header>
     <aside class="sidebar" aria-label="模块">
       <nav v-if="signedIn" aria-label="业务模块">
-        <button v-if="workspace?.domains.includes('psi')" type="button" :aria-current="domain === 'psi' && !purchasing ? 'page' : undefined" @click="chooseDomain('psi')">库存余额</button>
-        <button v-if="purchaseAccess" type="button" :aria-current="domain === 'psi' && purchasing ? 'page' : undefined" @click="chooseDomain('psi', true)">采购收货</button>
-        <button v-if="workspace?.domains.includes('finance')" type="button" :aria-current="domain === 'finance' ? 'page' : undefined" @click="chooseDomain('finance')">财务权限</button>
+        <button v-if="workspace?.domains.includes('psi')" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && !purchasing ? 'page' : undefined" @click="chooseDomain('psi')">库存余额</button>
+        <button v-if="purchaseAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && purchasing ? 'page' : undefined" @click="chooseDomain('psi', true)">采购收货</button>
+        <button v-if="workspace?.domains.includes('finance')" type="button" :aria-current="!missingPage && !agentPage && domain === 'finance' ? 'page' : undefined" @click="chooseDomain('finance')">财务权限</button>
       </nav>
       <div v-if="signedIn && availableDomains.some(item => !credentials[item])" class="connections">
         <button v-for="item in availableDomains.filter(value => !credentials[value])" :key="item" type="button" :disabled="pending" @click="login(item)">授权{{ serviceNames[item] }}</button>
       </div>
     </aside>
-    <main id="main" class="sheet">
+    <main id="main" class="sheet" tabindex="-1">
       <p v-if="notice" role="status" class="notice">{{ notice }}</p>
-      <div v-if="!initialized || !signedIn" class="welcome">
-        <h1>进销存工作台</h1>
-        <p>{{ initialized ? '登录后查询所属企业的仓库库存和商品追溯。' : '正在检查登录会话…' }}</p>
+      <div v-if="missingPage" class="welcome">
+        <h1>页面不存在</h1>
+        <p><a href="/">返回工作台</a></p>
+      </div>
+      <div v-else-if="!initialized || !signedIn" class="welcome">
+        <h1>{{ availableDomains.includes('psi') ? '进销存工作台' : '财务工作台' }}</h1>
+        <p>{{ initialized ? '登录后访问所属企业的业务工作台。' : '正在检查登录会话…' }}</p>
         <div v-if="initialized" class="actions">
-          <button v-for="item in availableDomains" :key="item" type="button" :disabled="pending" :class="{ primary: item === 'psi' }" @click="login(item)">登录{{ serviceNames[item] }}</button>
+          <button v-for="(item, index) in availableDomains" :key="item" type="button" :disabled="pending" :class="{ primary: index === 0 }" @click="login(item)">登录{{ serviceNames[item] }}</button>
           <button v-if="notice.includes('退出待确认')" type="button" @click="logout">重试统一退出</button>
         </div>
       </div>
@@ -317,13 +602,34 @@ const writePurchase = computed(() => {
           <button v-if="credentials[item]" type="button" @click="loadDirectory(item)">重试</button>
         </p>
         <p v-if="loadingDomains.length" role="status">正在加载所属企业…</p>
-        <PurchaseReceipts v-if="workspace?.domains.includes('psi') && domain === 'psi' && purchasing"
-          :key="orgId" ref="purchasePage" :read="readInventory" :write="writePurchase" />
-        <InventoryView v-else-if="workspace?.domains.includes('psi') && domain === 'psi'" :key="orgId" :read="readInventory" />
-        <FinanceAccess v-else-if="workspace?.domains.includes('finance') && domain === 'finance'" :key="orgId" :read="readFinance" />
-        <div v-else-if="!loadingDomains.length" class="welcome">
-          <h1>{{ organizations.length ? '选择企业' : '所属企业' }}</h1>
-          <p>{{ organizations.length ? '请从当前账号已授权的企业中选择。' : '当前已授权的业务域未返回可用企业。' }}</p>
+        <div class="work-area" :class="{ 'work-area-with-agent': agentPanel && workspace && wideAgent }">
+          <div v-show="!agentPanel || !workspace || agentPanelMode !== 'page'" class="work-area-content">
+            <div v-if="agentPage && !agentPath" class="welcome">
+              <h1>经营对话不可用</h1>
+              <p>当前工作台未启用经营对话。</p>
+            </div>
+            <AgentView v-else-if="agentPage && workspace" :key="orgId" :api="agentApi"
+              :preferences-page="agentPage === 'preferences'" :navigation-revision="navigationRevision"
+              :organization="workspace.name" :org-id="orgId" :pending="agentPending" :authorization-notice="agentNotice"
+              :catalogue="workspace.domains.includes('psi') ? readInventory : undefined" :can-open-purchase-payment="canOpenPurchasePayment"
+              @authorize="allowAgent" @open-purchase-payment="openPurchasePayment"
+              @show-preferences="openAgentPage('preferences')" @show-conversation="openAgentPage()" />
+            <PurchaseReceipts v-else-if="workspace?.domains.includes('psi') && domain === 'psi' && purchasing"
+              :key="`${orgId}:${navigationRevision}`" ref="purchasePage" :read="readInventory" :write="writePurchase" :agent-enabled="!!agentPath" @ask="openAgentPanel" />
+            <InventoryView v-else-if="workspace?.domains.includes('psi') && domain === 'psi'" :key="`${orgId}:${navigationRevision}`" :read="readInventory"
+              :agent-enabled="!!agentPath" @ask="openAgentPanel" />
+            <FinanceAccess v-else-if="workspace?.domains.includes('finance') && domain === 'finance'" :key="`${orgId}:${navigationRevision}`" :read="readFinance"
+              :write="writeFinance" :payout-order="payoutOrder" :read-order="workspace.domains.includes('psi') ? readInventory : undefined"
+              :agent-enabled="!!agentPath" @ask="openAgentPanel" />
+            <div v-else-if="!loadingDomains.length" class="welcome">
+              <h1>{{ organizations.length ? '选择企业' : '所属企业' }}</h1>
+              <p>{{ organizations.length ? '请从当前账号已授权的企业中选择。' : '当前已授权的业务域未返回可用企业。' }}</p>
+            </div>
+          </div>
+          <AgentView v-if="agentPanel && workspace" :key="orgId" :api="agentApi" :panel-mode="agentPanelMode"
+            :organization="workspace.name" :org-id="orgId" :pending="agentPending" :authorization-notice="agentNotice"
+            :catalogue="workspace.domains.includes('psi') ? readInventory : undefined" :context="agentPanel.context" :context-label="agentPanel.label"
+            :can-open-purchase-payment="canOpenPurchasePayment" @authorize="allowAgent" @close="closeAgentPanel" @open-purchase-payment="openPurchasePayment" />
         </div>
       </template>
     </main>

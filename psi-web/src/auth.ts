@@ -1,15 +1,22 @@
 // @env browser
 import type { Credential, Domain } from './types'
 import * as oauth from 'oauth4webapi'
-import { audiences, issuers, oidcClientId } from './config'
+import { agentAudience, agentScopes, audiences, issuers, oidcClientId } from './config'
+import { isWorkbenchPath } from './navigation'
+import type { AgentCredential } from './agent-api'
+import { AgentKey, AgentKeyUnavailable, authorizationLifetime } from './agent-keys'
+import { ApiError } from './api'
 
 interface Authorization {
-  domain: Domain
+  domain: Domain | 'agent'
+  org?: string
+  dpopJkt?: string
   state: string
   nonce: string
   verifier: string
   createdAt: number
   returnPath: string
+  logoutGeneration?: string
 }
 
 const client: oauth.Client = { client_id: oidcClientId, id_token_signed_response_alg: 'RS256' }
@@ -18,6 +25,8 @@ const logoutPath = '/auth/logged-out'
 const transactionKey = 'psi-oidc-transaction'
 const logoutKey = 'psi-oidc-logout'
 const resumeKey = 'psi-oidc-resume'
+export const logoutGenerationKey = 'psi-workbench-logout'
+const loginNameScope = 'account.self.login_name'
 const callbackUrl = new URL(callbackPath, location.origin)
 const logoutUrl = new URL(logoutPath, location.origin)
 
@@ -33,7 +42,7 @@ async function discovery(): Promise<oauth.AuthorizationServer> {
   return server
 }
 
-function transaction(domain: Domain): Authorization {
+function transaction(domain: Authorization['domain']): Authorization {
   return {
     domain,
     state: oauth.generateRandomState(),
@@ -41,10 +50,28 @@ function transaction(domain: Domain): Authorization {
     verifier: oauth.generateRandomCodeVerifier(),
     createdAt: Date.now(),
     returnPath: location.pathname + location.search,
+    logoutGeneration: logoutGeneration(),
   }
 }
 
-function resource(domain: Domain): string {
+export function logoutGeneration(): string {
+  try { return localStorage.getItem(logoutGenerationKey) ?? '' }
+  catch { return '' }
+}
+
+export function recordLogout(): string {
+  const generation = oauth.generateRandomState()
+  try { localStorage.setItem(logoutGenerationKey, generation) }
+  catch { /* The broadcast still reaches open tabs when storage is unavailable. */ }
+  return generation
+}
+
+function checkLoginGeneration(flow: Authorization): void {
+  if ((flow.logoutGeneration ?? '') !== logoutGeneration()) throw new Error('工作台会话已退出')
+}
+
+function resource(domain: Authorization['domain']): string {
+  if (domain === 'agent') return import.meta.env.VITE_AGENT_RESOURCE || `${issuers.account}/resources/${agentAudience}`
   const configured = domain === 'psi' ? import.meta.env.VITE_PSI_RESOURCE : import.meta.env.VITE_FINANCE_RESOURCE
   return configured || `${issuers.account}/resources/${audiences[domain]}`
 }
@@ -52,11 +79,14 @@ function resource(domain: Domain): string {
 async function authorizationUrl(flow: Authorization, silent: boolean): Promise<URL> {
   const server = await discovery()
   const url = new URL(server.authorization_endpoint!)
+  const scopes = ['openid']
+  if (flow.domain === 'agent') scopes.push(...agentScopes.split(/\s+/).filter(Boolean))
+  else if (server.scopes_supported?.includes(loginNameScope)) scopes.push(loginNameScope)
   url.search = new URLSearchParams({
     client_id: client.client_id,
     response_type: 'code',
     redirect_uri: callbackUrl.href,
-    scope: 'openid',
+    scope: [...new Set(scopes)].join(' '),
     resource: resource(flow.domain),
     state: flow.state,
     nonce: flow.nonce,
@@ -64,6 +94,10 @@ async function authorizationUrl(flow: Authorization, silent: boolean): Promise<U
     code_challenge_method: 'S256',
     ...(silent ? { prompt: 'none' } : {}),
   }).toString()
+  if (flow.domain === 'agent' && flow.org && flow.dpopJkt) {
+    url.searchParams.set('org_id', flow.org)
+    url.searchParams.set('dpop_jkt', flow.dpopJkt)
+  }
   return url
 }
 
@@ -71,12 +105,17 @@ export async function signIn(domain: Domain, silent = false, signal?: AbortSigna
   const flow = transaction(domain)
   const url = await authorizationUrl(flow, silent)
   signal?.throwIfAborted()
+  checkLoginGeneration(flow)
   sessionStorage.setItem(transactionKey, JSON.stringify(flow))
-  location.assign(url)
+  if (silent) location.replace(url)
+  else location.assign(url)
 }
 
 async function exchange(flow: Authorization, url: URL): Promise<Credential> {
-  if (Date.now() - flow.createdAt > 10 * 60_000 || url.origin !== callbackUrl.origin || url.pathname !== callbackPath) {
+  if (flow.domain === 'agent') throw new Error('Agent 授权需要 DPoP')
+  checkLoginGeneration(flow)
+  const domain = flow.domain
+  if (Date.now() - flow.createdAt > authorizationLifetime || url.origin !== callbackUrl.origin || url.pathname !== callbackPath) {
     throw new Error('登录请求已过期')
   }
   const server = await discovery()
@@ -96,7 +135,7 @@ async function exchange(flow: Authorization, url: URL): Promise<Credential> {
   }
   const access = await oauth.validateJwtAccessToken(server, new Request(location.origin, {
     headers: { Authorization: `Bearer ${result.access_token}` },
-  }), audiences[flow.domain], { signal: AbortSignal.timeout(12_000) })
+  }), audiences[domain], { signal: AbortSignal.timeout(12_000) })
   if (access.sub !== identity.sub || access.sid !== identity.sid || access.client_id !== oidcClientId) {
     throw new Error('身份与业务授权不一致')
   }
@@ -105,7 +144,9 @@ async function exchange(flow: Authorization, url: URL): Promise<Credential> {
   if (expiresAt <= Date.now()) {
     throw new Error('登录凭据已过期')
   }
-  return { accessToken: result.access_token, subject: identity.sub, sessionId: identity.sid, expiresAt }
+  const loginName = typeof identity.preferred_username === 'string' ? identity.preferred_username.trim() : undefined
+  checkLoginGeneration(flow)
+  return { accessToken: result.access_token, subject: identity.sub, sessionId: identity.sid, expiresAt, loginName: loginName || undefined }
 }
 
 export async function handleCallback(): Promise<{ domain: Domain, credential: Credential } | null> {
@@ -121,21 +162,24 @@ export async function handleCallback(): Promise<{ domain: Domain, credential: Cr
   sessionStorage.removeItem(transactionKey)
   if (!raw) throw new Error('缺少对应的登录请求')
   const flow: Authorization = JSON.parse(raw)
+  if (flow.domain === 'agent') throw new Error('Agent 授权须从企业工作台打开')
   const credential = await exchange(flow, url)
   const destination = new URL(flow.returnPath, location.origin)
-  if (destination.origin === location.origin && ['/', '/warehouse/inventory', '/purchasing/receipts', '/finance'].includes(destination.pathname)) {
+  if (destination.origin === location.origin && isWorkbenchPath(destination.pathname)) {
     history.replaceState(null, '', destination)
   }
   return { domain: flow.domain, credential }
 }
 
 export function rememberSession(domain: Domain): void {
-  sessionStorage.setItem(resumeKey, domain)
+  sessionStorage.setItem(resumeKey, `${domain}:${logoutGeneration()}`)
 }
 
 export function rememberedDomain(): Domain | null {
-  const domain = sessionStorage.getItem(resumeKey)
-  return domain === 'psi' || domain === 'finance' ? domain : null
+  const [domain, generation = ''] = (sessionStorage.getItem(resumeKey) || '').split(':')
+  if (generation === logoutGeneration() && (domain === 'psi' || domain === 'finance')) return domain
+  sessionStorage.removeItem(resumeKey)
+  return null
 }
 
 export function forgetSession(): void {
@@ -143,17 +187,22 @@ export function forgetSession(): void {
   sessionStorage.removeItem(transactionKey)
 }
 
-export async function authorizeAdditional(domain: Domain, signal: AbortSignal): Promise<Credential> {
+async function popupAuthorization<T>(
+  flow: Authorization,
+  signal: AbortSignal,
+  redeem: (flow: Authorization, url: URL) => Promise<T>,
+  prepare?: () => Promise<void>,
+): Promise<T> {
   const popup = window.open('about:blank', '', 'popup,width=540,height=700')
   if (!popup) throw new Error('请允许工作台打开账号授权窗口')
-  const flow = transaction(domain)
   const controller = new AbortController()
   try {
+    await prepare?.()
     const url = await authorizationUrl(flow, false)
     signal.throwIfAborted()
     const callback = new Promise<URL>((resolve, reject) => {
       const expire = window.setInterval(() => {
-        if (popup.closed || Date.now() - flow.createdAt > 10 * 60_000) {
+        if (popup.closed || Date.now() - flow.createdAt > authorizationLifetime) {
           reject(new Error('账号授权窗口已关闭或过期'))
         }
       }, 500)
@@ -167,12 +216,159 @@ export async function authorizeAdditional(domain: Domain, signal: AbortSignal): 
       }, { signal: controller.signal })
     })
     popup.location.replace(url.href)
-    return await exchange(flow, await callback)
+    return await redeem(flow, await callback)
   }
   finally {
     controller.abort()
     popup.close()
   }
+}
+
+export function authorizeAdditional(domain: Domain, signal: AbortSignal): Promise<Credential> {
+  return popupAuthorization(transaction(domain), signal, exchange)
+}
+
+async function nonceRetry<T>(send: () => Promise<T>): Promise<T> {
+  try { return await send() }
+  catch (error) {
+    if (oauth.isDPoPNonceError(error)) return send()
+    throw error
+  }
+}
+
+async function checkAgentIntake(response: Response): Promise<void> {
+  if (response.status !== 503) return
+  const body = await response.clone().json().catch(() => null)
+  if (body?.error === 'temporarily_unavailable') throw new ApiError(503, 'DPOP_REPLAY_UNAVAILABLE')
+}
+
+export async function authorizeAgent(
+  org: string, expected: Pick<Credential, 'subject' | 'sessionId' | 'loginName'>, signal: AbortSignal,
+): Promise<AgentCredential> {
+  const flow: Authorization = { ...transaction('agent'), org }
+  const key = new AgentKey(flow.state, { issuer: issuers.account, clientId: oidcClientId, organization: org })
+  try {
+    return await popupAuthorization(flow, signal, (_, url) => redeemAgent(flow, url, key, expected, signal), async () => {
+      const keys = await oauth.generateKeyPair('ES256', { extractable: false })
+      flow.dpopJkt = await oauth.DPoP(client, keys).calculateThumbprint()
+      await key.save(keys, flow.createdAt)
+    })
+  }
+  catch (error) {
+    await key.remove().catch(() => {})
+    throw error
+  }
+}
+
+async function redeemAgent(
+  flow: Authorization, url: URL, key: AgentKey, expected: Pick<Credential, 'subject' | 'sessionId' | 'loginName'>, signal: AbortSignal,
+): Promise<AgentCredential> {
+  if (!flow.org || !flow.dpopJkt || Date.now() - flow.createdAt > authorizationLifetime
+    || url.origin !== callbackUrl.origin || url.pathname !== callbackPath) throw new Error('登录请求已过期')
+  checkLoginGeneration(flow)
+  const org = flow.org
+  const server = await discovery()
+  const params = oauth.validateAuthResponse(server, client, url, flow.state)
+  const keys = await key.pending()
+  signal.throwIfAborted()
+  const tokenDpop = oauth.DPoP(client, keys)
+  const resourceDpop = oauth.DPoP(client, keys)
+  if (await tokenDpop.calculateThumbprint() !== flow.dpopJkt) throw new AgentKeyUnavailable()
+  const result = await nonceRetry(async () => {
+    const response = await oauth.authorizationCodeGrantRequest(
+      server, client, oauth.None(), params, callbackUrl.href, flow.verifier,
+      { DPoP: tokenDpop, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]) },
+    )
+    await checkAgentIntake(response)
+    const tokens = await oauth.processAuthorizationCodeResponse(server, client, response, {
+      requireIdToken: true, expectedNonce: flow.nonce,
+    })
+    await oauth.validateApplicationLevelSignature(server, response, { signal: AbortSignal.timeout(12_000) })
+    return tokens
+  })
+  const identity = oauth.getValidatedIdTokenClaims(result)
+  if (!identity || identity.sub !== expected.subject || identity.sid !== expected.sessionId) {
+    throw new Error('账号中心会话已切换，请重新登录。')
+  }
+  const { subject, sessionId, loginName } = expected
+  async function validate(tokens: oauth.TokenEndpointResponse) {
+    if (tokens.token_type.toLowerCase() !== 'dpop') throw new Error('Agent 需要持钥授权')
+    // Build a local proof for oauth4webapi to verify the bound JWT without sending it anywhere.
+    let claims: oauth.JWTAccessTokenClaims | undefined
+    await oauth.protectedResourceRequest(tokens.access_token, 'GET', new URL(location.origin), undefined, undefined, {
+      DPoP: resourceDpop,
+      [oauth.customFetch]: async (target, init) => {
+        claims = await oauth.validateJwtAccessToken(server, new Request(target, init as RequestInit), agentAudience, {
+          requireDPoP: true, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+        })
+        return new Response(null, { status: 204 })
+      },
+    })
+    if (!claims || claims.sub !== subject || claims.sid !== sessionId || claims.org_id !== org
+      || claims.client_id !== oidcClientId || typeof claims.grant_id !== 'string' || !claims.grant_id
+      || claims.exp * 1000 <= Date.now()) throw new Error('Agent 授权与企业不一致')
+    return { grantId: claims.grant_id, expiresAt: claims.exp * 1000 }
+  }
+
+  const initial = await validate(result)
+  const grant = { subject, sessionId, grantId: initial.grantId }
+  signal.throwIfAborted()
+  await key.activate(grant)
+  signal.throwIfAborted()
+  checkLoginGeneration(flow)
+  let refresh = result.refresh_token
+  let refreshing: Promise<void> | undefined
+  let clearing: Promise<void> | undefined
+  const cleanup = () => { void credential.dispose() }
+  const credential: AgentCredential = {
+    accessToken: result.access_token, expiresAt: initial.expiresAt, organization: org, subject, sessionId, loginName, dpop: resourceDpop,
+    dispose() {
+      signal.removeEventListener('abort', cleanup)
+      credential.accessToken = ''
+      credential.expiresAt = 0
+      refresh = undefined
+      return clearing ??= key.remove().catch(() => {})
+    },
+    async ensure(active) {
+      async function check() {
+        try {
+          await key.check(grant)
+          if (!credential.accessToken) throw new AgentKeyUnavailable()
+        }
+        catch {
+          await credential.dispose()
+          throw new AgentKeyUnavailable()
+        }
+      }
+      await check()
+      active.throwIfAborted()
+      if (credential.expiresAt - Date.now() > 45_000 || !refresh) return
+      if (!refreshing) {
+        const old = refresh
+        refreshing = nonceRetry(async () => {
+          const response = await oauth.refreshTokenGrantRequest(server, client, oauth.None(), old, {
+            DPoP: tokenDpop, signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+          })
+          await checkAgentIntake(response)
+          const next = await oauth.processRefreshTokenResponse(server, client, response)
+          const renewed = await validate(next)
+          if (renewed.grantId !== grant.grantId) {
+            await credential.dispose()
+            throw new AgentKeyUnavailable()
+          }
+          await check()
+          signal.throwIfAborted()
+          credential.accessToken = next.access_token
+          credential.expiresAt = renewed.expiresAt
+          refresh = next.refresh_token
+        }).finally(() => { refreshing = undefined })
+      }
+      await refreshing
+      active.throwIfAborted()
+    },
+  }
+  signal.addEventListener('abort', cleanup, { once: true })
+  return credential
 }
 
 export async function signOut(): Promise<void> {

@@ -14,7 +14,7 @@ python3 本地部署/setup.py --ssh pi@192.168.31.56
 | 组件 | 开发端口和用途 |
 | --- | --- |
 | PostgreSQL 16 | 宿主机回环 `55432`，Compose 内 `postgres:5432`。分别初始化 `psi_account`、`psi_business`、`psi_finance` 和 `psi_agent` |
-| r-nacos | 宿主机回环 `18848`、`19848`，容器内 `nacos:8848`、`nacos:9848`。自动初始化 `dev / PSI_ACCOUNT / api.runtime.toml` |
+| r-nacos | 配置 API 和 gRPC 在宿主机回环的 `18848`、`19848`。网页后台默认从宿主机 `http://127.0.0.1:20848/rnacos/` 打开。自动初始化 `dev / PSI_ACCOUNT / api.runtime.toml` |
 | Flyway | 启动时执行账号库迁移，运行记录保存在 `flyway_schema_history` |
 | 管理员初始化 | 迁移成功后读取 `ACCOUNT_INITIAL_ADMIN_PASSWORD`，首次创建 `admin`。成功后再启动账号 API |
 | 账号 API 和 Caddy | 本机默认签发方 `https://localhost:8443`，SSH 部署默认使用目标主机地址。可用 `--account-host` 和 `--https-port` 在首次部署时选定 |
@@ -44,3 +44,25 @@ docker compose --env-file .local/compose.env --profile account run --rm flyway i
 ```
 
 用 `python3 本地部署/setup.py --migrate-only --ssh pi@192.168.31.56` 重试远端迁移或进行仅数据库的发布。
+
+## 经营对话与 Web 工作台
+
+在账号服务、业务企业和 `psi-web` 公共客户端就绪后运行 `python3 agent_setup.py --help`。Agent 覆盖配置增加对话 API、Worker、内网 MCP 网关、独立凭据库和工作台静态站点。配置进销存或财务 MCP 上游后，使用同一账号 HTTPS 地址打开 `/agent`。业务来源的端口与证书须在 Docker 网络中可用。[Agent 启动说明](../psi-agent/README.md)
+
+同路径更新本地绑定目录中的系统提示词、模型配置、模型密钥或启动证书后，重跑 `python3 agent_setup.py`。脚本按服务记录启动文件内容，Compose 重新创建配置发生变化的容器。内容策略继续按版本动态读取。提示词文件无法读取或为空时，部署在保存本次环境参数和启动容器之前报错。
+
+启动时先检查工作台容器能够提供 `/agent`，随后应用 Caddy 网关配置。
+
+## Mac 原生开发与树莓派数据库
+
+Mac 原生进程可以直接连接树莓派的 PSI PostgreSQL。已有 PostgreSQL 的回环映射继续供树莓派本机使用。将 [LAN 映射配置](mac-dev.compose.yaml) 放入树莓派的现有 PSI Compose 目录，并将 [转发程序](postgres/postgres-lan.py) 复制到远端 `.local/mac-dev/postgres-lan.py`。在树莓派设置 `PSI_MAC_DEV_LAN_IP` 为设备的局域网地址，再使用现有 PSI 项目名和环境文件运行 `docker compose -p psi-local --env-file .local/compose.env -f compose.yaml -f mac-dev.compose.yaml up -d --no-deps postgres-mac-dev`。Mac 的开发连接串指向树莓派的 LAN 地址与端口，数据库仍按 PSI、财务、Agent 和凭据库分开。
+
+Mac 的数据库连接串放在私有的 `本地部署/.local/mac-dev/database.env`。加载文件后，在 Mac 分别运行 `psi-migrate`、`finance-server migrate` 和 `psi-agent-service migrate`，再启动本地进程。r-nacos 可通过 SSH 转发回环端口 `18848` 和 `19848`，Agent 的模型配置与本地密钥见 [Agent 启动说明](../psi-agent/README.md#本地启动)。
+
+需要从局域网直接打开 r-nacos 网页后台时，在树莓派的 `本地部署/.local/compose.env` 中将 `PSI_NACOS_CONSOLE_BIND` 设为树莓派的 LAN 地址。`PSI_NACOS_CONSOLE_PORT` 默认 `20848`。从 `本地部署` 目录执行 `docker compose --env-file .local/compose.env -f compose.yaml up -d --no-deps nacos` 应用映射。当前开发树莓派的后台地址为 `http://192.168.31.56:20848/rnacos/`。
+
+已有本机工作负载证书与 `service.env` 时，用 `bash 本地部署/mac-dev.sh run` 在 Mac 前台运行进销存 API 和 Worker、财务 API 和 Agent 进程。若私有配置里包含 `account.env`，同时启动本机账号 API。另开终端运行 `bash 本地部署/mac-dev.sh web`。HTTPS 本地配置的工作台入口为 `https://localhost:5173/agent`，Vite 在同一站点代理账号与业务 API。浏览器首次访问需信任本机 `tls/web-local.crt` 中的开发证书。账号端登记 `https://localhost:5173/auth/callback`、Agent 持钥权限与受理公钥。
+
+## 数据库基线
+
+账号、进销存、财务、Agent 和独立凭据库分别保留一份版本 1 初始迁移。首次建库只应用对应基线。曾应用本次合并前迁移的开发库从空库重建，由 Flyway 或 SQLx 生成新的迁移记录。各域仍使用各自数据库、角色与迁移目录。

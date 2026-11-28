@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::OnceCell;
-use tonic::{Status, transport::Channel};
+use tonic::{Code, Status, transport::Channel};
 use uuid::Uuid;
 
 mod rpc {
@@ -203,13 +203,12 @@ impl DelegationClient {
         };
         self.cache
             .get(key, || async {
-                let _permit = self
-                    .exchanges
-                    .try_acquire()
-                    .map_err(|_| Status::unavailable("EXCHANGE_BUSY"))?;
+                let _permit =
+                    tokio::time::timeout(Duration::from_millis(500), self.exchanges.acquire())
+                        .await
+                        .map_err(|_| Status::unavailable("EXCHANGE_BUSY"))?
+                        .map_err(|_| Status::unavailable("EXCHANGE_BUSY"))?;
                 let start = Instant::now();
-                let mut client =
-                    rpc::token_service_client::TokenServiceClient::new(self.channel.clone());
                 let exchange = rpc::ExchangeRequest {
                     client_id: self.actor.into(),
                     subject_token: upstream.into(),
@@ -217,25 +216,43 @@ impl DelegationClient {
                     scopes,
                 };
                 let timeout = Duration::from_secs(5);
-                let send = async {
-                    if let Some((receipt, op)) = admission {
-                        let mut request = tonic::Request::new(rpc::ExchangeVerifiedRequest {
-                            exchange: Some(exchange),
-                            admission: receipt.into(),
-                            operation: Some(op.clone()),
-                        });
-                        request.set_timeout(timeout);
-                        client.exchange_verified(request).await
-                    } else {
-                        let mut request = tonic::Request::new(exchange);
-                        request.set_timeout(timeout);
-                        client.exchange(request).await
+                let send = || {
+                    let mut client =
+                        rpc::token_service_client::TokenServiceClient::new(self.channel.clone());
+                    let exchange = exchange.clone();
+                    async move {
+                        let remaining = timeout.saturating_sub(start.elapsed());
+                        if let Some((receipt, op)) = admission {
+                            let mut request = tonic::Request::new(rpc::ExchangeVerifiedRequest {
+                                exchange: Some(exchange),
+                                admission: receipt.into(),
+                                operation: Some(op.clone()),
+                            });
+                            request.set_timeout(remaining);
+                            client.exchange_verified(request).await
+                        } else {
+                            let mut request = tonic::Request::new(exchange);
+                            request.set_timeout(remaining);
+                            client.exchange(request).await
+                        }
                     }
                 };
-                let response = tokio::time::timeout(timeout, send)
-                    .await
-                    .map_err(|_| Status::deadline_exceeded("EXCHANGE_TIMEOUT"))??
-                    .into_inner();
+                let response = tokio::time::timeout(timeout, async {
+                    match send().await {
+                        // The issuer returns this before it claims a connection or signs a ticket.
+                        Err(status)
+                            if status.code() == Code::Unavailable
+                                && status.message() == "EXCHANGE_BUSY" =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            send().await
+                        }
+                        result => result,
+                    }
+                })
+                .await
+                .map_err(|_| Status::deadline_exceeded("EXCHANGE_TIMEOUT"))??
+                .into_inner();
                 // Account for time already spent in transit, even if the response arrives late.
                 let expires_at =
                     start + Duration::from_secs(u64::from(response.expires_in.min(120)));

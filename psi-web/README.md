@@ -1,6 +1,6 @@
 # PSI Web 工作台
 
-Vue 3 和 Vite 提供浏览器工作台。当前包含账号登录与统一退出、进销存和财务企业目录、企业切换、仓库库存筛选与分页、批次和序列号追溯、采购收货，以及当前财务岗位的只读视图。
+Vue 3 和 Vite 提供浏览器工作台。当前包含账号登录与统一退出、进销存和财务企业目录、企业切换、仓库库存筛选与分页、批次和序列号追溯、采购收货，当前财务岗位，以及带来源证据和个人偏好的经营对话。
 
 ## 构建
 
@@ -13,7 +13,7 @@ npm test
 npm run build
 ```
 
-部署 `dist/` 到登记的 HTTPS 工作台站点。对页面路由回退到 `index.html`，包括 `/auth/callback`、`/auth/logged-out`、`/warehouse/inventory`、`/purchasing/receipts` 和 `/finance`。静态资源和 API 各自使用对应的路由。只有已登记的浏览器 HTTP 接口经过站点网关。 [公网网关](../psi-server/docs/分布式部署与运行.md#公网-https-网关)
+部署 `dist/` 到登记的 HTTPS 工作台站点。对页面路由回退到 `index.html`，包括 `/auth/callback`、`/auth/logged-out`、`/warehouse/inventory`、`/purchasing/receipts` 、`/finance` 和 `/agent`。静态资源和 API 各自使用对应的路由。只有已登记的浏览器 HTTP 接口经过站点网关。 [公网网关](../psi-server/docs/分布式部署与运行.md#公网-https-网关)
 
 | 构建变量 | 默认值与用途 |
 | --- | --- |
@@ -21,6 +21,8 @@ npm run build
 | `VITE_OIDC_CLIENT_ID` | 默认 `psi-web`。登记为 OIDC 公共客户端，配置工作台站点上的完整回调和退出 URI。 |
 | `VITE_PSI_PATH` | 默认同源 `/api/v1`，由工作台网关转发到进销存的 `/api/v1`。 |
 | `VITE_FINANCE_PATH` | 可选同源路径，例如 `/finance/api/v1`。网关去掉 `/finance` 后转发到财务的 `/api/v1`。启用后为客户端增加 `finance-api` 受众。 |
+| `VITE_AGENT_PATH` | 可选同源路径，例如 `/agent/api/v1`。网关剥离 `/agent` 后转发，并在 API 配置同一公网前缀。 |
+| `VITE_AGENT_SCOPES`、`VITE_AGENT_RESOURCE` | 按已开启的源域登记只读 scopes 和 `agent-api` 资源 URI。客户端需登记为持钥模式，可加入 `offline_access` 以续期浏览器内存会话。 |
 | `VITE_PSI_RESOURCE`、`VITE_FINANCE_RESOURCE` | 默认使用签发方的 `/resources/psi-api` 和 `/resources/finance-api`。账号服务另有资源映射时填写已登记的 URI。 |
 
 日常开发可把工作台 HTTPS 入口指向 `npm run dev`，业务和账号路由继续由网关转发。运行情况按各目标服务实际返回的权限判定。账号登录类型与登记方法见[登录与权限设计](docs/接口接入与权限设计.md)。

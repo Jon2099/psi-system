@@ -5,6 +5,7 @@ mod clearing;
 mod error;
 mod events;
 mod funds;
+mod history;
 mod maintenance;
 mod mcp;
 mod membership;
@@ -74,11 +75,12 @@ pub fn router(app: App) -> Router {
 }
 
 pub use events::{run_grpc, run_worker};
+pub use history::{bootstrap as bootstrap_history, consume as consume_history};
 pub use maintenance::{
     archive_events, check_balances, prepare_audit_partitions, prune_command_receipts, replay_inbox,
 };
 pub use mcp::run_mcp;
-pub use read::issue_snapshot;
+pub use read::{issue_snapshot, issue_snapshot_at};
 
 pub async fn bootstrap_admin(
     db: &PgPool,

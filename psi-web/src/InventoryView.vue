@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import type { Context } from './agent-api'
 import type { Query } from './api'
 import type { Access, Bucket, Item, Page, Trace } from './types'
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { allPages, ApiError, message } from './api'
-import { displayTime, quantity, yuan } from './format'
+import { displayTimestamp, quantity, yuan } from './format'
+import { navigate } from './navigation'
 
-const props = defineProps<{ read: <T>(path: string, signal: AbortSignal, query?: Query) => Promise<T> }>()
+const props = defineProps<{ read: <T>(path: string, signal: AbortSignal, query?: Query) => Promise<T>, agentEnabled?: boolean }>()
+const emit = defineEmits<{ ask: [value: { context: Context, label: string }, trigger: HTMLButtonElement] }>()
 const read = props.read
 const params = new URLSearchParams(location.search)
 const warehouse = ref(params.get('warehouse') || '')
@@ -44,7 +47,7 @@ function syncFilters(): void {
     if (value) url.searchParams.set(key, value)
     else url.searchParams.delete(key)
   }
-  history.replaceState(null, '', url)
+  navigate(url)
 }
 
 async function filter(): Promise<void> {
@@ -258,7 +261,7 @@ onUnmounted(() => {
     <p v-if="lookupError" class="subline" role="status">{{ lookupError }}</p>
 
     <div class="grid-frame">
-      <div class="table-scroll" tabindex="0" aria-label="库存余额表，可横向滚动">
+      <div class="table-scroll" role="region" tabindex="0" aria-label="库存余额表，可横向滚动">
         <table>
           <thead><tr>
             <th scope="col">商品</th><th scope="col">仓库</th><th scope="col">批次／序列号</th><th scope="col">状态</th>
@@ -277,7 +280,12 @@ onUnmounted(() => {
               <td class="number available">{{ quantity(row.available_qty) }}</td>
               <td>{{ row.expires_on || '—' }}</td>
               <td v-if="access?.field_access.cost" class="number">{{ yuan(row.value_minor) }}</td>
-              <td><button v-if="row.lot_id || row.serial_id" type="button" class="text-button" @click="openTrace(row)">追溯</button></td>
+              <td><button v-if="row.lot_id || row.serial_id" type="button" class="text-button" @click="openTrace(row)">追溯</button>
+                <button v-if="agentEnabled" type="button" class="text-button" @click="emit('ask', {
+                  context: { sku_ids: [row.sku_id], warehouse_ids: [row.warehouse_id],
+                    ...(row.lot_id ? { reference: { kind: 'lot', id: row.lot_id } } : {}) }, label: row.sku_name
+                }, $event.currentTarget as HTMLButtonElement)">提问</button>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -287,7 +295,7 @@ onUnmounted(() => {
         <button v-if="error" type="button" @click="refreshScope">重新读取</button>
       </div>
       <footer v-if="result" class="table-footer">
-        <span>读取于 {{ displayTime(result.read_at) }}</span>
+        <span>读取于 <time :datetime="result.read_at">{{ displayTimestamp(result.read_at) }}</time></span>
         <div class="actions">
           <button type="button" :disabled="cursorStack.length < 2" @click="back">上一页</button>
           <button type="button" :disabled="!result.next_cursor" @click="forward">下一页</button>

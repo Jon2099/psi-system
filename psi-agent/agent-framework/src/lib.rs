@@ -1,0 +1,271 @@
+pub mod clarification;
+pub mod context;
+pub mod model;
+pub mod recall;
+pub mod task;
+pub mod time;
+
+use chrono::{DateTime, Utc};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use std::{future::Future, time::Duration};
+
+#[derive(Clone, Copy)]
+pub struct Deadline(pub DateTime<Utc>);
+
+impl Deadline {
+    pub fn remaining(self) -> Option<Duration> {
+        let remaining = (self.0 - Utc::now()).to_std().ok()?;
+        (!remaining.is_zero()).then_some(remaining)
+    }
+
+    pub async fn within<T>(self, limit: Duration, future: impl Future<Output = T>) -> Option<T> {
+        tokio::time::timeout(self.remaining()?.min(limit), future)
+            .await
+            .ok()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Position {
+    pub step: i16,
+    pub index: usize,
+}
+
+/// Host-owned tool execution supplies authorization, persistence and budget reservations.
+pub trait ToolPort<Call: Sync>: Sync {
+    type Identity: Ord;
+    type Receipt: Send;
+    type Error: Send;
+
+    fn identity(&self, call: &Call) -> Self::Identity;
+
+    fn reserve<'a>(
+        &'a self,
+        step: i16,
+        plan: &'a [Call],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a;
+
+    fn execute<'a>(
+        &'a self,
+        position: Position,
+        call: &'a Call,
+    ) -> impl Future<Output = Result<Self::Receipt, Self::Error>> + Send + 'a;
+
+    fn aborts(&self, error: &Self::Error) -> bool;
+}
+
+/// Reserve a validated batch, then execute independent calls with bounded concurrency.
+/// Preserve plan order so every dependent batch gets the same call IDs when replayed.
+pub async fn drive<Call: Sync, Port: ToolPort<Call>>(
+    step: i16,
+    plan: &[Call],
+    port: &Port,
+) -> Result<Vec<Result<Port::Receipt, Port::Error>>, Port::Error> {
+    if plan.is_empty() {
+        return Ok(vec![]);
+    }
+    port.reserve(step, plan).await?;
+    let mut results: Vec<_> = (0..plan.len()).map(|_| None).collect();
+    let mut calls = plan.iter().enumerate();
+    let mut pending = FuturesUnordered::new();
+    for (index, call) in calls.by_ref().take(3) {
+        pending.push(execute(port, Position { step, index }, call));
+    }
+    while let Some((index, result)) = pending.next().await {
+        match result {
+            Err(error) if port.aborts(&error) => return Err(error),
+            result => results[index] = Some(result),
+        }
+        if let Some((index, call)) = calls.next() {
+            pending.push(execute(port, Position { step, index }, call));
+        }
+    }
+    Ok(results
+        .into_iter()
+        .map(|result| result.expect("all tool calls settled"))
+        .collect())
+}
+
+async fn execute<Call: Sync, Port: ToolPort<Call>>(
+    port: &Port,
+    position: Position,
+    call: &Call,
+) -> (usize, Result<Port::Receipt, Port::Error>) {
+    (position.index, port.execute(position, call).await)
+}
+
+#[derive(Debug)]
+pub struct BatchError<E> {
+    pub step: i16,
+    pub error: E,
+}
+
+/// Replay from the first batch. The port returns the usable receipts for recorded
+/// positions. The domain callback observes a complete batch before proposing more work.
+pub async fn drive_batches<Call: Sync, Port: ToolPort<Call>>(
+    first_step: i16,
+    mut batch: Vec<Call>,
+    port: &Port,
+    mut decide: impl FnMut(
+        Vec<(Call, Result<Port::Receipt, Port::Error>)>,
+    ) -> Result<Option<Vec<Call>>, Port::Error>,
+) -> Result<(), BatchError<Port::Error>> {
+    let mut step = first_step;
+    let mut submitted = batch
+        .iter()
+        .map(|call| port.identity(call))
+        .collect::<std::collections::BTreeSet<_>>();
+    while !batch.is_empty() {
+        let result = drive(step, &batch, port)
+            .await
+            .map_err(|error| BatchError { step, error })?;
+        let Some(mut next) = decide(batch.into_iter().zip(result).collect())
+            .map_err(|error| BatchError { step, error })?
+        else {
+            return Ok(());
+        };
+        next.sort_by_cached_key(|call| port.identity(call));
+        next.retain(|call| submitted.insert(port.identity(call)));
+        batch = next;
+        step += 1;
+    }
+    // An empty continuation must also agree with the persisted plan on replay.
+    port.reserve(step, &[])
+        .await
+        .map_err(|error| BatchError { step, error })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    #[derive(Default)]
+    struct Port {
+        deny: bool,
+        started: AtomicUsize,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl ToolPort<u64> for Port {
+        type Identity = u64;
+        type Receipt = u64;
+        type Error = &'static str;
+
+        fn identity(&self, call: &u64) -> u64 {
+            *call
+        }
+
+        async fn reserve(&self, _: i16, _: &[u64]) -> Result<(), Self::Error> {
+            if self.deny { Err("budget") } else { Ok(()) }
+        }
+
+        async fn execute(&self, _: Position, call: &u64) -> Result<u64, Self::Error> {
+            self.started.fetch_add(1, SeqCst);
+            let active = self.active.fetch_add(1, SeqCst) + 1;
+            self.peak.fetch_max(active, SeqCst);
+            tokio::time::sleep(Duration::from_millis(*call)).await;
+            self.active.fetch_sub(1, SeqCst);
+            Ok(*call)
+        }
+
+        fn aborts(&self, _: &Self::Error) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_reservation_precedes_dispatch_and_parallel_results_keep_order() {
+        let calls = [30, 20, 10, 5];
+        let denied = Port {
+            deny: true,
+            ..Port::default()
+        };
+        assert_eq!(drive(0, &calls, &denied).await.unwrap_err(), "budget");
+        assert_eq!(denied.started.load(SeqCst), 0);
+
+        let allowed = Port::default();
+        let receipts = drive(0, &calls, &allowed).await.unwrap();
+        assert_eq!(receipts, calls.map(Ok));
+        assert_eq!(allowed.peak.load(SeqCst), 3);
+    }
+
+    #[derive(Default)]
+    struct ReplayPort {
+        plans: Mutex<BTreeMap<i16, Vec<u64>>>,
+        receipts: Mutex<BTreeMap<(i16, usize), u64>>,
+        sends: AtomicUsize,
+    }
+
+    impl ToolPort<u64> for ReplayPort {
+        type Identity = u64;
+        type Receipt = u64;
+        type Error = &'static str;
+
+        fn identity(&self, call: &u64) -> u64 {
+            *call
+        }
+
+        async fn reserve(&self, step: i16, calls: &[u64]) -> Result<(), Self::Error> {
+            let mut plans = self.plans.lock().unwrap();
+            let agreed = plans.entry(step).or_insert_with(|| calls.to_vec());
+            if *agreed != calls {
+                return Err("changed plan");
+            }
+            Ok(())
+        }
+
+        async fn execute(&self, at: Position, call: &u64) -> Result<u64, Self::Error> {
+            let mut receipts = self.receipts.lock().unwrap();
+            Ok(*receipts.entry((at.step, at.index)).or_insert_with(|| {
+                self.sends.fetch_add(1, SeqCst);
+                *call
+            }))
+        }
+
+        fn aborts(&self, _: &Self::Error) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn dependent_batches_replay_the_same_positions_and_reuse_receipts() {
+        let port = ReplayPort::default();
+        let interrupted = drive_batches(1, vec![7, 2], &port, |rows| {
+            if rows[0].0 == 7 {
+                Ok(Some(vec![8, 3, 2, 8]))
+            } else {
+                Err("interrupted after receipts")
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(interrupted.step, 2);
+        assert_eq!(port.sends.load(SeqCst), 4);
+        let mut order = Vec::new();
+        drive_batches(1, vec![7, 2], &port, |rows| {
+            let calls = rows
+                .into_iter()
+                .map(|(call, receipt)| {
+                    assert_eq!(call, receipt.unwrap());
+                    call
+                })
+                .collect::<Vec<_>>();
+            let next = if calls[0] == 7 { vec![3, 8, 2] } else { vec![] };
+            order.push(calls);
+            Ok(Some(next))
+        })
+        .await
+        .unwrap();
+        assert_eq!(order, [vec![7, 2], vec![3, 8]]);
+        assert_eq!(port.sends.load(SeqCst), 4);
+        assert!(port.plans.lock().unwrap()[&3].is_empty());
+
+        let rejected = drive_batches(1, vec![7, 2], &port, |_| Ok(Some(vec![])))
+            .await
+            .unwrap_err();
+        assert_eq!((rejected.step, rejected.error), (2, "changed plan"));
+    }
+}

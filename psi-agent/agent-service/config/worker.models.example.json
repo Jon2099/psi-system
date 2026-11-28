@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "providers": {
+    "opencode-go": {
+      "kind": "opencode_go",
+      "url": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+      "api_key": ""
+    }
+  },
+  "primary": {
+    "alias": "opencode-go-deepseek-v4.1-flash",
+    "provider": "opencode-go",
+    "model": "deepseek-v4.1-flash",
+    "organizations": ["019b0000-0000-7000-8000-000000000001"],
+    "context_tokens": 500000
+  },
+  "fallbacks": [
+    {
+      "alias": "opencode-go-glm-5.3-flash",
+      "provider": "opencode-go",
+      "model": "glm-5.3-flash",
+      "organizations": ["019b0000-0000-7000-8000-000000000001"],
+      "context_tokens": 500000
+    }
+  ],
+  "routing": {
+    "max_attempts_per_step": 2,
+    "step_timeout_ms": 20000,
+    "attempt_timeout_ms": 8000,
+    "max_inflight_per_model": 4,
+    "disabled": [],
+    "health": {
+      "failure_threshold": 2,
+      "failure_window_ms": 30000,
+      "probe_interval_ms": 15000,
+      "probe_timeout_ms": 4000,
+      "recovery_successes": 2,
+      "recovery_min_age_ms": 30000,
+      "max_backoff_ms": 120000
+    }
+  }
+}

@@ -86,4 +86,4 @@ cargo test --manifest-path account-server/Cargo.toml --workspace --locked
 uv run --script tests/dpop_smoke.py
 ```
 
-脚本经真实 HTTP 完成授权、换码与刷新，再以 mTLS 调用账号 gRPC 检查两跳换票、两种用途、判活与撤权。它模拟尚未实现的 Agent 签发受理凭证。Web 私钥持久化、Agent HTTP 入口、SSE 和 Worker 租约另需服务联调。
+脚本经真实 HTTP 完成授权、换码与刷新，再以 mTLS 调用账号 gRPC 检查两跳换票、两种用途、判活与撤权。受理凭证由独立测试签发方生成。Web 持钥与续期、Agent HTTP 入口、SSE 和 Worker 租约的验收记录见整体设计。[Agent 验收记录](../psi-agent/agent-service/docs/经营Agent总体设计与验收.md)

@@ -116,10 +116,10 @@ impl Service {
         if actor != body.client_id {
             return Err(Status::unauthenticated("WORKLOAD_CLIENT_MISMATCH"));
         }
-        let _permit = self
-            .exchanges
-            .try_acquire()
-            .map_err(|_| Status::unavailable("EXCHANGE_BUSY"))?;
+        let _permit = self.exchanges.try_acquire().map_err(|_| {
+            tracing::debug!("account exchange capacity reached");
+            Status::unavailable("EXCHANGE_BUSY")
+        })?;
         let (access_token, expires_in, scopes) = delegation::exchange(
             &self.app,
             actor,

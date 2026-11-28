@@ -324,20 +324,52 @@ struct Snapshot {
     snapshot_id: Uuid,
     items: Value,
     allocations: Value,
+    settlements: Option<Value>,
+    #[sqlx(flatten)]
+    projected: Projection,
+}
+
+#[derive(sqlx::FromRow)]
+struct Projection {
+    stream_id: Option<Uuid>,
+    timeline: Option<i32>,
+    through_lsn: Option<String>,
+    valid: Option<bool>,
 }
 
 async fn snapshot(conn: &mut PgConnection, org: Uuid, cutoff: DateTime<Utc>) -> Result<Snapshot> {
     if cutoff > Utc::now() {
         return Err(Error::invalid("INVALID_CUTOFF"));
     }
-    sqlx::query_as(
-        "SELECT snapshot_id,items,allocations FROM finance_snapshot WHERE org_id=$1 AND cutoff=$2",
-    )
-    .bind(org)
-    .bind(cutoff)
-    .fetch_optional(conn)
-    .await?
-    .ok_or_else(|| Error::invalid("HISTORY_NOT_COVERED"))
+    if !cutoff.timestamp_subsec_nanos().is_multiple_of(1_000) {
+        return Err(Error::invalid("HISTORY_NOT_COVERED"));
+    }
+    let read = "SELECT s.snapshot_id,s.items,s.allocations,s.settlements,c.stream_id,c.timeline,c.through_lsn::text,
+         CASE WHEN c.snapshot_id IS NOT NULL THEN
+            p.covered_from<c.cutoff AND c.through_lsn<=p.applied_lsn
+            AND (c.expires_at IS NULL OR c.expires_at>clock_timestamp()) END AS valid
+         FROM finance_snapshot s
+         LEFT JOIN finance_history_cutoff c USING(org_id,cutoff,snapshot_id)
+         LEFT JOIN finance_history_progress p USING (org_id,stream_id,timeline)
+         WHERE s.org_id=$1 AND s.cutoff=$2";
+    let mut saved: Option<Snapshot> = sqlx::query_as(read)
+        .bind(org)
+        .bind(cutoff)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if saved.is_none() {
+        crate::history::issue(conn, org, cutoff).await?;
+        saved = sqlx::query_as(read)
+            .bind(org)
+            .bind(cutoff)
+            .fetch_optional(conn)
+            .await?;
+    }
+    saved
+        .filter(|snapshot| {
+            snapshot.projected.stream_id.is_none() || snapshot.projected.valid == Some(true)
+        })
+        .ok_or_else(|| Error::invalid("HISTORY_NOT_COVERED"))
 }
 
 pub async fn resource(
@@ -351,6 +383,7 @@ pub async fn resource(
     actor.require(resource.read_roles())?;
     let detail = id.is_some();
     let cutoff: Option<DateTime<Utc>> = if matches!(resource, Resource::Open | Resource::Allocation)
+        || detail && matches!(resource, Resource::Settlement)
     {
         take(&mut params, "as_of")?
     } else {
@@ -402,19 +435,51 @@ pub async fn resource(
     ]);
     let after: Option<Uuid> = decode(app, &scope, cursor)?;
     let mut query = QueryBuilder::<Postgres>::new("SELECT id,data FROM ");
-    if let Some(ref data) = historical {
+    if let Some(Snapshot {
+        projected:
+            Projection {
+                stream_id: Some(stream),
+                timeline: Some(timeline),
+                through_lsn: Some(position),
+                ..
+            },
+        ..
+    }) = &historical
+    {
+        query
+            .push(match resource {
+                Resource::Open => "finance_history_open_rows(",
+                Resource::Allocation => "finance_history_allocation_rows(",
+                Resource::Settlement => "finance_history_settlement_rows(",
+                _ => return Err(Error::bad("INVALID_FILTER")),
+            })
+            .push_bind(actor.org)
+            .push(",")
+            .push_bind(stream)
+            .push(",")
+            .push_bind(timeline)
+            .push(",")
+            .push_bind(cutoff)
+            .push(",")
+            .push_bind(position)
+            .push("::text::pg_lsn) WHERE true");
+    } else if let Some(ref data) = historical {
+        let (key, entries) = match resource {
+            Resource::Open => ("item_id", &data.items),
+            Resource::Allocation => ("allocation_id", &data.allocations),
+            Resource::Settlement => (
+                "settlement_id",
+                data.settlements
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid("HISTORY_NOT_COVERED"))?,
+            ),
+            _ => return Err(Error::bad("INVALID_FILTER")),
+        };
         query
             .push("(SELECT (data->>")
-            .push_bind(match resource {
-                Resource::Open => "item_id",
-                _ => "allocation_id",
-            })
+            .push_bind(key)
             .push(")::uuid AS id,data FROM jsonb_array_elements(")
-            .push_bind(if matches!(resource, Resource::Open) {
-                &data.items
-            } else {
-                &data.allocations
-            })
+            .push_bind(entries)
             .push(") AS e(data)) q WHERE true");
     } else {
         query
@@ -430,7 +495,16 @@ pub async fn resource(
     }
     for (key, val) in &params {
         match key.as_str() {
-            "item_id" | "settlement_id" if matches!(resource, Resource::Allocation) => {
+            "settlement_id" if matches!(resource, Resource::Allocation) => {
+                let item = Uuid::parse_str(val).expect("validated UUID").to_string();
+                query
+                    .push(" AND ((data->'debit'->>'kind'='settlement' AND data->>'debit_item_id'=")
+                    .push_bind(item.clone())
+                    .push(") OR (data->'credit'->>'kind'='settlement' AND data->>'credit_item_id'=")
+                    .push_bind(item)
+                    .push("))");
+            }
+            "item_id" if matches!(resource, Resource::Allocation) => {
                 let item = Uuid::parse_str(val).expect("validated UUID").to_string();
                 query
                     .push(" AND (data->>'debit_item_id'=")
@@ -438,14 +512,6 @@ pub async fn resource(
                     .push(" OR data->>'credit_item_id'=")
                     .push_bind(item)
                     .push(")");
-                if key == "settlement_id" {
-                    query
-                        .push(" AND EXISTS (SELECT 1 FROM settlement s WHERE s.org_id=")
-                        .push_bind(actor.org)
-                        .push(" AND s.id=")
-                        .push_bind(Uuid::parse_str(val).expect("validated uuid"))
-                        .push(")");
-                }
             }
             "due_on" if val == "undated" => {
                 query.push(" AND data->>'due_on' IS NULL");
@@ -504,7 +570,7 @@ pub async fn resource(
     } else {
         json!({"items":items,"next_cursor":last.filter(|_|more).map(|id|encode(app,scope,id.to_string())),"read_at":Utc::now()})
     };
-    if matches!(resource, Resource::Open | Resource::Allocation) {
+    if historical.is_some() || matches!(resource, Resource::Open | Resource::Allocation) {
         response["mode"] = json!(if historical.is_some() {
             "historical"
         } else {
@@ -520,17 +586,52 @@ pub async fn resource(
 
 /// Capture both read models from one PostgreSQL statement snapshot.
 pub async fn issue_snapshot(db: &PgPool, org: Uuid) -> anyhow::Result<Value> {
+    issue_snapshot_at(db, org, None).await
+}
+
+pub async fn issue_snapshot_at(
+    db: &PgPool,
+    org: Uuid,
+    cutoff: Option<DateTime<Utc>>,
+) -> anyhow::Result<Value> {
+    if let Some(cutoff) = cutoff {
+        let now = Utc::now();
+        anyhow::ensure!(cutoff > now, "snapshot cutoff must be in the future");
+        anyhow::ensure!(
+            cutoff.timestamp_subsec_nanos().is_multiple_of(1_000),
+            "snapshot cutoff must use PostgreSQL microsecond precision"
+        );
+        let wait = cutoff - now - chrono::Duration::milliseconds(500);
+        tokio::time::sleep(wait.to_std().unwrap_or_default()).await;
+    }
     let mut tx = db.begin().await?;
-    sqlx::query("LOCK TABLE clearing_item, open_item, allocation IN SHARE MODE NOWAIT")
+    sqlx::query("LOCK TABLE clearing_item, open_item, allocation, settlement IN SHARE MODE NOWAIT")
         .execute(&mut *tx)
         .await?;
+    if let Some(cutoff) = cutoff {
+        // Writers remain excluded from lock acquisition until the captured rows commit.
+        let locked_at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
+        anyhow::ensure!(
+            locked_at < cutoff && cutoff - locked_at <= chrono::Duration::seconds(1),
+            "snapshot locks were not acquired within one second before the cutoff"
+        );
+        sqlx::query("SELECT pg_sleep_until($1)")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+    }
     let (snapshot_id,cutoff): (Uuid,DateTime<Utc>) = sqlx::query_as("INSERT INTO finance_snapshot
-        (org_id,snapshot_id,cutoff,items,allocations) SELECT $1,$2,statement_timestamp(),
+        (org_id,snapshot_id,cutoff,items,allocations,settlements) SELECT $1,$2,coalesce($3::timestamptz,statement_timestamp()),
             coalesce((SELECT jsonb_agg(data - 'held_minor' - 'available_minor' - 'version' ORDER BY id)
                       FROM finance_open_read WHERE org_id=$1),'[]'),
-            coalesce((SELECT jsonb_agg(data ORDER BY id) FROM finance_allocation_read WHERE org_id=$1),'[]')
+            coalesce((SELECT jsonb_agg(data ORDER BY id) FROM finance_allocation_read WHERE org_id=$1),'[]'),
+            coalesce((SELECT jsonb_agg(data - ARRAY['bank_reference','evidence_ref','reviewed_by','registered_by',
+                            'available_minor','version','in_transit'] ORDER BY id)
+                      FROM finance_settlement_read WHERE org_id=$1 AND data->>'status'='posted'),'[]')
         RETURNING snapshot_id,cutoff")
-        .bind(org).bind(Uuid::now_v7()).fetch_one(&mut *tx).await?;
+        .bind(org).bind(Uuid::now_v7()).bind(cutoff).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(json!({"snapshot_id":snapshot_id,"cutoff":cutoff}))
 }

@@ -10,15 +10,18 @@
 
 | 工具 | 输入 | 输出要点 | 数据来源 |
 | --- | --- | --- | --- |
-| `inventory_period_summary` | `start`、`end`、`timezone` 必填；`warehouse_ids`、`sku_ids` 可选 | 返回期初与期末的数量和货值、期间净报损的数量和金额，按 SKU 和基本单位列示；同时附上统计范围、时间口径、数据水位和 `evidence_ref` | 新增组合报表查询，用同一个一致性快照汇总 `stock_entry` 以及原单/冲销来源。明细可继续用已有的余额和分录读接口下钻 |
-| `inventory_evidence_page` | `evidence_ref` 必填；`cursor`、`limit` 可选 | 逐条返回过账号、单据类型、SKU、批次、仓、数量、可见成本、原因以及下一页 `next_cursor` | 新增报告证据分页接口，严格绑定原快照、查询范围和用户授权；如果快照过期就重新生成报告 |
+| `inventory_period_summary` | `start`、`end`、`timezone` 必填。`warehouse_ids`、`sku_ids` 和 `group_by: "warehouse"` 可选 | 返回期初与期末的数量和货值、期间净报损的数量和金额。默认按 SKU 和基本单位列示，按仓库分项时回显仓库名称与编号。结果附统计范围、时间口径、数据水位和 `evidence_ref` | 同一个一致性快照汇总 `stock_entry` 以及原单和冲销来源。分项和合计均可从各自的快照下钻 |
+| `inventory_evidence_page` | `evidence_ref` 必填，`cursor`、`limit`、`row_kind=net_loss` 可选 | 返回过账号、单据类型、SKU、批次、仓、数量、可见成本、原因和下一页 `next_cursor`。指定 `net_loss` 时只分页读取对净报损有贡献的报损和冲销过账行 | 绑定原快照、当前用户授权和分页筛选。快照过期返回 `REPORT_EXPIRED` |
 | `lot_trace` | `lot_id` 必填；`warehouse_ids`、`cursor`、`limit` 可选 | 返回该批次的来源收货、在库、在途、已发、退回、召回信息，以及授权范围内的客户引用 | 直接复用 `GET /api/v1/lots/{id}/trace` 的追溯查询和字段权限控制 |
 | `order_fulfillment` | `order_kind`（`sales/purchase`）和 `order_id` 必填 | 逐行返回订购量、有效收发量、退货量、待履约量和单位；<br>授权范围内的已过账履约行还会带上 `posting_id`、`line_id` 和 `finance_status`，并在响应里注明 `coverage` | 新增订单履约读模型，按订单行及已过账收发来源汇总，退货按业务类型单独列示 |
+| `purchase_order_candidates` | `doc_no` 可选，提供时精确匹配单号 | 最多返回 10 个对当前主体可见的已确认或已关闭采购单，字段为订单引用、单号与业务日期 | 使用 `psi.order.read`，核验采购读取岗位和当前仓库授权。请求范围中超过 10 张时标记为 `partial` |
 | `psi_member_scope` | `member_id` 必填 | 返回员工在企业内的岗位、可见仓库以及有没有成本查看权；如果调用人有目录查询权，还可以拿到短时有效的 `target_ref` | 传入 `include_target_ref=true` 可申请五分钟有效的目录引用。管理员读模型复用 `member`、`member_role` 和 `warehouse_grant`；需要查账号本身状态时，按账号 MCP 的引用契约去查 |
 
 为了防止精度丢失，接口输出统一把金额转成“整数分字符串”，把数量转成十进制字符串。权限控制贯穿全程：工具发现列表先按调用人权限过滤，真正执行工具时再重验一次；如果没指定 `warehouse_ids`，就自动取调用人有权的仓库集合并把范围写进结果里；如果调用人明确点名要查自己无权的仓库，直接返回不可读。仓库权限和成本权限除了管住主结果，也同样约束证据分页、缓存和调用结果的文本副本。跨仓调拨在全企业口径下两条腿正负相抵，但只查单个仓库时仍按该仓实际库存桶的变化计算。另外，MCP 端点彻底拒绝自由 SQL、任意字段名查询以及任何库存过账写操作。
 
 单次库存汇总支持最长 366 天的窗口，每个仓库或 SKU 筛选列表最多接收 200 个 ID。超限返回 `REPORT_RANGE_TOO_LARGE`，调用方可按时间段或对象拆分。若查询截止时间晚于读取快照的时刻，`coverage` 为 `partial`，`covered_until` 标出已覆盖的时间上限，`missing` 包含 `PERIOD_NOT_CLOSED`。该次快照只提供截至读取时刻的过账证据，期末数和整段报损要等窗口结束后重新查询。
+
+库存汇总提交的仓库范围无法核验时，MCP 返回 `WAREHOUSE_SCOPE_UNAVAILABLE`，并省略具体仓库信息。Agent 保留本轮统计期间，请用户重新选择有权读取的仓库。
 
 ## 示例与时间口径
 

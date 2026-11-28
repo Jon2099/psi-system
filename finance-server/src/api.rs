@@ -347,16 +347,24 @@ async fn read_handler(
 ) -> Result<Json<Value>> {
     let user = auth::authenticate(&app, &headers, "finance-api").await?;
     let mut tx = app.db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
+    let historical = params.contains_key("as_of")
+        && matches!(
+            query,
+            Read::Resource(Resource::Open | Resource::Allocation | Resource::Settlement)
+                | Read::Aging
+        );
+    if !historical {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+    }
     if matches!(query, Read::Organizations) {
         return Ok(Json(
             read::organizations(&app, &mut tx, &user, params).await?,
         ));
     }
     let org = auth::org_header(&headers)?;
-    let actor = auth::actor(&mut tx, &user, org, false).await?;
+    let actor = auth::actor(&mut tx, &user, org, historical).await?;
     let id = path.map(|Path(id)| id);
     let target = || id.ok_or_else(|| Error::bad("INVALID_UUID"));
     let response = match query {

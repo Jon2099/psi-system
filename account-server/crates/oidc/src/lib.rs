@@ -44,6 +44,8 @@ pub struct IdClaims {
     pub sid: Uuid,
     pub auth_time: i64,
     pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_username: Option<String>,
     pub iat: i64,
     pub exp: i64,
 }

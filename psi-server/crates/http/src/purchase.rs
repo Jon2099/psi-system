@@ -34,6 +34,7 @@ impl From<purchase::Error> for Error {
             purchase::Error::MemberExists => Self::MemberExists,
             purchase::Error::SubjectUnavailable => Self::Unavailable,
             purchase::Error::Hidden => Self::Hidden,
+            purchase::Error::WarehouseScopeUnavailable => Self::WarehouseScopeUnavailable,
             purchase::Error::Conflict => Self::Conflict,
             purchase::Error::Version => Self::Version,
             purchase::Error::State => Self::State,

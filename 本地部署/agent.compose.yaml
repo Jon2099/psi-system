@@ -1,0 +1,167 @@
+x-agent-build: &agent-build
+  image: psi-local-agent
+  build:
+    context: ..
+    dockerfile: psi-agent/agent-service/Dockerfile
+
+x-agent-common: &agent-common
+  AGENT_ACCOUNT_ISSUER: ${PSI_ACCOUNT_ISSUER}
+  AGENT_ACCOUNT_GRPC: https://account:50051
+  AGENT_MTLS_CA: /run/psi/workload-ca.crt
+  AGENT_MTLS_CERT: /run/psi/client.crt
+  AGENT_MTLS_KEY: /run/psi/client.key
+  AGENT_MTLS_SERVER_CERT: /run/psi/server.crt
+  AGENT_MTLS_SERVER_KEY: /run/psi/server.key
+  AGENT_INTERNAL_BIND: 0.0.0.0:9443
+  AGENT_CONTENT_POLICY: /run/psi/content.json
+  AGENT_QUEUE_NOTIFY: ${PSI_AGENT_QUEUE_NOTIFY:-false}
+
+x-agent-restore: &agent-restore
+  AGENT_RESTORE_ID: ${PSI_AGENT_RESTORE_ID:-}
+  AGENT_DELETE_ARCHIVE_REQUIRED_SEQ: ${PSI_AGENT_DELETE_ARCHIVE_REQUIRED_SEQ:-}
+
+x-agent-redis: &agent-redis
+  AGENT_REDIS_CONTEXT_URL: ${PSI_AGENT_REDIS_CONTEXT_URL:-}
+  AGENT_REDIS_CONTEXT_KEY: ${PSI_AGENT_REDIS_CONTEXT_KEY:-}
+  AGENT_REDIS_QUEUE_URL: ${PSI_AGENT_REDIS_QUEUE_URL:-}
+  AGENT_REDIS_NAMESPACE: ${PSI_AGENT_REDIS_NAMESPACE:-dev}
+  AGENT_REDIS_CA_FILE: ${PSI_AGENT_REDIS_CA_FILE:-}
+
+x-agent-probe-check: &agent-probe-check
+  test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9080/readyz"]
+  interval: 5s
+  timeout: 3s
+  retries: 12
+
+services:
+  agent-migrate:
+    <<: *agent-build
+    command: [migrate]
+    restart: "no"
+    environment:
+      <<: *agent-restore
+      AGENT_DATABASE_URL: postgres://psi_agent:${PSI_AGENT_PASSWORD}@postgres:5432/psi_agent
+      AGENT_VAULT_DATABASE_URL: postgres://psi_agent_vault:${PSI_AGENT_VAULT_PASSWORD:?run agent_setup.py}@postgres:5432/psi_agent_vault
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  agent-api:
+    <<: *agent-build
+    user: "${PSI_RUN_USER}"
+    command: [api]
+    restart: unless-stopped
+    environment:
+      <<: [*agent-common, *agent-redis, *agent-restore]
+      PSI_AGENT_STARTUP_FILES_DIGEST: ${PSI_AGENT_API_STARTUP_FILES_DIGEST:-}
+      AGENT_DATABASE_URL: postgres://psi_agent:${PSI_AGENT_PASSWORD}@postgres:5432/psi_agent
+      AGENT_VAULT_DATABASE_URL: postgres://psi_agent_vault:${PSI_AGENT_VAULT_PASSWORD}@postgres:5432/psi_agent_vault
+      AGENT_HTTP_BIND: 0.0.0.0:8080
+      AGENT_PUBLIC_ORIGIN: ${PSI_ACCOUNT_ISSUER}
+      AGENT_PUBLIC_PREFIX: /agent
+      AGENT_EDGE_TOKEN: ${PSI_AGENT_EDGE_TOKEN}
+      AGENT_DPOP_NONCE_KEY: ${PSI_AGENT_DPOP_NONCE_KEY}
+      AGENT_DPOP_INTAKE_AFTER: ${PSI_AGENT_DPOP_INTAKE_AFTER:-}
+      AGENT_CURSOR_KEY: ${PSI_AGENT_CURSOR_KEY}
+      AGENT_VAULT_KEY: ${PSI_AGENT_VAULT_KEY}
+      AGENT_ADMISSION_KID: local-agent-v1
+      AGENT_ADMISSION_KEY: /run/psi/admission.key
+      AGENT_WORKER_EVIDENCE_URL: https://agent-worker:9443/internal/evidence
+    volumes:
+      - ./.local/agent/api:/run/psi:ro
+    depends_on:
+      agent-migrate:
+        condition: service_completed_successfully
+      account:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  agent-worker:
+    <<: *agent-build
+    user: "${PSI_RUN_USER}"
+    command: [worker]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      <<: [*agent-common, *agent-redis, *agent-restore]
+      PSI_AGENT_STARTUP_FILES_DIGEST: ${PSI_AGENT_WORKER_STARTUP_FILES_DIGEST:-}
+      AGENT_DATABASE_URL: postgres://psi_agent:${PSI_AGENT_PASSWORD}@postgres:5432/psi_agent
+      AGENT_GATEWAY_URL: https://agent-gateway:9443/mcp
+      AGENT_PROBE_BIND: 127.0.0.1:9080
+      AGENT_VAULT_URL: https://agent-api:9443/internal/vault
+      AGENT_NACOS_URL: ${PSI_AGENT_NACOS_URL:-http://nacos:8848}
+      AGENT_NACOS_NAMESPACE: ${PSI_AGENT_NACOS_NAMESPACE:-dev}
+      AGENT_NACOS_GRPC_PORT: ${PSI_AGENT_NACOS_GRPC_PORT:-}
+      AGENT_NACOS_USERNAME: ${PSI_AGENT_NACOS_USERNAME:-}
+      AGENT_NACOS_PASSWORD: ${PSI_AGENT_NACOS_PASSWORD:-}
+      AGENT_NACOS_MODELS_DATA_ID: ${PSI_AGENT_NACOS_MODELS_DATA_ID:-}
+      AGENT_NACOS_MODEL_ORIGIN: ${PSI_AGENT_NACOS_MODEL_ORIGIN:-}
+      AGENT_MODELS_FILE: ${PSI_AGENT_MODELS_FILE:-}
+      AGENT_MODEL_CA_FILE: ${PSI_AGENT_MODEL_CA_FILE:-}
+      AGENT_MODEL_PROMPT_FILE: ${PSI_AGENT_MODEL_PROMPT_FILE:-/etc/psi-agent/intent-system-prompt.txt}
+    volumes:
+      - ./.local/agent/worker:/run/psi:ro
+      - ../psi-agent/agent-service/config:/etc/psi-agent:ro
+    depends_on:
+      agent-api:
+        condition: service_healthy
+      agent-gateway:
+        condition: service_healthy
+    healthcheck: *agent-probe-check
+
+  agent-gateway:
+    <<: *agent-build
+    user: "${PSI_RUN_USER}"
+    command: [gateway]
+    restart: unless-stopped
+    environment:
+      <<: *agent-common
+      PSI_AGENT_STARTUP_FILES_DIGEST: ${PSI_AGENT_GATEWAY_STARTUP_FILES_DIGEST:-}
+      AGENT_PROBE_BIND: 127.0.0.1:9080
+      AGENT_ACCOUNT_MCP_URL: https://account:9443/mcp
+      AGENT_PSI_MCP_URL: ${PSI_AGENT_PSI_MCP_URL:-}
+      AGENT_FINANCE_MCP_URL: ${PSI_AGENT_FINANCE_MCP_URL:-}
+      AGENT_PAYMENT_MCP_URL: ${PSI_AGENT_PAYMENT_MCP_URL:-}
+    volumes:
+      - ./.local/agent/gateway:/run/psi:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      account:
+        condition: service_healthy
+    healthcheck: *agent-probe-check
+
+  workbench:
+    image: psi-local-workbench
+    build:
+      context: ../psi-web
+      args:
+        VITE_PSI_PATH: ${PSI_AGENT_PSI_PATH-/api/v1}
+        VITE_FINANCE_PATH: ${PSI_AGENT_FINANCE_PATH:-}
+        VITE_AGENT_SCOPES: ${PSI_AGENT_WEB_SCOPES:-offline_access psi.inventory.read psi.lot.read psi.order.read account.self.read}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/agent"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  gateway:
+    command: ["caddy", "run", "--config", "/etc/caddy/AgentCaddyfile", "--adapter", "caddyfile"]
+    environment:
+      PSI_AGENT_EDGE_TOKEN: ${PSI_AGENT_EDGE_TOKEN}
+      PSI_AGENT_PSI_WEB: ${PSI_AGENT_PSI_WEB:-host.docker.internal:8081}
+      PSI_AGENT_FINANCE_WEB: ${PSI_AGENT_FINANCE_WEB:-host.docker.internal:8082}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      agent-api:
+        condition: service_healthy
+      agent-worker:
+        condition: service_healthy
+      workbench:
+        condition: service_healthy

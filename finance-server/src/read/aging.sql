@@ -8,7 +8,16 @@ WITH items AS (
         AND i.amount_minor>i.applied_minor
     UNION ALL
     SELECT r.partner_id,r.book,r.currency,r.direction,r.due_on,r.original_minor,r.applied_minor
-    FROM finance_snapshot s CROSS JOIN LATERAL jsonb_to_recordset(s.items) AS r(
+    FROM finance_snapshot s
+    LEFT JOIN finance_history_cutoff c USING (org_id,cutoff,snapshot_id)
+    CROSS JOIN LATERAL (
+        SELECT data FROM jsonb_array_elements(s.items) AS captured(data)
+        WHERE c.snapshot_id IS NULL
+        UNION ALL
+        SELECT data FROM finance_history_open_rows(c.org_id,c.stream_id,c.timeline,c.cutoff,c.through_lsn)
+        WHERE c.snapshot_id IS NOT NULL
+    ) historical
+    CROSS JOIN LATERAL jsonb_to_record(historical.data) AS r(
         partner_id uuid,book text,currency text,direction text,due_on date,original_minor bigint,applied_minor bigint)
     WHERE s.org_id=$1 AND s.snapshot_id=$2 AND ($3 IS NULL OR r.partner_id=$3)
         AND ($4 IS NULL OR r.book=$4) AND ($5 IS NULL OR r.currency=$5)

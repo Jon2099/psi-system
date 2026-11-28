@@ -3,7 +3,7 @@ import type { Credential, Domain, Page } from './types'
 import { servicePaths } from './config'
 
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly code?: string) {
+  constructor(readonly status: number, readonly code?: string, readonly retryAfterMs?: number) {
     super(`HTTP ${status}`)
   }
 }

@@ -448,6 +448,7 @@ enum Error {
     Unauthenticated,
     Denied,
     Hidden,
+    WarehouseScopeUnavailable,
     Expired,
     Unavailable,
     ClockUntrusted,
@@ -556,6 +557,11 @@ impl Error {
                 StatusCode::NOT_FOUND,
                 "RESOURCE_NOT_VISIBLE",
                 "未找到可见的资源",
+            ),
+            Self::WarehouseScopeUnavailable => (
+                StatusCode::NOT_FOUND,
+                "WAREHOUSE_SCOPE_UNAVAILABLE",
+                "当前权限下无法核对所选仓库",
             ),
             Self::Expired => (StatusCode::GONE, "CURSOR_EXPIRED", "分页游标已过期"),
             Self::ClockUntrusted => (

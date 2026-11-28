@@ -15,20 +15,44 @@ pub(super) struct Definition {
 }
 pub(super) const ALL: &[Definition] = &[
     Definition {
+        name: "psi_self_organization",
+        description: "核验当前主体在本企业的有效进销存成员身份",
+        scope: "psi.inventory.read",
+        roles: &[],
+        required: &[],
+        optional: &[],
+    },
+    Definition {
         name: "inventory_period_summary",
         description: "按仓库、商品和基本单位查询期初、期末与期间报损",
         scope: "psi.inventory.read",
         roles: report::ROLES,
         required: &["start", "end", "timezone"],
-        optional: &["warehouse_ids", "sku_ids"],
+        optional: &["warehouse_ids", "sku_ids", "group_by"],
     },
     Definition {
         name: "inventory_evidence_page",
-        description: "分页读取库存报表快照的过账证据",
+        description: "分页读取库存报表快照的过账证据，可只读净报损及冲销",
         scope: "psi.inventory.read",
         roles: report::ROLES,
         required: &["evidence_ref"],
-        optional: &["limit", "cursor"],
+        optional: &["limit", "cursor", "row_kind"],
+    },
+    Definition {
+        name: "inventory_loss_ranking",
+        description: "按原快照在已授权全部批次中计算净报损排行",
+        scope: "psi.inventory.read",
+        roles: report::ROLES,
+        required: &["evidence_ref", "rank_by"],
+        optional: &["limit"],
+    },
+    Definition {
+        name: "inventory_catalogue_match",
+        description: "按名称或编码匹配当前可见的商品或仓库",
+        scope: "psi.inventory.read",
+        roles: report::ROLES,
+        required: &["kind", "query"],
+        optional: &[],
     },
     Definition {
         name: "lot_trace",
@@ -49,7 +73,15 @@ pub(super) const ALL: &[Definition] = &[
             "warehouse_supervisor",
         ],
         required: &["order_kind", "order_id"],
-        optional: &[],
+        optional: &["as_of"],
+    },
+    Definition {
+        name: "purchase_order_candidates",
+        description: "列出可见的已确认采购单，只返回待用户核对的单号和业务日期",
+        scope: "psi.order.read",
+        roles: &["purchaser", "warehouse_operator", "warehouse_supervisor"],
+        required: &[],
+        optional: &["doc_no"],
     },
     Definition {
         name: "psi_member_scope",
@@ -64,7 +96,8 @@ pub(super) const ALL: &[Definition] = &[
 impl Definition {
     pub fn allowed(&self, cred: &Credential, actor: &Member) -> bool {
         cred.scopes.iter().any(|s| s == self.scope)
-            && actor.roles.iter().any(|r| self.roles.contains(&r.as_str()))
+            && (self.roles.is_empty()
+                || actor.roles.iter().any(|r| self.roles.contains(&r.as_str())))
     }
     pub fn schema(&self) -> Tool {
         let uuid = json!({"type":"string","format":"uuid"});
@@ -80,6 +113,12 @@ impl Definition {
                     }
                     "start" | "end" => json!({"type":"string","format":"date-time"}),
                     "order_kind" => json!({"type":"string","enum":["purchase","sales"]}),
+                    "as_of" => json!({"type":"string","format":"date-time"}),
+                    "rank_by" => json!({"type":"string","enum":["quantity","cost"]}),
+                    "group_by" => json!({"type":"string","enum":["warehouse"]}),
+                    "row_kind" => json!({"type":"string","enum":["net_loss"]}),
+                    "kind" => json!({"type":"string","enum":["sku","warehouse"]}),
+                    "query" | "doc_no" => json!({"type":"string","minLength":1,"maxLength":100}),
                     "limit" => json!({"type":"integer","minimum":1,"maximum":200}),
                     "include_target_ref" => json!({"type":"boolean"}),
                     _ => json!({"type":"string"}),
@@ -124,6 +163,7 @@ impl Definition {
         let org = cred.org;
         let user = &cred.user;
         match self.name {
+            "psi_self_organization" => Ok(json!({"org_id":org,"active":true})),
             "inventory_period_summary" => {
                 let input: report::InventoryPeriod =
                     serde_json::from_value(Value::Object(args)).map_err(|_| Error::Invalid)?;
@@ -149,7 +189,7 @@ impl Definition {
                     request_id: &key,
                     correlation_id: None,
                 };
-                let mut summary = report::create(&app.db, cmd, input).await?;
+                let mut summary = report::create_agent_inventory(&app.db, cmd, input).await?;
                 let rows = summary
                     .as_object_mut()
                     .ok_or(Error::State)?
@@ -160,6 +200,11 @@ impl Definition {
             }
             "inventory_evidence_page" => {
                 let reference = id(&mut args, "evidence_ref")?;
+                let rows = match args.remove("row_kind") {
+                    None => report::EvidenceRows::All,
+                    Some(value) if value == "net_loss" => report::EvidenceRows::NetLoss,
+                    _ => return Err(Error::Invalid),
+                };
                 let page =
                     serde_json::from_value(Value::Object(args)).map_err(|_| Error::Invalid)?;
                 let result = super::super::report::read_evidence(
@@ -169,10 +214,70 @@ impl Definition {
                     report::Kind::Inventory,
                     reference,
                     page,
+                    rows,
                 )
                 .await?
                 .0;
                 inventory_window(result)
+            }
+            "inventory_loss_ranking" => {
+                let snapshot = id(&mut args, "evidence_ref")?;
+                let by_cost = match args["rank_by"].as_str() {
+                    Some("cost") => true,
+                    Some("quantity") => false,
+                    _ => return Err(Error::Invalid),
+                };
+                let limit = args
+                    .get("limit")
+                    .map_or(Some(5), Value::as_i64)
+                    .filter(|limit| (1..=20).contains(limit))
+                    .ok_or(Error::Invalid)?;
+                let (mut tx, member) =
+                    super::super::purchase::reader(app, user, org, report::ROLES).await?;
+                let result =
+                    report::agent_loss_ranking(&mut tx, org, member, snapshot, by_cost, limit)
+                        .await?;
+                tx.commit().await?;
+                inventory_window(result)
+            }
+            "inventory_catalogue_match" => {
+                let kind = args["kind"].as_str().ok_or(Error::Invalid)?;
+                let query = args["query"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|value| (1..=100).contains(&value.chars().count()))
+                    .ok_or(Error::Invalid)?;
+                let sql = match kind {
+                    "warehouse" => "select jsonb_build_object('id',w.id,'name',w.name,'code',w.code)
+                        from warehouse w join warehouse_grant g on (g.org_id,g.warehouse_id)=(w.org_id,w.id)
+                        where w.org_id=$1 and g.member_id=$2 and w.enabled and not w.system_managed
+                        and (lower(w.name)=lower($3) or lower(w.code)=lower($3)
+                         or strpos(lower(w.name),lower($3))>0)
+                        order by (lower(w.name)=lower($3) or lower(w.code)=lower($3)) desc,w.code,w.id limit 11",
+                    "sku" => "select jsonb_build_object('id',s.id,'name',s.name,'code',s.code,'specification',s.specification)
+                        from sku s where s.org_id=$1 and s.enabled
+                        and exists(select from warehouse_grant g where g.org_id=$1 and g.member_id=$2)
+                        and (lower(s.name)=lower($3) or lower(s.code)=lower($3)
+                         or strpos(lower(s.name),lower($3))>0)
+                        order by (lower(s.name)=lower($3) or lower(s.code)=lower($3)) desc,s.code,s.id limit 11",
+                    _ => return Err(Error::Invalid),
+                };
+                let (mut tx, member) =
+                    super::super::purchase::reader(app, user, org, report::ROLES).await?;
+                let mut items: Vec<Value> = sqlx::query_scalar(sql)
+                    .bind(org)
+                    .bind(member)
+                    .bind(query)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                let coverage = if items.len() > 10 {
+                    "partial"
+                } else {
+                    "complete"
+                };
+                items.truncate(10);
+                Ok(json!({"kind":kind,"query":query,"items":items,"coverage":coverage}))
             }
             "lot_trace" => {
                 let lot_id = id(&mut args, "lot_id")?;
@@ -201,6 +306,39 @@ impl Definition {
                 result["warehouse_ids"] = json!(visible);
                 Ok(result)
             }
+            "purchase_order_candidates" => {
+                let doc_no = args
+                    .get("doc_no")
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .filter(|s| {
+                                (1..=100).contains(&s.chars().count())
+                                    && s.trim() == *s
+                                    && !s.chars().any(char::is_control)
+                            })
+                            .ok_or(Error::Invalid)
+                    })
+                    .transpose()?;
+                let (mut tx, member) =
+                    super::super::purchase::reader(app, user, org, OrderKind::Purchase.roles())
+                        .await?;
+                let mut items: Vec<Value> =
+                    sqlx::query_scalar(include_str!("../../sql/purchase_order_candidates.sql"))
+                        .bind(org)
+                        .bind(member)
+                        .bind(doc_no)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                tx.commit().await?;
+                let coverage = if items.len() > 10 {
+                    "partial"
+                } else {
+                    "complete"
+                };
+                items.truncate(10);
+                Ok(json!({"doc_no":doc_no,"items":items,"coverage":coverage}))
+            }
             "order_fulfillment" => {
                 let order = id(&mut args, "order_id")?;
                 let name = args["order_kind"].as_str().ok_or(Error::Invalid)?;
@@ -209,6 +347,16 @@ impl Definition {
                     "sales" => OrderKind::Sales,
                     _ => return Err(Error::Invalid),
                 };
+                let as_of: Option<chrono::DateTime<chrono::Utc>> = args
+                    .get("as_of")
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .and_then(|text| text.parse().ok())
+                            .filter(|time| name == "purchase" && *time <= chrono::Utc::now())
+                            .ok_or(Error::Invalid)
+                    })
+                    .transpose()?;
                 let (mut tx, member) =
                     super::super::purchase::reader(app, user, org, kind.roles()).await?;
                 let data = sqlx::query_scalar(include_str!("../../sql/order_fulfillment.sql"))
@@ -216,6 +364,7 @@ impl Definition {
                     .bind(member)
                     .bind(order)
                     .bind(name)
+                    .bind(as_of)
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or(Error::Hidden)?;
@@ -267,7 +416,14 @@ fn inventory_window(mut data: Value) -> Result<Value, Error> {
                 row.as_object_mut().ok_or(Error::State)?.retain(|key, _| {
                     matches!(
                         key.as_str(),
-                        "sku_id" | "sku_name" | "base_unit" | "missing"
+                        "sku_id"
+                            | "sku_name"
+                            | "base_unit"
+                            | "missing"
+                            | "warehouse_id"
+                            | "warehouse_name"
+                            | "warehouse_code"
+                            | "in_transit"
                     )
                 });
             }

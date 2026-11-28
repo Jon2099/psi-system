@@ -47,7 +47,7 @@ message ExchangeRequest {
 
 // The operation is compared with the signed Agent API admission receipt.
 message AdmissionOperation {
-  string purpose = 1; // run or evidence_read
+  string purpose = 1; // run, evidence_read or organization_read
   string run_id = 2;
   string read_id = 3;
   string evidence_id = 4;

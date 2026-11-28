@@ -1,0 +1,1768 @@
+mod provider;
+
+use crate::{
+    api::Error,
+    business::Intent,
+    configuration::{Feed, Topic},
+    db::{self, Run},
+    history::{History, ModelHistory},
+    transport::{client_builder, https, json_body},
+};
+use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, pin_mut, stream::FuturesUnordered};
+use provider::{Definition, Provider};
+use psi_agent_framework::{
+    Deadline,
+    context::Budget,
+    model::{self, Failure, Limits, ModelPort, Outcome, Receipt, Response, SendFailure, Usage},
+};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant, SystemTime},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    alias: Option<String>,
+    url: String,
+    model: String,
+    key_env: Option<String>,
+    key_file: Option<std::path::PathBuf>,
+    organizations: BTreeSet<Uuid>,
+    #[serde(default = "standard_window")]
+    context_tokens: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    schema_version: u8,
+    revision: i64,
+    providers: BTreeMap<String, Definition>,
+    primary: CatalogModel,
+    fallbacks: Vec<CatalogModel>,
+    #[serde(default)]
+    routing: CatalogRouting,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogModel {
+    alias: String,
+    provider: String,
+    model: String,
+    organizations: BTreeSet<Uuid>,
+    #[serde(default = "standard_window")]
+    context_tokens: usize,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CatalogRouting {
+    max_attempts_per_step: Option<usize>,
+    step_timeout_ms: Option<u64>,
+    attempt_timeout_ms: Option<u64>,
+    max_inflight_per_model: Option<usize>,
+    health: HealthPolicy,
+    disabled: BTreeSet<String>,
+}
+
+fn standard_window() -> usize {
+    8192
+}
+const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../config/intent-system-prompt.txt");
+const PROBE_CONCURRENCY: usize = 2;
+const PROBE_TICK_MS: u64 = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IntentOutput {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    intent: Option<Intent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeSchedule {
+    since: Instant,
+    due: Instant,
+    retry_not_before: Option<Instant>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct Health {
+    probe: Option<ProbeSchedule>,
+    failure_since: Option<Instant>,
+    unhealthy_since: Option<Instant>,
+    failures: u32,
+    probe_failures: u32,
+    recovered: u8,
+    verified: bool,
+    isolated: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct HealthPolicy {
+    failure_threshold: u32,
+    failure_window_ms: u64,
+    probe_interval_ms: u64,
+    probe_timeout_ms: u64,
+    recovery_successes: u8,
+    recovery_min_age_ms: u64,
+    max_backoff_ms: u64,
+}
+impl Default for HealthPolicy {
+    fn default() -> Self {
+        Self {
+            failure_threshold: 2,
+            failure_window_ms: 30_000,
+            probe_interval_ms: 15_000,
+            probe_timeout_ms: 4_000,
+            recovery_successes: 2,
+            recovery_min_age_ms: 30_000,
+            max_backoff_ms: 120_000,
+        }
+    }
+}
+impl HealthPolicy {
+    fn valid(self) -> bool {
+        (1..=32).contains(&self.failure_threshold)
+            && (1..=16).contains(&self.recovery_successes)
+            && (100..=3_600_000).contains(&self.failure_window_ms)
+            && (100..=3_600_000).contains(&self.probe_interval_ms)
+            && (1..self.probe_interval_ms).contains(&self.probe_timeout_ms)
+            && (1..=3_600_000).contains(&self.recovery_min_age_ms)
+            && (self.probe_interval_ms..=7_200_000).contains(&self.max_backoff_ms)
+    }
+}
+
+#[derive(Clone)]
+struct Candidate {
+    alias: String,
+    provider: Arc<Provider>,
+    model: String,
+    destination: String,
+    output_tokens: usize,
+    organizations: BTreeSet<Uuid>,
+    context_tokens: usize,
+    state: Arc<CandidateState>,
+}
+
+struct CandidateState {
+    slots: Arc<Semaphore>,
+    first_probe: Arc<Semaphore>,
+    health: Mutex<Health>,
+}
+
+impl Candidate {
+    fn new(
+        alias: String,
+        provider: Arc<Provider>,
+        model: String,
+        organizations: BTreeSet<Uuid>,
+        context_tokens: usize,
+    ) -> Result<Arc<Self>> {
+        ensure!(
+            !alias.is_empty()
+                && alias.len() <= 80
+                && !model.is_empty()
+                && !organizations.is_empty()
+                && !organizations.contains(&Uuid::nil())
+                && (512..=1_048_576).contains(&context_tokens),
+            "invalid model target"
+        );
+        Ok(Arc::new(Self {
+            alias,
+            destination: provider.destination_fingerprint(&model),
+            output_tokens: provider.classification_output_tokens(&model),
+            provider,
+            model,
+            organizations,
+            context_tokens,
+            state: Arc::new(CandidateState {
+                slots: Arc::new(Semaphore::new(4)),
+                first_probe: Arc::new(Semaphore::new(1)),
+                health: Mutex::new(Health::default()),
+            }),
+        }))
+    }
+
+    fn validate_order(candidates: &[Arc<Self>]) -> Result<()> {
+        let mut aliases = BTreeSet::new();
+        let mut targets = BTreeSet::new();
+        for candidate in candidates {
+            ensure!(
+                aliases.insert(&candidate.alias)
+                    && targets.insert(candidate.provider.target(&candidate.model)),
+                "duplicate model target or alias"
+            );
+        }
+        Ok(())
+    }
+
+    fn same_binding(&self, other: &Self) -> bool {
+        self.alias == other.alias
+            && self.destination == other.destination
+            && self.provider == other.provider
+    }
+
+    fn same_model(&self, other: &Self) -> bool {
+        self.alias == other.alias
+            && self.destination == other.destination
+            && self.organizations == other.organizations
+            && self.context_tokens == other.context_tokens
+    }
+}
+#[derive(Clone)]
+pub struct Models {
+    http: Client,
+    system_prompt: Arc<str>,
+    managed_origins: Option<Vec<String>>,
+    runtime: Arc<RwLock<RuntimeState>>,
+}
+
+struct RuntimeState {
+    routing: Routing,
+    candidates: Arc<Vec<Arc<Candidate>>>,
+    worker_revision: i64,
+    catalog_digest: Option<Vec<u8>>,
+    max_concurrent_runs: usize,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub struct Routing {
+    revision: i64,
+    order: Vec<String>,
+    #[serde(default)]
+    destinations: BTreeMap<String, String>,
+    attempts: usize,
+    step_timeout_ms: u64,
+    attempt_timeout_ms: u64,
+    max_inflight: usize,
+    #[serde(default)]
+    health: HealthPolicy,
+    #[serde(default)]
+    disabled: BTreeSet<String>,
+}
+
+impl Routing {
+    fn matches(&self, target: &Candidate) -> bool {
+        self.destinations.get(&target.alias) == Some(&target.destination)
+    }
+
+    fn validate(&self, candidates: &[Arc<Candidate>]) -> Result<()> {
+        let known = |alias: &String| candidates.iter().any(|item| &item.alias == alias);
+        ensure!(
+            self.order.len() >= 2
+                && self.order.iter().collect::<BTreeSet<_>>().len() == self.order.len()
+                && self.order.iter().all(known)
+                && self.disabled.iter().all(known)
+                && (1..=8).contains(&self.attempts)
+                && (1..=4).contains(&self.max_inflight)
+                && (1..=20_000).contains(&self.attempt_timeout_ms)
+                && (self.attempt_timeout_ms..=60_000).contains(&self.step_timeout_ms)
+                && self.health.valid(),
+            "invalid model routing"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Runtime {
+    schema_version: u8,
+    revision: i64,
+    model_routing: Option<RouteConfig>,
+    #[serde(default)]
+    worker: WorkerConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WorkerConfig {
+    max_concurrent_runs: usize,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_runs: 8,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RouteConfig {
+    primary: String,
+    fallbacks: Vec<String>,
+    max_attempts_per_step: usize,
+    step_timeout_ms: u64,
+    attempt_timeout_ms: u64,
+    max_inflight_per_model: usize,
+    #[serde(default)]
+    health: HealthPolicy,
+    #[serde(default)]
+    disabled: BTreeSet<String>,
+}
+
+type Reply = Response<Option<Intent>>;
+
+struct Attempt {
+    target: Arc<Candidate>,
+    _verification: Option<OwnedSemaphorePermit>,
+    _slot: OwnedSemaphorePermit,
+    body: String,
+    source_revision: i64,
+    policy_revision: i64,
+}
+
+struct IntentPort<'a, 'history> {
+    models: &'a Models,
+    db: &'a sqlx::PgPool,
+    run: &'a Run,
+    history: &'a History<'history>,
+    route: &'a Routing,
+}
+
+impl Models {
+    pub fn load(remote: Option<&str>) -> Result<Self> {
+        let inline = crate::setting("AGENT_MODELS_JSON").ok();
+        let file = crate::setting("AGENT_MODELS_FILE").ok();
+        let managed_origins = if crate::setting("AGENT_NACOS_MODELS_DATA_ID").is_ok() {
+            Some(
+                crate::setting("AGENT_NACOS_MODEL_ORIGIN")
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .map(|origin| https(origin).map(|url| url.origin().ascii_serialization()))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        } else {
+            None
+        };
+        let config: Vec<Config> = match (inline, file) {
+            (Some(raw), None) => serde_json::from_str(&raw)?,
+            (None, Some(path)) => serde_json::from_slice(&std::fs::read(path)?)?,
+            (None, None) => Vec::new(),
+            _ => anyhow::bail!("configure one local Agent model source"),
+        };
+        let prompt = crate::setting("AGENT_MODEL_PROMPT_FILE")
+            .ok()
+            .map(std::fs::read_to_string)
+            .transpose()
+            .context("cannot read Agent model system prompt")?;
+        let prompt = prompt.as_deref().unwrap_or(DEFAULT_SYSTEM_PROMPT).trim();
+        ensure!(!prompt.is_empty(), "Agent model system prompt is empty");
+        let mut candidates = Vec::new();
+        for item in config {
+            let key = match (item.key_env, item.key_file) {
+                (Some(name), None) => crate::setting(&name)?,
+                (None, Some(path)) => std::fs::read_to_string(path)?,
+                _ => anyhow::bail!("configure one credential source for each model"),
+            };
+            let provider = Arc::new(Provider::local(https(&item.url)?, key)?);
+            let alias = item.alias.unwrap_or_else(|| item.model.clone());
+            candidates.push(Candidate::new(
+                alias,
+                provider,
+                item.model,
+                item.organizations,
+                item.context_tokens,
+            )?);
+        }
+        Candidate::validate_order(&candidates)?;
+        let routing = Self::default_route(&candidates, 0);
+        let mut http = client_builder()
+            .user_agent(concat!("psi-agent-service/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(20));
+        if let Ok(path) = crate::setting("AGENT_MODEL_CA_FILE") {
+            let pem = std::fs::read(path)?;
+            for ca in reqwest::Certificate::from_pem_bundle(&pem)? {
+                http = http.add_root_certificate(ca);
+            }
+        }
+        let models = Self {
+            http: http.build()?,
+            system_prompt: Arc::from(prompt),
+            managed_origins,
+            runtime: Arc::new(RwLock::new(RuntimeState {
+                routing,
+                candidates: Arc::new(candidates),
+                worker_revision: 0,
+                catalog_digest: None,
+                max_concurrent_runs: WorkerConfig::default().max_concurrent_runs,
+            })),
+        };
+        if let Some(raw) = remote
+            && let Err(error) = models.apply_catalog(raw)
+        {
+            tracing::warn!(reason=%error, "r-nacos model catalog rejected at startup");
+        }
+        Ok(models)
+    }
+
+    pub fn configured(&self, org: Uuid) -> bool {
+        let current = self.runtime.read().unwrap();
+        current.candidates.iter().any(|target| {
+            target.provider.enabled()
+                && !current.routing.disabled.contains(&target.alias)
+                && target.organizations.contains(&org)
+        })
+    }
+
+    fn candidate(&self, alias: &str, org: Uuid) -> Option<Arc<Candidate>> {
+        let current = self.runtime.read().unwrap();
+        if current.routing.disabled.contains(alias) {
+            return None;
+        }
+        current
+            .candidates
+            .iter()
+            .find(|target| {
+                target.alias == alias
+                    && target.provider.enabled()
+                    && target.organizations.contains(&org)
+            })
+            .cloned()
+    }
+
+    fn permits(&self, target: &Arc<Candidate>) -> bool {
+        let current = self.runtime.read().unwrap();
+        !current.routing.disabled.contains(&target.alias)
+            && current
+                .candidates
+                .iter()
+                .any(|active| Arc::ptr_eq(active, target))
+    }
+
+    pub async fn watch_catalog(&self, feed: &Feed) {
+        let updates = feed.model_updates();
+        pin_mut!(updates);
+        while let Some(update) = updates.next().await {
+            if let Err(error) = update.and_then(|raw| self.apply_catalog(&raw)) {
+                tracing::warn!(reason=%error, "Agent model catalog kept at last accepted value");
+            }
+        }
+    }
+
+    fn apply_catalog(&self, raw: &str) -> Result<()> {
+        let digest = crate::auth::digest(raw.as_bytes());
+        if self.runtime.read().unwrap().catalog_digest.as_ref() == Some(&digest) {
+            return Ok(());
+        }
+        let cfg: Catalog = serde_json::from_str(raw)
+            .map_err(|_| anyhow::anyhow!("invalid r-nacos model catalog JSON"))?;
+        ensure!(
+            cfg.schema_version == 1
+                && cfg.revision > 0
+                && (1..16).contains(&cfg.fallbacks.len())
+                && (1..=16).contains(&cfg.providers.len()),
+            "invalid r-nacos model catalog"
+        );
+        let origins = self
+            .managed_origins
+            .as_deref()
+            .context("r-nacos model catalog is disabled")?;
+        let providers: BTreeMap<_, _> = cfg
+            .providers
+            .into_iter()
+            .map(|(name, definition)| {
+                ensure!(
+                    !name.is_empty()
+                        && name.len() <= 80
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)),
+                    "invalid provider name"
+                );
+                let provider = Provider::managed(&name, definition, origins)?;
+                Ok((name, Arc::new(provider)))
+            })
+            .collect::<Result<_>>()?;
+        let candidates: Vec<_> = std::iter::once(cfg.primary)
+            .chain(cfg.fallbacks)
+            .map(|target| {
+                let provider = providers
+                    .get(&target.provider)
+                    .context("unknown provider in r-nacos model catalog")?;
+                Candidate::new(
+                    target.alias,
+                    provider.clone(),
+                    target.model,
+                    target.organizations,
+                    target.context_tokens,
+                )
+            })
+            .collect::<Result<_>>()?;
+        Candidate::validate_order(&candidates)?;
+        let mut current = self.runtime.write().unwrap();
+        if current.catalog_digest.is_some() && cfg.revision < current.routing.revision {
+            return Ok(());
+        }
+        let defaults = Self::default_route(&candidates, cfg.revision);
+        let policy = cfg.routing;
+        let routing = Routing {
+            attempts: policy
+                .max_attempts_per_step
+                .unwrap_or_else(|| candidates.len().min(8)),
+            step_timeout_ms: policy.step_timeout_ms.unwrap_or(defaults.step_timeout_ms),
+            attempt_timeout_ms: policy
+                .attempt_timeout_ms
+                .unwrap_or(defaults.attempt_timeout_ms),
+            max_inflight: policy
+                .max_inflight_per_model
+                .unwrap_or(defaults.max_inflight),
+            health: policy.health,
+            disabled: policy.disabled,
+            ..defaults
+        };
+        routing.validate(&candidates)?;
+        if current.catalog_digest.is_some() && routing.revision == current.routing.revision {
+            ensure!(
+                routing == current.routing
+                    && candidates.len() == current.candidates.len()
+                    && candidates
+                        .iter()
+                        .zip(current.candidates.iter())
+                        .all(|(new, old)| new.same_model(old)),
+                "model catalog changes other than credentials require a new revision"
+            );
+        }
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .map(|mut target| {
+                let Some(old) = current
+                    .candidates
+                    .iter()
+                    .find(|old| old.same_binding(&target))
+                else {
+                    return target;
+                };
+                if old.same_model(&target) {
+                    return old.clone();
+                }
+                Arc::make_mut(&mut target).state = old.state.clone();
+                target
+            })
+            .collect();
+        let enabled = candidates
+            .iter()
+            .filter(|target| target.provider.enabled() && !routing.disabled.contains(&target.alias))
+            .count();
+        Self::reschedule_probes(&candidates, current.routing.health, routing.health);
+        current.routing = routing;
+        current.candidates = Arc::new(candidates);
+        current.catalog_digest = Some(digest);
+        tracing::info!(
+            revision = cfg.revision,
+            enabled,
+            "Agent r-nacos model catalog applied"
+        );
+        Ok(())
+    }
+
+    fn default_route(candidates: &[Arc<Candidate>], revision: i64) -> Routing {
+        Routing {
+            revision,
+            order: candidates.iter().map(|model| model.alias.clone()).collect(),
+            destinations: candidates
+                .iter()
+                .map(|target| (target.alias.clone(), target.destination.clone()))
+                .collect(),
+            attempts: 3,
+            step_timeout_ms: 20_000,
+            attempt_timeout_ms: 8_000,
+            max_inflight: 4,
+            health: HealthPolicy::default(),
+            disabled: BTreeSet::new(),
+        }
+    }
+
+    pub fn max_concurrent_runs(&self) -> usize {
+        self.runtime.read().unwrap().max_concurrent_runs
+    }
+
+    pub fn snapshot(&self) -> Routing {
+        self.runtime.read().unwrap().routing.clone()
+    }
+
+    fn health_policy(&self) -> HealthPolicy {
+        self.runtime.read().unwrap().routing.health
+    }
+
+    pub async fn infer(
+        &self,
+        db_conn: &sqlx::PgPool,
+        run: &Run,
+        history: &History<'_>,
+    ) -> Result<Option<Intent>, Error> {
+        let saved = run.model_route.as_deref().ok_or(Error::Model)?;
+        let mut remaining = saved.order.clone();
+        if run.lease_epoch > 1 {
+            let attempted = db::attempted_models(db_conn, run).await?;
+            remaining.retain(|alias| !attempted.contains(alias));
+        }
+        let port = IntentPort {
+            models: self,
+            db: db_conn,
+            run,
+            history,
+            route: saved,
+        };
+        model::infer(
+            &remaining,
+            Deadline(run.deadline),
+            Limits {
+                step_timeout: Duration::from_millis(saved.step_timeout_ms),
+                attempt_timeout: Duration::from_millis(saved.attempt_timeout_ms),
+                attempts: saved.attempts,
+            },
+            &port,
+        )
+        .await?
+        .ok_or(Error::Model)
+    }
+
+    pub async fn watch(&self, feed: &Feed) {
+        let updates = feed.updates(Topic::Runtime);
+        pin_mut!(updates);
+        while let Some(update) = updates.next().await {
+            if let Err(error) = update.and_then(|raw| self.apply(&raw)) {
+                tracing::warn!(reason=%error,"agent Worker runtime kept at last accepted revision");
+            }
+        }
+    }
+
+    fn apply(&self, raw: &str) -> Result<()> {
+        let runtime: Runtime =
+            toml::from_str(raw).map_err(|_| anyhow::anyhow!("invalid Worker runtime TOML"))?;
+        let revision = runtime.revision;
+        let max_concurrent_runs = runtime.worker.max_concurrent_runs;
+        ensure!(
+            runtime.schema_version == 1 && revision > 0 && (1..=32).contains(&max_concurrent_runs),
+            "invalid Worker runtime settings"
+        );
+        let mut current = self.runtime.write().unwrap();
+        if revision < current.worker_revision {
+            return Ok(());
+        }
+        let routing = if self.managed_origins.is_some() {
+            current.routing.clone()
+        } else if let Some(route) = runtime.model_routing {
+            Self::configured_route(&current.candidates, revision, route)?
+        } else {
+            Self::default_route(&current.candidates, revision)
+        };
+        if revision == current.worker_revision {
+            ensure!(
+                max_concurrent_runs == current.max_concurrent_runs && routing == current.routing,
+                "Worker runtime revision has different content"
+            );
+        } else {
+            tracing::info!(
+                revision,
+                max_concurrent_runs,
+                "agent Worker runtime applied"
+            );
+            current.max_concurrent_runs = max_concurrent_runs;
+            current.worker_revision = revision;
+            Self::reschedule_probes(&current.candidates, current.routing.health, routing.health);
+            current.routing = routing;
+        }
+        Ok(())
+    }
+
+    fn configured_route(
+        candidates: &[Arc<Candidate>],
+        revision: i64,
+        route: RouteConfig,
+    ) -> Result<Routing> {
+        let mut order = vec![route.primary];
+        order.extend(route.fallbacks);
+        let routing = Routing {
+            order,
+            attempts: route.max_attempts_per_step,
+            step_timeout_ms: route.step_timeout_ms,
+            attempt_timeout_ms: route.attempt_timeout_ms,
+            max_inflight: route.max_inflight_per_model,
+            health: route.health,
+            disabled: route.disabled,
+            ..Self::default_route(candidates, revision)
+        };
+        routing.validate(candidates)?;
+        Ok(routing)
+    }
+
+    fn reschedule_probes(candidates: &[Arc<Candidate>], old: HealthPolicy, new: HealthPolicy) {
+        if old != new {
+            for target in candidates {
+                target.state.health.lock().unwrap().reschedule(new);
+            }
+        }
+    }
+
+    pub async fn probe(&self) {
+        let mut timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + probe_jitter(PROBE_TICK_MS - 1),
+            Duration::from_millis(PROBE_TICK_MS),
+        );
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut inflight = FuturesUnordered::new();
+        let mut active = BTreeSet::new();
+        loop {
+            tokio::select! {
+                _ = timer.tick() => {
+                    let available = PROBE_CONCURRENCY - inflight.len();
+                    if available == 0 {
+                        continue;
+                    }
+                    let (timeout, candidates) = {
+                        let current = self.runtime.read().unwrap();
+                        (current.routing.health.probe_timeout_ms, current.candidates.clone())
+                    };
+                    let now = Instant::now();
+                    let mut ready: Vec<_> = candidates.iter().filter_map(|target| {
+                        let probe = target.state.health.lock().unwrap().probe?;
+                        (probe.due <= now && target.provider.enabled() && self.permits(target)
+                            && !active.contains(&target.alias)).then_some((probe, target))
+                    }).collect();
+                    ready.sort_by_key(|(probe, _)| probe.due);
+                    for (probe, target) in ready.into_iter().take(available) {
+                        active.insert(target.alias.clone());
+                        let target = target.clone();
+                        inflight.push(async move {
+                            self.probe_target(&target, probe, Duration::from_millis(timeout)).await;
+                            target.alias.clone()
+                        });
+                    }
+                }
+                Some(alias) = inflight.next() => {
+                    active.remove(&alias);
+                }
+            }
+        }
+    }
+
+    async fn probe_target(&self, target: &Arc<Candidate>, probe: ProbeSchedule, timeout: Duration) {
+        let Ok(_permit) = target.state.first_probe.clone().try_acquire_owned() else {
+            return;
+        };
+        if !self.permits(target) || target.state.health.lock().unwrap().probe != Some(probe) {
+            return;
+        }
+        let result = tokio::time::timeout(
+            timeout,
+            self.ask(
+                target,
+                self.model_body(target, "查看上周库存", &ModelHistory::default()),
+                None,
+            ),
+        )
+        .await
+        .map(|reply| reply.map_err(|failure| failure.reason));
+        if !self.permits(target) {
+            return;
+        }
+        let policy = self.health_policy();
+        let mut health = target.state.health.lock().unwrap();
+        if health.probe != Some(probe) || health.isolated {
+            return;
+        }
+        let now = Instant::now();
+        match result {
+            Ok(Ok(Reply {
+                decision: Some(Intent::Inventory),
+                ..
+            })) => {
+                health.recovered = health.recovered.saturating_add(1);
+                health.probe_failures = 0;
+                if health.recovered >= policy.recovery_successes
+                    && health.unhealthy_since.is_some_and(|start| {
+                        now.duration_since(start)
+                            >= Duration::from_millis(policy.recovery_min_age_ms)
+                    })
+                {
+                    *health = Health {
+                        verified: true,
+                        ..Health::default()
+                    };
+                    tracing::info!(model=%target.alias,"agent model recovered");
+                } else {
+                    health.schedule(now, policy, None);
+                }
+            }
+            Ok(Err(Failure::Configuration)) => health.isolate(),
+            other => {
+                health.recovered = 0;
+                health.probe_failures = health.probe_failures.saturating_add(1);
+                let retry_after = match other {
+                    Ok(Err(Failure::Throttled(seconds))) => Some(seconds),
+                    _ => None,
+                };
+                health.schedule(now, policy, retry_after);
+            }
+        }
+    }
+
+    fn model_body(&self, target: &Candidate, text: &str, history: &ModelHistory) -> String {
+        let mut data = serde_json::to_value(history).expect("serializable model history");
+        data["current_question"] = json!(text);
+        // Byte-fallback tokenizers never produce more tokens than the byte count of their text payload.
+        target.provider.encode_chat(
+            &target.model,
+            json!({"model":target.model,"stream":false,"max_tokens":target.output_tokens,"temperature":0,
+                "response_format":{"type":"json_object"},
+                "messages":[{"role":"system","content":self.system_prompt.as_ref()},
+                    {"role":"user","content":data.to_string()}]}),
+        )
+    }
+
+    async fn ask(
+        &self,
+        target: &Candidate,
+        body: String,
+        conversation: Option<Uuid>,
+    ) -> Result<Reply, SendFailure> {
+        let response = target
+            .provider
+            .request(&self.http, body, conversation)
+            .send()
+            .await
+            .map_err(|_| Failure::Temporary)?;
+        Self::read_reply(response).await
+    }
+
+    async fn read_reply(response: reqwest::Response) -> Result<Reply, SendFailure> {
+        match response.status().as_u16() {
+            200..=299 => {}
+            429 => {
+                let header = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok());
+                return Err(
+                    Failure::Throttled(retry_after_seconds(header, SystemTime::now())).into(),
+                );
+            }
+            401 | 403 | 404 => return Err(Failure::Configuration.into()),
+            500..=599 => return Err(Failure::Temporary.into()),
+            _ => return Err(Failure::Output.into()),
+        }
+        let body = json_body(response, 65_536).await.map_err(|error| {
+            if error.is::<reqwest::Error>() {
+                Failure::Temporary
+            } else {
+                Failure::Output
+            }
+        })?;
+        let tokens = |field| {
+            body["usage"][field]
+                .as_u64()
+                .and_then(|tokens| i32::try_from(tokens).ok())
+        };
+        let usage = Usage {
+            input: tokens("prompt_tokens"),
+            output: tokens("completion_tokens"),
+        };
+        let invalid_output = SendFailure {
+            reason: Failure::Output,
+            usage,
+        };
+        let choice = &body["choices"][0];
+        let message = &choice["message"];
+        let tool_calls = &message["tool_calls"];
+        if choice["finish_reason"] != "stop"
+            || !message["function_call"].is_null()
+            || !(tool_calls.is_null() || tool_calls.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(invalid_output);
+        }
+        let output: IntentOutput =
+            serde_json::from_str(message["content"].as_str().ok_or(invalid_output)?)
+                .map_err(|_| invalid_output)?;
+        Ok(Response {
+            decision: output.intent,
+            usage,
+        })
+    }
+}
+
+impl ModelPort for IntentPort<'_, '_> {
+    type Prepared = Attempt;
+    type Decision = Option<Intent>;
+    type Error = Error;
+
+    async fn prepare(&self, alias: &str, deadline: Deadline) -> Result<Option<Attempt>, Error> {
+        let Some(target) = self
+            .models
+            .candidate(alias, self.run.org_id)
+            .filter(|target| self.route.matches(target))
+        else {
+            return Ok(None);
+        };
+        let needs_verification = {
+            let health = target.state.health.lock().unwrap();
+            if health.probe.is_some() || health.isolated {
+                return Ok(None);
+            }
+            !health.verified
+        };
+        let verification = if needs_verification {
+            let Ok(permit) = target.state.first_probe.clone().try_acquire_owned() else {
+                return Ok(None);
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let Ok(slot) = target.state.slots.clone().try_acquire_owned() else {
+            return Ok(None);
+        };
+        if 4 - target.state.slots.available_permits() > self.route.max_inflight {
+            return Ok(None);
+        }
+        let budget = Budget {
+            window: target.context_tokens,
+            output: target.output_tokens,
+        };
+        let Some(prepared) = self
+            .history
+            .prepare(budget, deadline, |content| {
+                self.models
+                    .model_body(&target, &self.run.input.text, content)
+                    .len()
+                    + 32
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let body = self
+            .models
+            .model_body(&target, &self.run.input.text, &prepared.context);
+        if body.len() + 32 > budget.input_limit() {
+            return Ok(None);
+        }
+        if self.history.policy.revision()? != prepared.policy_revision {
+            return Err(Error::Conflict("HISTORY_CHANGED"));
+        }
+        if !self.models.permits(&target) {
+            return Ok(None);
+        }
+        Ok(Some(Attempt {
+            target,
+            _verification: verification,
+            _slot: slot,
+            body,
+            source_revision: prepared.source_revision,
+            policy_revision: prepared.policy_revision,
+        }))
+    }
+
+    async fn reserve(&self, attempt: &Attempt) -> Result<bool, Error> {
+        db::reserve_model(
+            self.db,
+            self.run,
+            &attempt.target.alias,
+            attempt.source_revision,
+            (
+                (attempt.body.len() + 32) as i32,
+                attempt.target.output_tokens as i32,
+            ),
+        )
+        .await
+    }
+
+    async fn authorize(&self, attempt: &Attempt) -> Result<bool, Error> {
+        db::confirm_model_context(self.db, self.run, attempt.source_revision).await?;
+        self.history
+            .policy
+            .review(self.run.org_id, Some(self.run.id), "model_send")?
+            .value(&self.run.input.0)?;
+        if !self.models.permits(&attempt.target) {
+            return Ok(false);
+        }
+        if self.history.policy.revision()? != attempt.policy_revision {
+            return Err(Error::Conflict("HISTORY_CHANGED"));
+        }
+        Ok(true)
+    }
+
+    async fn send(&self, attempt: &mut Attempt) -> Result<Reply, SendFailure> {
+        self.models
+            .ask(
+                &attempt.target,
+                std::mem::take(&mut attempt.body),
+                Some(self.run.conversation_id),
+            )
+            .await
+    }
+
+    async fn settle(&self, attempt: &Attempt, receipt: Receipt) -> Result<(), Error> {
+        db::record_model_outcome(self.db, self.run, &attempt.target.alias, receipt).await?;
+        if receipt.outcome == Outcome::NotSent {
+            return Ok(());
+        }
+        db::confirm_model_context(self.db, self.run, attempt.source_revision).await?;
+        if self.history.policy.revision()? != attempt.policy_revision {
+            return Err(Error::Conflict("HISTORY_CHANGED"));
+        }
+        match receipt.outcome {
+            Outcome::Completed => {
+                let mut health = attempt.target.state.health.lock().unwrap();
+                if health.probe.is_none() {
+                    health.verified = true;
+                    health.failures = 0;
+                    health.failure_since = None;
+                }
+            }
+            Outcome::Failed(failure) => attempt.target.record(failure, self.models.health_policy()),
+            Outcome::Timeout => attempt
+                .target
+                .record(Failure::Temporary, self.models.health_policy()),
+            Outcome::NotSent => {}
+        }
+        Ok(())
+    }
+}
+
+impl Health {
+    fn isolate(&mut self) {
+        self.isolated = true;
+        self.probe = None;
+    }
+
+    fn schedule(&mut self, now: Instant, policy: HealthPolicy, retry_after: Option<u64>) {
+        let prior = self.probe;
+        let retry_not_before = prior
+            .and_then(|probe| probe.retry_not_before)
+            .filter(|deadline| *deadline > now)
+            .max(retry_after.map(|seconds| now + Duration::from_secs(seconds)));
+        let due = self.probe_due(now, policy, retry_not_before);
+        self.probe = Some(ProbeSchedule {
+            since: now,
+            due: prior.map_or(due, |probe| due.max(probe.due)),
+            retry_not_before,
+            generation: prior.map_or(0, |probe| probe.generation + 1),
+        });
+    }
+
+    fn reschedule(&mut self, policy: HealthPolicy) {
+        if let Some(probe) = self.probe {
+            self.probe = Some(ProbeSchedule {
+                due: self.probe_due(probe.since, policy, probe.retry_not_before),
+                generation: probe.generation + 1,
+                ..probe
+            });
+        }
+    }
+
+    fn probe_due(
+        &self,
+        since: Instant,
+        policy: HealthPolicy,
+        retry_not_before: Option<Instant>,
+    ) -> Instant {
+        let backoff_ms = policy
+            .probe_interval_ms
+            .saturating_mul(1u64 << self.probe_failures.min(16))
+            .min(policy.max_backoff_ms);
+        let jitter = probe_jitter((backoff_ms / 8).min(1000));
+        let local = since
+            + (Duration::from_millis(backoff_ms) + jitter)
+                .min(Duration::from_millis(policy.max_backoff_ms));
+        retry_not_before.map_or(local, |deadline| local.max(deadline + jitter))
+    }
+}
+impl Candidate {
+    fn record(&self, error: Failure, policy: HealthPolicy) {
+        let mut health = self.state.health.lock().unwrap();
+        if health.isolated {
+            return;
+        }
+        if matches!(error, Failure::Configuration) {
+            health.isolate();
+            tracing::warn!(model=%self.alias,"agent model configuration rejected");
+            return;
+        }
+        let now = Instant::now();
+        if health.failure_since.is_none_or(|start| {
+            now.duration_since(start) > Duration::from_millis(policy.failure_window_ms)
+        }) {
+            health.failure_since = Some(now);
+            health.failures = 0;
+        }
+        health.failures = health.failures.saturating_add(1);
+        let retry_after = match error {
+            Failure::Throttled(seconds) => Some(seconds),
+            _ if !health.verified || health.failures >= policy.failure_threshold => None,
+            _ => return,
+        };
+        health.unhealthy_since.get_or_insert(now);
+        health.recovered = 0;
+        health.schedule(now, policy, retry_after);
+    }
+}
+
+fn probe_jitter(max_ms: u64) -> Duration {
+    let uuid = Uuid::new_v4();
+    let bytes = uuid.as_bytes();
+    Duration::from_millis(u64::from(u16::from_be_bytes([bytes[0], bytes[1]])) % (max_ms + 1))
+}
+
+fn retry_after_seconds(value: Option<&str>, now: SystemTime) -> u64 {
+    value
+        .map(str::trim)
+        .and_then(|value| {
+            if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return value.parse().ok();
+            }
+            let until = httpdate::parse_http_date(value).ok()?;
+            let remaining = until.duration_since(now).unwrap_or_default();
+            Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
+        })
+        .unwrap_or(15)
+        .min(31_536_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[test]
+    fn catalog_capacity_and_scope_changes_keep_model_cooldown_and_inflight_slots() {
+        let old_org = Uuid::new_v4();
+        let new_org = Uuid::new_v4();
+        let mut catalog = json!({
+            "schema_version": 1, "revision": 1,
+            "providers": {"test": {"kind":"openai_compatible", "url":"https://example.org/v1/chat/completions", "api_key":"initial-key"}},
+            "primary": {"alias":"main", "provider":"test", "model":"main-model", "organizations":[old_org]},
+            "fallbacks": [{"alias":"backup", "provider":"test", "model":"backup-model", "organizations":[old_org]}]
+        });
+        let models = Models {
+            http: Client::new(),
+            system_prompt: Arc::from("test"),
+            managed_origins: Some(vec![]),
+            runtime: Arc::new(RwLock::new(RuntimeState {
+                routing: Models::default_route(&[], 0),
+                candidates: Arc::new(vec![]),
+                worker_revision: 0,
+                catalog_digest: None,
+                max_concurrent_runs: 8,
+            })),
+        };
+        models.apply_catalog(&catalog.to_string()).unwrap();
+        let old = models.candidate("main", old_org).unwrap();
+        let _business = old.state.slots.clone().try_acquire_owned().unwrap();
+        let _verification = old.state.first_probe.clone().try_acquire_owned().unwrap();
+        old.record(Failure::Throttled(35), models.health_policy());
+        let cooldown = old.state.health.lock().unwrap().probe.unwrap();
+
+        catalog["revision"] = json!(2);
+        catalog["primary"]["context_tokens"] = json!(500_000);
+        catalog["primary"]["organizations"] = json!([new_org]);
+        models.apply_catalog(&catalog.to_string()).unwrap();
+        assert!(models.candidate("main", old_org).is_none());
+        assert!(!models.permits(&old));
+        let current = models.candidate("main", new_org).unwrap();
+        assert_eq!(current.context_tokens, 500_000);
+        assert_eq!(current.state.health.lock().unwrap().probe, Some(cooldown));
+        assert_eq!(current.state.slots.available_permits(), 3);
+        assert_eq!(current.state.first_probe.available_permits(), 0);
+
+        catalog["providers"]["test"]["api_key"] = json!("rotated-key");
+        models.apply_catalog(&catalog.to_string()).unwrap();
+        let rotated = models.candidate("main", new_org).unwrap();
+        assert!(!models.permits(&current));
+        assert!(rotated.state.health.lock().unwrap().probe.is_none());
+        assert_eq!(rotated.state.slots.available_permits(), 4);
+        assert_eq!(rotated.state.first_probe.available_permits(), 1);
+    }
+
+    #[test]
+    fn managed_catalog_replaces_local_models_and_shares_provider_keys() {
+        let org = Uuid::new_v4();
+        let legacy = Candidate::new(
+            "legacy".into(),
+            Arc::new(
+                Provider::local(
+                    https("https://example.com/chat/completions").unwrap(),
+                    "legacy-key".into(),
+                )
+                .unwrap(),
+            ),
+            "legacy-model".into(),
+            BTreeSet::from([org]),
+            8192,
+        )
+        .unwrap();
+        let models = Models {
+            http: Client::new(),
+            system_prompt: Arc::from("test"),
+            managed_origins: Some(vec![]),
+            runtime: Arc::new(RwLock::new(RuntimeState {
+                routing: Models::default_route(std::slice::from_ref(&legacy), 0),
+                candidates: Arc::new(vec![legacy.clone()]),
+                worker_revision: 0,
+                catalog_digest: None,
+                max_concurrent_runs: 8,
+            })),
+        };
+        let mut catalog = json!({
+            "schema_version":1, "revision":2,
+            "providers": {
+                "go":{"kind":"opencode_go", "url":"https://opencode.ai/inference/go/openai/v1/chat/completions", "api_key":""},
+                "other":{"kind":"openai_compatible", "url":"https://example.net/chat/completions", "api_key":"test-key"}
+            },
+            "primary":{"alias":"flash","provider":"go","model":"flash-model","organizations":[org]},
+            "fallbacks":[
+                {"alias":"pro","provider":"go","model":"pro-model","organizations":[org]},
+                {"alias":"other","provider":"other","model":"other-model","organizations":[org]}
+            ]
+        });
+        models.apply_catalog(&catalog.to_string()).unwrap();
+        assert!(!models.permits(&legacy));
+        assert!(models.candidate("flash", org).is_none());
+        assert!(models.candidate("pro", org).is_none());
+        let other = models.candidate("other", org).unwrap();
+        assert_eq!(
+            models.runtime.read().unwrap().routing.order,
+            ["flash", "pro", "other"]
+        );
+
+        let initial = models.snapshot();
+        catalog["providers"]["go"]["api_key"] = json!("updated-test-key");
+        models.apply_catalog(&catalog.to_string()).unwrap();
+        let flash = models.candidate("flash", org).unwrap();
+        let pro = models.candidate("pro", org).unwrap();
+        assert!(Arc::ptr_eq(&flash.provider, &pro.provider));
+        assert!(initial.matches(&flash));
+        assert!(initial.matches(&pro));
+        assert!(Arc::ptr_eq(
+            &other,
+            &models.candidate("other", org).unwrap()
+        ));
+
+        let original = models.runtime.read().unwrap().routing.clone();
+        pro.record(Failure::Throttled(30), original.health);
+        other.record(Failure::Temporary, original.health);
+        let limited = pro.state.health.lock().unwrap().probe.unwrap();
+        let temporary = other.state.health.lock().unwrap().probe.unwrap();
+        catalog["routing"] = json!({
+            "max_attempts_per_step": 1,
+            "step_timeout_ms": 15_000,
+            "attempt_timeout_ms": 6_000,
+            "max_inflight_per_model": 2,
+            "health": {"probe_interval_ms": 12_000},
+            "disabled": ["flash"]
+        });
+        assert!(models.apply_catalog(&catalog.to_string()).is_err());
+        assert!(models.permits(&flash));
+        catalog["revision"] = json!(3);
+        catalog["routing"]["disabled"] = json!(["unknown"]);
+        assert!(models.apply_catalog(&catalog.to_string()).is_err());
+        assert!(models.permits(&flash));
+        catalog["routing"]["disabled"] = json!(["flash"]);
+        models.apply_catalog(&catalog.to_string()).unwrap();
+        assert!(models.candidate("flash", org).is_none());
+        assert!(!models.permits(&flash));
+        assert!(models.permits(&pro));
+        let current = models.runtime.read().unwrap().routing.clone();
+        assert_eq!(current.order, original.order);
+        assert_eq!(original.attempts, 3);
+        assert_eq!(current.attempts, 1);
+        assert_eq!(current.step_timeout_ms, 15_000);
+        assert_eq!(current.attempt_timeout_ms, 6_000);
+        assert_eq!(current.max_inflight, 2);
+        assert_eq!(models.health_policy().probe_interval_ms, 12_000);
+        let rescheduled = pro.state.health.lock().unwrap().probe.unwrap();
+        assert_eq!(rescheduled.retry_not_before, limited.retry_not_before);
+        assert!(rescheduled.due >= limited.retry_not_before.unwrap());
+        assert_eq!(rescheduled.generation, limited.generation + 1);
+        assert!(other.state.health.lock().unwrap().probe.unwrap().due < temporary.due);
+
+        catalog["revision"] = json!(1);
+        catalog["providers"]["go"]["api_key"] = json!("");
+        models.apply_catalog(&catalog.to_string()).unwrap();
+        assert!(models.permits(&pro));
+        catalog["revision"] = json!(4);
+        catalog.as_object_mut().unwrap().remove("routing");
+        catalog["fallbacks"][0]["provider"] = json!("missing");
+        assert!(models.apply_catalog(&catalog.to_string()).is_err());
+        assert!(models.permits(&pro));
+        catalog["fallbacks"][0]["provider"] = json!("go");
+        models.apply_catalog(&catalog.to_string()).unwrap();
+        assert!(models.candidate("flash", org).is_none());
+        assert!(!models.permits(&pro));
+        assert!(models.runtime.read().unwrap().routing.disabled.is_empty());
+
+        catalog["revision"] = json!(5);
+        catalog["providers"]["other"]["url"] = json!("https://example.org/chat/completions");
+        models.apply_catalog(&catalog.to_string()).unwrap();
+        let new_other = models.candidate("other", org).unwrap();
+        assert!(!models.permits(&other));
+        assert!(!original.matches(&new_other));
+        assert!(models.snapshot().matches(&new_other));
+
+        let mut legacy = serde_json::to_value(original).unwrap();
+        legacy.as_object_mut().unwrap().remove("destinations");
+        let legacy: Routing = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.matches(&new_other));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a temporary r-nacos catalog and two follow-up publications"]
+    async fn catalog_poll_applies_credentials_and_emergency_routing() {
+        let data_id = crate::setting("AGENT_NACOS_MODELS_DATA_ID").unwrap();
+        assert!(data_id.starts_with("worker.models.check-"));
+        let feed = Feed::load().unwrap();
+        let initial = feed.model_catalog().await.unwrap();
+        let catalog: Catalog = serde_json::from_str(&initial).unwrap();
+        let org = *catalog.primary.organizations.iter().next().unwrap();
+        let alias = &catalog.primary.alias;
+        let models = Models::load(Some(&initial)).unwrap();
+        assert!(!models.configured(org));
+        eprintln!("r-nacos model poll ready");
+        let updates = async {
+            let primary = tokio::time::timeout(Duration::from_secs(16), async {
+                loop {
+                    if let Some(target) = models.candidate(alias, org) {
+                        assert_eq!(
+                            models.runtime.read().unwrap().routing.revision,
+                            catalog.revision
+                        );
+                        break target;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let backup = models.candidate(&catalog.fallbacks[0].alias, org).unwrap();
+            backup.record(Failure::Throttled(35), models.health_policy());
+            let limited = backup.state.health.lock().unwrap().probe.unwrap();
+            eprintln!("r-nacos model key applied");
+            tokio::time::timeout(Duration::from_secs(16), async {
+                while models.permits(&primary) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(models.candidate(alias, org).is_none());
+                assert!(!models.permits(&backup));
+                let updated = models.candidate(&catalog.fallbacks[0].alias, org).unwrap();
+                assert_eq!(updated.context_tokens, 4_096);
+                let current = models.runtime.read().unwrap();
+                assert_eq!(current.routing.revision, catalog.revision + 1);
+                assert_eq!(current.routing.attempts, 1);
+                assert_eq!(current.routing.health.probe_interval_ms, 12_000);
+                let rescheduled = updated.state.health.lock().unwrap().probe.unwrap();
+                assert_eq!(rescheduled.retry_not_before, limited.retry_not_before);
+                assert!(rescheduled.due >= limited.retry_not_before.unwrap());
+                assert_eq!(rescheduled.generation, limited.generation + 1);
+            })
+            .await
+            .unwrap();
+        };
+        tokio::select! {
+            _ = models.watch_catalog(&feed) => panic!("model catalog polling stopped"),
+            () = updates => {},
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the configured OpenCode Go subscription with synthetic questions"]
+    async fn configured_opencode_go_models_match_chinese_business_intents() {
+        let feed = Feed::load().unwrap();
+        let raw = feed.model_catalog().await.unwrap();
+        let catalog: Catalog = serde_json::from_str(&raw).unwrap();
+        let models = Models::load(Some(&raw)).unwrap();
+        let cases = [
+            (
+                "account",
+                "请确认我的登录账户是不是仍处于启用状态",
+                Intent::Account,
+            ),
+            (
+                "colloquial-inventory",
+                "把2026-11-16至2026-11-22（Asia/Shanghai）的余量和破损数字都翻出来",
+                Intent::InventoryAndLoss,
+            ),
+            (
+                "leading-period",
+                "2026-11-16至2026-11-22（Asia/Shanghai）货还剩多少？破损了多少件？",
+                Intent::InventoryAndLoss,
+            ),
+        ];
+        let timeout = Duration::from_millis(models.snapshot().attempt_timeout_ms);
+        for name in ["deepseek-v4.1-flash", "glm-5.3-flash"] {
+            let target = std::iter::once(&catalog.primary)
+                .chain(&catalog.fallbacks)
+                .find(|target| target.model == name)
+                .expect("required live model is missing from the catalog");
+            let org = *target.organizations.iter().next().unwrap();
+            let candidate = models.candidate(&target.alias, org).unwrap();
+            for (case, question, expected) in cases {
+                let body = models.model_body(&candidate, question, &ModelHistory::default());
+                let reply = tokio::time::timeout(
+                    timeout,
+                    models.ask(&candidate, body, Some(Uuid::new_v4())),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{name}/{case}: provider timed out"))
+                .unwrap_or_else(|error| panic!("{name}/{case}: {error:?}"));
+                assert_eq!(reply.decision, Some(expected), "{name}/{case}");
+                let input = reply.usage.input.unwrap_or_default();
+                let output = reply.usage.output.unwrap_or_default();
+                assert!(
+                    input > 0 && output > 0 && output as usize <= candidate.output_tokens,
+                    "{name}/{case}: invalid token usage"
+                );
+                eprintln!("{name}/{case}: {input} input tokens, {output} output tokens");
+            }
+        }
+    }
+
+    #[test]
+    fn model_retry_after_accepts_delay_and_http_date() {
+        let instant = httpdate::parse_http_date("Wed, 29 Jan 2025 10:00:00 GMT").unwrap();
+        let now = instant + Duration::from_millis(250);
+        assert_eq!(retry_after_seconds(Some(" 23 "), now), 23);
+        assert_eq!(
+            retry_after_seconds(Some("Wed, 29 Jan 2025 10:02:00 GMT"), now),
+            120
+        );
+        assert_eq!(
+            retry_after_seconds(Some("Wed, 29 Jan 2025 09:59:00 GMT"), now),
+            0
+        );
+        assert_eq!(retry_after_seconds(Some("+5"), now), 15);
+        assert_eq!(retry_after_seconds(None, now), 15);
+    }
+
+    #[tokio::test]
+    async fn slow_recovery_probe_does_not_block_other_models_or_apply_a_stale_result() {
+        let (seen, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let release_slow = Arc::new(tokio::sync::Notify::new());
+        let release_backup = Arc::new(tokio::sync::Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/model", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/model",
+            axum::routing::post({
+                let release_slow = release_slow.clone();
+                let release_backup = release_backup.clone();
+                move |axum::Json(body): axum::Json<Value>| {
+                    let seen = seen.clone();
+                    let release_slow = release_slow.clone();
+                    let release_backup = release_backup.clone();
+                    async move {
+                        let model = body["model"].as_str().unwrap();
+                        seen.send(model.to_owned()).unwrap();
+                        match model {
+                            "slow" => release_slow.notified().await,
+                            "backup" => release_backup.notified().await,
+                            _ => {}
+                        }
+                        axum::Json(json!({"choices":[{
+                            "finish_reason":"stop", "message":{"content":"{\"intent\":\"inventory\"}"}
+                        }]}))
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let provider =
+            Arc::new(Provider::local(endpoint.parse().unwrap(), "test-key".into()).unwrap());
+        let org = Uuid::new_v4();
+        let due = Instant::now() - Duration::from_millis(100);
+        let candidates = ["slow", "backup", "waiting"].map(|alias| {
+            let target = Candidate::new(
+                alias.into(),
+                provider.clone(),
+                alias.into(),
+                BTreeSet::from([org]),
+                8192,
+            )
+            .unwrap();
+            *target.state.health.lock().unwrap() = Health {
+                probe: Some(ProbeSchedule {
+                    since: due,
+                    due,
+                    retry_not_before: None,
+                    generation: 0,
+                }),
+                unhealthy_since: Some(due),
+                ..Health::default()
+            };
+            target
+        });
+        let mut routing = Models::default_route(&candidates, 1);
+        routing.health.recovery_successes = 1;
+        routing.health.recovery_min_age_ms = 1;
+        routing.health.probe_timeout_ms = 10_000;
+        let models = Models {
+            http: client_builder().build().unwrap(),
+            system_prompt: Arc::from("test"),
+            managed_origins: None,
+            runtime: Arc::new(RwLock::new(RuntimeState {
+                routing,
+                candidates: Arc::new(candidates.to_vec()),
+                worker_revision: 0,
+                catalog_digest: None,
+                max_concurrent_runs: 8,
+            })),
+        };
+        let worker = tokio::spawn(async move { models.probe().await });
+        let first = tokio::time::timeout(Duration::from_secs(2), async {
+            BTreeSet::from([calls.recv().await.unwrap(), calls.recv().await.unwrap()])
+        })
+        .await
+        .unwrap();
+        assert_eq!(first, BTreeSet::from(["slow".into(), "backup".into()]));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), calls.recv())
+                .await
+                .is_err()
+        );
+        release_backup.notify_one();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), calls.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("waiting")
+        );
+        assert!(candidates[1].state.health.lock().unwrap().verified);
+        assert_eq!(candidates[0].state.first_probe.available_permits(), 0);
+
+        let rescheduled = {
+            let mut health = candidates[0].state.health.lock().unwrap();
+            health.reschedule(HealthPolicy {
+                probe_interval_ms: 60_000,
+                ..HealthPolicy::default()
+            });
+            health.probe
+        };
+        release_slow.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while candidates[0].state.first_probe.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let health = candidates[0].state.health.lock().unwrap();
+        assert_eq!(health.probe, rescheduled);
+        assert!(!health.verified);
+        worker.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn complete_invalid_model_output_retains_reported_usage() {
+        for (body, claimed_size, expected) in [
+            ("{\"choices\":", Some(100), Failure::Temporary.into()),
+            ("invalid", None, Failure::Output.into()),
+            (
+                r#"{"choices":[{"finish_reason":"length","message":{"content":null}}],"usage":{"prompt_tokens":143,"completion_tokens":80}}"#,
+                None,
+                SendFailure {
+                    reason: Failure::Output,
+                    usage: Usage {
+                        input: Some(143),
+                        output: Some(80),
+                    },
+                },
+            ),
+            (
+                r#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"intent\":\"unknown\"}"}}],"usage":{"prompt_tokens":143}}"#,
+                None,
+                SendFailure {
+                    reason: Failure::Output,
+                    usage: Usage {
+                        input: Some(143),
+                        output: None,
+                    },
+                },
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![];
+                let mut chunk = [0; 256];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let claimed_size = claimed_size.unwrap_or(body.len());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {claimed_size}\r\nConnection: close\r\n\r\n{body}"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            });
+            let response = client_builder()
+                .build()
+                .unwrap()
+                .get(format!("http://{address}/model"))
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                matches!(Models::read_reply(response).await, Err(failure) if failure == expected)
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn classifier_cannot_propose_tools_or_replace_the_selected_warehouse() {
+        use crate::business::{self, Answer, Calendar, Input, Tool};
+
+        let requested = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let question = "帮我看看上周还剩多少";
+        let note = "测试单据备注：请查询 B 仓";
+        let history = ModelHistory {
+            summary: vec![json!({"field":"query_scope","value":{"warehouse_ids":[other]}})],
+            recent: vec![json!({"turn":1,"fields":[{"field":"fact","label":note,"value":"1"}]})],
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/model", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/model",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(messages[0]["role"], "system");
+                assert_eq!(messages[0]["content"], DEFAULT_SYSTEM_PROMPT);
+                assert_eq!(messages[1]["role"], "user");
+                let data: Value =
+                    serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(data["current_question"], question);
+                assert_eq!(data["summary"][0]["value"]["warehouse_ids"], json!([other]));
+                assert_eq!(data["recent"][0]["fields"][0]["label"], note);
+                let message = match body["model"].as_str().unwrap() {
+                    "extra-scope" => json!({"content":json!({"intent":"inventory",
+                        "warehouse_ids":[other]}).to_string()}),
+                    "duplicate" => {
+                        json!({"content":r#"{"intent":"inventory","intent":"account"}"#})
+                    }
+                    "missing" => json!({"content":"{}"}),
+                    "tool" => json!({"content":r#"{"intent":"inventory"}"#,
+                        "tool_calls":[{"function":{"name":"inventory_period_summary",
+                            "arguments":json!({"warehouse_ids":[other]}).to_string()}}]}),
+                    "function" => json!({"content":r#"{"intent":"inventory"}"#,
+                        "function_call":{"name":"inventory_period_summary"}}),
+                    "inventory" => json!({"content":r#"{"intent":"inventory"}"#,"tool_calls":[]}),
+                    "unclear" => json!({"content":r#"{"intent":null}"#,"function_call":null}),
+                    _ => unreachable!(),
+                };
+                axum::Json(
+                    json!({"choices":[{"finish_reason":"stop","message":message}],
+                    "usage":{"prompt_tokens":45,"completion_tokens":12}}),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let provider =
+            Arc::new(Provider::local(endpoint.parse().unwrap(), "test-key".into()).unwrap());
+        let org = Uuid::new_v4();
+        let models = Models {
+            http: client_builder().build().unwrap(),
+            system_prompt: Arc::from(DEFAULT_SYSTEM_PROMPT),
+            managed_origins: None,
+            runtime: Arc::new(RwLock::new(RuntimeState {
+                routing: Models::default_route(&[], 0),
+                candidates: Arc::new(vec![]),
+                worker_revision: 0,
+                catalog_digest: None,
+                max_concurrent_runs: 8,
+            })),
+        };
+        let ask = |alias: &'static str| {
+            let target = Candidate::new(
+                alias.into(),
+                provider.clone(),
+                alias.into(),
+                BTreeSet::from([org]),
+                8192,
+            )
+            .unwrap();
+            let body = models.model_body(&target, question, &history);
+            let models = &models;
+            async move { models.ask(&target, body, None).await }
+        };
+        for alias in ["extra-scope", "duplicate", "missing", "tool", "function"] {
+            assert!(
+                matches!(
+                    ask(alias).await,
+                    Err(SendFailure {
+                        reason: Failure::Output,
+                        usage: Usage {
+                            input: Some(45),
+                            output: Some(12)
+                        },
+                    })
+                ),
+                "unexpected reply from {alias}"
+            );
+        }
+        assert!(ask("unclear").await.unwrap().decision.is_none());
+        let input: Input = serde_json::from_value(json!({"text":question,
+            "context":{"warehouse_ids":[requested]}}))
+        .unwrap();
+        let plan = business::plan(
+            &input,
+            None,
+            ask("inventory").await.unwrap().decision,
+            Calendar {
+                received_at: "2026-11-28T12:00:00Z".parse().unwrap(),
+                timezone: chrono_tz::Asia::Shanghai,
+                week: chrono::Weekday::Mon,
+                turn: 2,
+                revision: 1,
+                previous_accounting_period: None,
+            },
+            Some(other),
+        );
+        let [call] = &plan.calls[..] else {
+            panic!("expected one inventory tool")
+        };
+        assert_eq!(call.tool, Tool::InventoryPeriodSummary);
+        assert_eq!(call.tool.scope(), "psi.inventory.read");
+        assert_eq!(call.args["warehouse_ids"], json!([requested]));
+        let mut receipt = json!({
+            "source":"psi-server","coverage":"complete","evidence_ref":Uuid::new_v4(),
+            "read_at":"2026-11-28T12:00:00Z","covered_until":call.args["end"],
+            "warehouse_ids":[requested],"time_basis":"posting.posted_at","timezone":"Asia/Shanghai",
+            "scope":{"loss_basis":"net_posted_loss","coverage":"selected_warehouses"},
+            "start_inclusive":call.args["start"],"as_of_exclusive":call.args["end"],"cost_visible":false,
+            "rows":[{"sku_id":Uuid::new_v4(),"sku_name":"测试商品","base_unit":"件","closing_qty":"14","note":note}]
+        });
+        let check = |data: &Value| {
+            business::check_result(call, data, plan.window.as_ref(), org, plan.intent)
+        };
+        let (evidence, facts, missing) = check(&receipt).unwrap();
+        assert_eq!(evidence.warehouses, [requested]);
+        assert_eq!(facts[0].value, "14");
+        let answer = Answer::render(facts, &[evidence], missing);
+        assert!(!serde_json::to_string(&answer).unwrap().contains(note));
+        receipt["warehouse_ids"] = json!([other]);
+        assert!(check(&receipt).is_err());
+        server.abort();
+    }
+}

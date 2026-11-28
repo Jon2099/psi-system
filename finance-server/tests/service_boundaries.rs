@@ -334,16 +334,32 @@ async fn grpc_and_mcp_use_workload_identity_and_live_permissions() -> anyhow::Re
         .error_for_status()?
         .json()
         .await?;
+    let mut names: Vec<_> = list["result"]["tools"]
+        .as_array()
+        .expect("tool list")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["finance_open_items", "finance_self_organization"]);
+    let membership: Value = send(
+        "ledger-mcp",
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+            "name":"finance_self_organization","arguments":{}
+        }}),
+    )
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
     assert_eq!(
-        list["result"]["tools"].as_array().map(Vec::len),
-        Some(1),
-        "{list}"
+        membership["result"]["structuredContent"]["data"],
+        json!({"org_id":org,"active":true})
     );
-    assert_eq!(list["result"]["tools"][0]["name"], "finance_open_items");
     let query = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
         "name":"finance_open_items","arguments":{"book":"customer","posting_id":posting}
     }});
-    let result: Value = send("ledger-mcp", query)
+    let result: Value = send("ledger-mcp", query.clone())
         .await?
         .error_for_status()?
         .json()
@@ -351,6 +367,49 @@ async fn grpc_and_mcp_use_workload_identity_and_live_permissions() -> anyhow::Re
     assert_eq!(
         result["result"]["structuredContent"]["data"]["items"][0]["original_minor"], "937",
         "{result}"
+    );
+    for (outstanding, expected) in [(true, 1), (false, 0)] {
+        let mut filtered = query.clone();
+        filtered["params"]["arguments"]["outstanding"] = json!(outstanding);
+        let result: Value = send("ledger-mcp", filtered)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(
+            result["result"]["structuredContent"]["data"]["items"]
+                .as_array()
+                .expect("filtered open items")
+                .len(),
+            expected
+        );
+    }
+    let snapshot = finance_server::issue_snapshot(&db, org).await?;
+    let mut historical_query = query;
+    historical_query["params"]["arguments"]["as_of"] = snapshot["cutoff"].clone();
+    historical_query["params"]["arguments"]["outstanding"] = json!(true);
+    let historical: Value = send("ledger-mcp", historical_query.clone())
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let historical = &historical["result"]["structuredContent"]["data"];
+    assert_eq!(historical["mode"], "historical");
+    assert_eq!(historical["cutoff"], snapshot["cutoff"]);
+    assert_eq!(historical["snapshot_id"], snapshot["snapshot_id"]);
+    assert_eq!(historical["items"][0]["original_minor"], "937");
+    assert!(historical["items"][0].get("available_minor").is_none());
+    let cutoff: chrono::DateTime<chrono::Utc> = serde_json::from_value(snapshot["cutoff"].clone())?;
+    historical_query["params"]["arguments"]["as_of"] =
+        json!(cutoff - chrono::Duration::nanoseconds(1));
+    let missing: Value = send("ledger-mcp", historical_query)
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        missing["error"]["message"], "HISTORY_NOT_COVERED",
+        "{missing}"
     );
     revoked.store(true, Ordering::Relaxed);
     assert_eq!(send("ledger-mcp", tools).await?.status(), 401);
