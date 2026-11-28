@@ -69,13 +69,26 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn load() -> Result<Arc<Self>> {
-        let address = env::var("ACCOUNT_NACOS_ADDR").ok();
+        let address = env::var("ACCOUNT_NACOS_ADDR")
+            .ok()
+            .filter(|address| !address.is_empty());
+        if address.is_some() {
+            for key in ["ACCOUNT_NACOS_USERNAME", "ACCOUNT_NACOS_PASSWORD"] {
+                anyhow::ensure!(
+                    env::var(key).is_ok_and(|value| !value.trim().is_empty()),
+                    "{key} required when r-nacos is enabled"
+                );
+            }
+        }
         let namespace = crate::env_default("ACCOUNT_NACOS_NAMESPACE", "dev");
         anyhow::ensure!(
             crate::client::identifier(&namespace),
             "invalid r-nacos namespace ID"
         );
-        let cache = env::var("ACCOUNT_RUNTIME_CACHE").ok().map(PathBuf::from);
+        let cache = address
+            .as_ref()
+            .and_then(|_| env::var("ACCOUNT_RUNTIME_CACHE").ok())
+            .map(PathBuf::from);
         let baseline = match env::var("ACCOUNT_RUNTIME_BASELINE") {
             Ok(path) => fs::read_to_string(path).context("read account runtime baseline")?,
             Err(_) => BASELINE.to_owned(),

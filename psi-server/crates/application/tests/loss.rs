@@ -336,9 +336,12 @@ async fn loss_upgrade_recovers_proven_bucket_and_requires_new_review_for_old_app
     db: PgPool,
 ) -> sqlx::Result<()> {
     static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
-    for migration in MIGRATIONS.iter().take_while(|m| m.version < 13) {
-        sqlx::raw_sql(&migration.sql).execute(&db).await?;
-    }
+    let baseline = &MIGRATIONS.iter().next().expect("baseline migration").sql;
+    let review_start = baseline
+        .find("ALTER TABLE stock_doc ADD COLUMN last_edited_by")
+        .expect("loss review schema in the consolidated baseline");
+    let (before_review, after_review) = baseline.split_at(review_start);
+    sqlx::raw_sql(before_review).execute(&db).await?;
     setup(&db).await?;
     // The old schema allowed posted losses without an explicit source on their document line.
     for (doc, line, posted) in [(u(50), u(51), true), (u(52), u(53), false)] {
@@ -363,10 +366,11 @@ async fn loss_upgrade_recovers_proven_bucket_and_requires_new_review_for_old_app
         }
         tx.commit().await?;
     }
-    for migration in MIGRATIONS.iter().filter(|m| m.version >= 13) {
-        let mut tx = db.begin().await?;
-        sqlx::raw_sql(&migration.sql).execute(&mut *tx).await?;
-        tx.commit().await?;
+    let mut tx = db.begin().await?;
+    sqlx::raw_sql(after_review).execute(&mut *tx).await?;
+    tx.commit().await?;
+    for migration in MIGRATIONS.iter().skip(1) {
+        sqlx::raw_sql(&migration.sql).execute(&db).await?;
     }
     let buckets: Vec<Option<Uuid>> =
         sqlx::query_scalar("SELECT loss_bucket_id FROM stock_doc_line ORDER BY id")

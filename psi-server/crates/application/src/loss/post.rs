@@ -2,7 +2,7 @@ use crate::{
     command::{Error, Result},
     stock::lock_scope,
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -23,7 +23,6 @@ pub(super) async fn apply(
     org: Uuid,
     member: Uuid,
     doc: Uuid,
-    date: NaiveDate,
 ) -> Result<Uuid> {
     let rows:Vec<Line>=sqlx::query_as("SELECT l.id,l.warehouse_id,l.sku_id,l.lot_id,b.id AS bucket_id,b.quality,l.base_qty::text AS qty,x.dispatch_line_id
         FROM stock_doc_line l JOIN stock_balance b ON (b.org_id,b.id,b.warehouse_id,b.sku_id,b.lot_id)=(l.org_id,l.loss_bucket_id,l.warehouse_id,l.sku_id,l.lot_id)
@@ -78,19 +77,12 @@ pub(super) async fn apply(
         sqlx::query("INSERT INTO stock_entry(org_id,id,posting_id,doc_id,doc_line_id,leg_no,bucket_id,warehouse_id,quality,sku_id,lot_id,delta_qty,delta_value,posted_at)
             VALUES($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,-($11::text::qty),-($12::bigint),$13)").bind(org).bind(Uuid::now_v7()).bind(id)
             .bind(doc).bind(l.id).bind(l.bucket_id).bind(l.warehouse_id).bind(&l.quality).bind(l.sku_id).bind(l.lot_id).bind(l.qty).bind(cost).bind(time).execute(&mut *db).await?;
-        sqlx::query("INSERT INTO report_dirty(org_id,business_date,warehouse_id,sku_id,lot_id,quality) VALUES($1,$2,$3,$4,$5,$6)
-            ON CONFLICT(org_id,warehouse_id,sku_id,lot_id,quality,business_date) DO UPDATE SET version=report_dirty.version+1,marked_at=excluded.marked_at")
-            .bind(org).bind(date).bind(l.warehouse_id).bind(l.sku_id).bind(l.lot_id).bind(l.quality).execute(&mut *db).await?;
     }
     sqlx::query("UPDATE stock_doc SET status='posted',version=version+1 WHERE org_id=$1 AND id=$2")
         .bind(org)
         .bind(doc)
         .execute(&mut *db)
         .await?;
-    sqlx::query("UPDATE posting SET sealed_at=clock_timestamp() WHERE org_id=$1 AND id=$2")
-        .bind(org)
-        .bind(id)
-        .execute(db)
-        .await?;
+    crate::stock::seal_posting(db, org, id).await?;
     Ok(id)
 }

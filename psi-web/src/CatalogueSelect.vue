@@ -68,19 +68,36 @@ onUnmounted(() => request.abort())
 
 <template>
   <div class="catalogue-select">
-    <label class="form-label" :for="inputId">{{ label }}搜索</label>
-    <div class="search">
-      <input :id="inputId" v-model="keyword" type="search" :disabled="locked" placeholder="按名称或编码搜索" @keydown.enter.prevent="search()">
-      <button type="button" :disabled="locked || loading" @click="search()">查找</button>
+    <div class="catalogue-field">
+      <label class="form-label" :for="inputId">{{ label }}搜索</label>
+      <div class="search">
+        <input :id="inputId" v-model="keyword" type="search" :disabled="locked" placeholder="按名称或编码搜索" @keydown.enter.prevent="search()">
+        <button type="button" :disabled="locked || loading" @click="search()">查找</button>
+      </div>
     </div>
-    <label class="form-label" :for="choiceId">{{ label }}</label>
-    <div class="search">
-      <select :id="choiceId" :value="selection?.id || ''" :required="!optional" :disabled="locked" @change="choose(($event.target as HTMLSelectElement).value)">
-        <option value="">请选择{{ label }}</option>
-        <option v-for="item in choices" :key="item.id" :value="item.id">{{ item.name }} · {{ item.code }}</option>
-      </select>
-      <button v-if="next" type="button" :disabled="locked || loading" @click="search(true)">更多</button>
+    <div class="catalogue-field">
+      <label class="form-label" :for="choiceId">{{ label }}</label>
+      <div class="search">
+        <select :id="choiceId" :value="selection?.id || ''" :required="!optional" :disabled="locked" @change="choose(($event.target as HTMLSelectElement).value)">
+          <option value="">请选择{{ label }}</option>
+          <option v-for="item in choices" :key="item.id" :value="item.id">{{ item.name }} · {{ item.code }}</option>
+        </select>
+        <button v-if="next" type="button" :disabled="locked || loading" @click="search(true)">更多</button>
+      </div>
     </div>
-    <p v-if="loading || error" role="status" class="subline">{{ loading ? '正在读取档案…' : error }}</p>
+    <p v-if="loading || error" role="status" class="subline catalogue-status">{{ loading ? '正在读取档案…' : error }}</p>
   </div>
 </template>
+
+<style scoped>
+.catalogue-select {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 10px 14px;
+  align-items: end;
+}
+.catalogue-field { display: grid; gap: 6px; min-width: 0; }
+.catalogue-field .search { min-width: 0; }
+.catalogue-field input, .catalogue-field select { flex: 1; min-width: 0; width: 100%; }
+.catalogue-status { grid-column: 1 / -1; margin-top: 0; }
+</style>

@@ -1,4 +1,6 @@
 GRANT USAGE ON SCHEMA public,psi_archive TO __ROLE__;
+GRANT EXECUTE ON FUNCTION public.prune_command_receipts() TO __ROLE__;
+
 GRANT SELECT ON organization,member,member_role,warehouse,warehouse_grant,sku,lot,stock_control,
     stock_balance,stock_doc,stock_doc_line,stock_entry,reservation,sales_order,sales_order_line,
     transfer_line,transfer_leg,reversal_source,reversal_request,trade_posting,trade_line,outbox,

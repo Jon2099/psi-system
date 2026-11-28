@@ -240,6 +240,7 @@ pub fn access(actor: &Actor) -> Value {
         capabilities.extend([
             "instruction.approve",
             "instruction.reject",
+            "instruction.confirm",
             "settlement.review",
             "payee.verify",
             "opening.approve",
@@ -283,7 +284,16 @@ pub async fn target_ref(conn: &mut PgConnection, actor: &Actor, target: Uuid) ->
     .bind(actor.org)
     .bind(actor.id)
     .bind(target)
-    .execute(conn)
+    .execute(&mut *conn)
+    .await?;
+    audit(
+        conn,
+        actor.org,
+        Some(actor.id),
+        "member.target_ref",
+        Some(target),
+        json!({}),
+    )
     .await?;
     Ok(json!({"target_ref":format!("finance-server:{id}")}))
 }

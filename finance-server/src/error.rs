@@ -36,10 +36,10 @@ impl Error {
         Self::new(StatusCode::FORBIDDEN, "PERMISSION_DENIED")
     }
     pub fn auth() -> Self {
-        Self::new(StatusCode::UNAUTHORIZED, "INVALID_TOKEN")
+        Self::new(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED")
     }
     pub fn missing() -> Self {
-        Self::new(StatusCode::NOT_FOUND, "NOT_FOUND")
+        Self::new(StatusCode::NOT_FOUND, "RESOURCE_NOT_VISIBLE")
     }
     pub fn unavailable(code: &'static str) -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, code)

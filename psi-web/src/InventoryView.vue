@@ -41,6 +41,19 @@ const movable = (row: Bucket): string => row.frozen ? '盘点冻结' : row.recal
 const names = computed(() => new Map(warehouses.value.map(w => [w.id, w.name])))
 const restrictedRows = computed(() => result.value?.items.filter(row => row.frozen || row.recall_status === 'blocked').length || 0)
 
+const hasActiveFilter = computed(() => !!(warehouse.value || quality.value || sku.value || keyword.value.trim()))
+
+function resetFilters(): void {
+  lookup.abort()
+  warehouse.value = ''
+  quality.value = ''
+  sku.value = ''
+  keyword.value = ''
+  catalogue.value = []
+  lookupError.value = ''
+  void filter()
+}
+
 function syncFilters(): void {
   const url = new URL(location.href)
   for (const [key, value] of Object.entries({ warehouse: warehouse.value, quality: quality.value, sku: sku.value })) {
@@ -225,7 +238,10 @@ onUnmounted(() => {
           本页 {{ result.items.length }} 个库存桶<span v-if="restrictedRows"> · {{ restrictedRows }} 个冻结</span>
         </p>
       </div>
-      <button type="button" :disabled="loading" @click="refreshScope">刷新库存</button>
+      <button type="button" :disabled="loading" @click="refreshScope">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>
+        <span>刷新库存</span>
+      </button>
     </div>
 
     <div class="filters">
@@ -257,6 +273,7 @@ onUnmounted(() => {
           <option v-for="item in catalogue" :key="item.id" :value="item.id">{{ item.name }} · {{ item.code }}</option>
         </select>
       </label>
+      <button v-if="hasActiveFilter" type="button" class="quiet" @click="resetFilters">清空筛选</button>
     </div>
     <p v-if="lookupError" class="subline" role="status">{{ lookupError }}</p>
 
@@ -267,10 +284,10 @@ onUnmounted(() => {
             <th scope="col">商品</th><th scope="col">仓库</th><th scope="col">批次／序列号</th><th scope="col">状态</th>
             <th scope="col" class="number">在库</th><th scope="col" class="number">预留</th><th scope="col" class="number">可配</th>
             <th scope="col">到期日</th><th v-if="access?.field_access.cost" scope="col" class="number">货值</th>
-            <th scope="col"><span class="visually-hidden">操作</span></th>
+            <th scope="col" class="number"><span class="visually-hidden">操作</span></th>
           </tr></thead>
           <tbody>
-            <tr v-for="row in result?.items" :key="row.bucket_id">
+            <tr v-for="row in result?.items" :key="row.bucket_id" :class="{ 'selected-row': selected?.bucket_id === row.bucket_id }">
               <th scope="row">{{ row.sku_name }} <small>{{ row.base_unit }}</small></th>
               <td>{{ names.get(row.warehouse_id) || '仓库' }}</td>
               <td class="code">{{ row.internal_no || row.serial_no || '—' }}</td>
@@ -280,7 +297,7 @@ onUnmounted(() => {
               <td class="number available">{{ quantity(row.available_qty) }}</td>
               <td>{{ row.expires_on || '—' }}</td>
               <td v-if="access?.field_access.cost" class="number">{{ yuan(row.value_minor) }}</td>
-              <td><button v-if="row.lot_id || row.serial_id" type="button" class="text-button" @click="openTrace(row)">追溯</button>
+              <td class="row-actions"><button v-if="row.lot_id || row.serial_id" type="button" class="text-button" @click="openTrace(row)">追溯</button>
                 <button v-if="agentEnabled" type="button" class="text-button" @click="emit('ask', {
                   context: { sku_ids: [row.sku_id], warehouse_ids: [row.warehouse_id],
                     ...(row.lot_id ? { reference: { kind: 'lot', id: row.lot_id } } : {}) }, label: row.sku_name
@@ -308,7 +325,8 @@ onUnmounted(() => {
         <div><h2>追溯明细</h2><p class="subline">{{ selected.sku_name }} · {{ selected.internal_no || selected.serial_no }}</p></div>
         <button type="button" @click="closeTrace">关闭追溯</button>
       </div>
-      <p v-if="tracing || traceError" role="status">{{ tracing ? '正在读取追溯明细…' : traceError }}</p>
+      <p v-if="tracing" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取追溯明细…</p>
+      <p v-else-if="traceError" role="alert" class="notice notice-danger">{{ traceError }}</p>
       <ul v-else-if="evidence?.items.length" class="trace-list">
         <li v-for="entry in evidence.items" :key="`${entry.kind}:${entry.id}`">
           <strong>{{ traceLabels[entry.kind] || entry.kind }}</strong>

@@ -70,7 +70,11 @@ function canLeave(): boolean {
   if (operation.value) return window.confirm('提交结果待确认。离开后请从原采购单核对已生成的收货单。确认离开？')
   return !firstLine.value || window.confirm('本次收货录入尚未保存。确认离开？')
 }
-defineExpose({ canLeave })
+function draftStatus(): 'pending' | 'editing' | undefined {
+  if (operation.value) return 'pending'
+  if (firstLine.value) return 'editing'
+}
+defineExpose({ canLeave, draftStatus })
 
 function beforeUnload(event: BeforeUnloadEvent): void {
   event.preventDefault()
@@ -377,9 +381,16 @@ onUnmounted(() => {
 
 <template>
   <section class="inventory purchasing">
-    <div class="title-row"><h1>采购收货</h1><button type="button" :disabled="loading || locked || !!firstLine" @click="initialize">刷新采购</button></div>
-    <p v-if="listError" role="alert" class="notice">{{ listError }}</p>
-    <p v-else-if="loading && !access" role="status" class="subline">正在读取当前企业权限…</p>
+    <div class="title-row">
+      <h1>采购收货</h1>
+      <button type="button" :disabled="loading || locked || !!firstLine" @click="initialize">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>
+        <span>刷新采购</span>
+      </button>
+    </div>
+    <p v-if="firstLine && !operation" class="subline">录入暂存在当前页面。进销存授权到期后，未保存的内容需要重新录入。</p>
+    <p v-if="listError" role="alert" class="notice notice-danger">{{ listError }}</p>
+    <p v-else-if="loading && !access" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取当前企业权限…</p>
     <p v-else-if="!canRead" role="status" class="subline">当前岗位没有采购单读取权限。</p>
     <template v-else>
       <form class="filters" @submit.prevent="loadList(true)">
@@ -396,12 +407,13 @@ onUnmounted(() => {
       <div class="grid-frame">
         <div class="table-scroll action-grid" role="region" tabindex="0" aria-label="采购单列表，可横向滚动">
           <table>
-            <thead><tr><th scope="col">采购单号</th><th scope="col">订单状态</th><th scope="col">履约进度</th><th scope="col">操作</th></tr></thead>
+            <thead><tr><th scope="col">采购单号</th><th scope="col">订单状态</th><th scope="col">履约进度</th><th scope="col" class="number"><span class="visually-hidden">操作</span></th></tr></thead>
             <tbody>
               <tr v-for="row in list?.items" :key="row.id" :class="{ 'selected-row': row.id === order?.id }">
-                <th scope="row"><span class="code doc-key" :title="row.doc_no">{{ row.doc_no }}</span></th><td>{{ statusText[row.status] || row.status }}</td>
+                <th scope="row"><span class="code doc-key" :title="row.doc_no">{{ row.doc_no }}</span></th>
+                <td><span class="pill" :data-state="row.status">{{ statusText[row.status] || row.status }}</span></td>
                 <td>{{ row.coverage === 'partial' ? '部分采购行可见' : row.source_refs.filter(item => item.kind === 'receipt' && item.posting_id).length + ' 张已过账收货单' }}</td>
-                <td><button type="button" class="text-button" :disabled="sending" @click="selectOrder(row.id)">查看采购单</button></td>
+                <td class="row-actions"><button type="button" class="text-button" :disabled="sending" @click="selectOrder(row.id)">查看采购单</button></td>
               </tr>
             </tbody>
           </table>
@@ -416,32 +428,32 @@ onUnmounted(() => {
       </div>
     </template>
 
-    <p v-if="loadingDetail" role="status">正在读取单据及商品规则…</p>
-    <p v-if="detailError" role="alert" class="notice">{{ detailError }}</p>
+    <p v-if="loadingDetail" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取单据及商品规则…</p>
+    <p v-if="detailError" role="alert" class="notice notice-danger">{{ detailError }}</p>
     <div v-if="order" class="operation-panel">
       <div class="title-row">
         <div>
           <h2>采购单 <span class="code">{{ order.doc_no }}</span></h2>
-          <p class="subline">{{ order.partner_name }} · {{ statusText[order.status] }} · 交货日 {{ order.due_on }}</p>
+          <p class="subline">{{ order.partner_name }} · <span class="pill" :data-state="order.status">{{ statusText[order.status] }}</span> · 交货日 {{ order.due_on }}</p>
           <p v-if="order.coverage === 'partial'" class="subline">仅显示当前有权读取的采购行。</p>
         </div>
         <div class="actions">
           <button v-if="agentEnabled" type="button" @click="emit('ask', {
             context: { reference: { kind: 'purchase_order', id: order.id } }, label: '采购单 ' + order.doc_no,
           }, $event.currentTarget as HTMLButtonElement)">问这张单</button>
-          <button v-if="order.allowed_actions.includes('purchase.confirm')" type="button" :disabled="locked"
+          <button v-if="order.allowed_actions.includes('purchase.confirm')" type="button" class="primary" :disabled="locked"
           @click="makeCommand('confirm', 'purchase-orders/' + order.id + '/confirm', { expected_version: order.version })">确认采购单</button>
         </div>
       </div>
       <div class="table-scroll action-grid" role="region" tabindex="0" aria-label="采购明细，可横向滚动">
         <table>
-          <thead><tr><th scope="col">商品</th><th scope="col">收货仓库</th><th scope="col" class="number">订购</th><th scope="col" class="number">已收</th><th scope="col" class="number">待收</th><th scope="col">操作</th></tr></thead>
+          <thead><tr><th scope="col">商品</th><th scope="col">收货仓库</th><th scope="col" class="number">订购</th><th scope="col" class="number">已收</th><th scope="col" class="number">待收</th><th scope="col" class="number"><span class="visually-hidden">操作</span></th></tr></thead>
           <tbody>
             <tr v-for="line in order.lines" :key="line.line_id">
               <th scope="row">{{ line.sku_description }}</th><td>{{ warehouses.get(line.warehouse_id)?.name || '仓库' }}</td>
               <td class="number">{{ quantity(line.ordered) }}</td><td class="number">{{ quantity(line.received) }}</td>
-              <td class="number">{{ quantity(unscaled(remaining(line))) }}</td>
-              <td><button v-if="canCreate && remaining(line) > 0n && warehouses.get(line.warehouse_id)?.enabled"
+              <td class="number" :class="{ available: remaining(line) > 0n }">{{ quantity(unscaled(remaining(line))) }}</td>
+              <td class="row-actions"><button v-if="canCreate && remaining(line) > 0n && warehouses.get(line.warehouse_id)?.enabled"
                 type="button" class="text-button" :disabled="locked || loadingDetail || !!firstLine" @click="startDraft(line.line_id)">登记收货</button></td>
             </tr>
           </tbody>
@@ -450,6 +462,7 @@ onUnmounted(() => {
       <div v-if="order.source_refs.some(item => item.kind === 'receipt')" class="source-list">
         <h3>关联收货单</h3>
         <button v-for="ref in order.source_refs.filter(item => item.kind === 'receipt')" :key="ref.id" type="button"
+          :aria-current="receipt?.id === ref.id ? 'true' : undefined"
           :disabled="sending" @click="showReceipt(ref.id)">
           {{ ref.posting_id ? '查看已过账收货' : '打开收货草稿' }} · <span class="code">{{ ref.id.slice(-8) }}</span>
         </button>
@@ -460,7 +473,7 @@ onUnmounted(() => {
     <div v-if="receipt" class="operation-panel">
       <div class="title-row">
         <div><h2>收货单 <span class="code">{{ receipt.doc_no }}</span></h2>
-          <p class="subline">仓储{{ statusText[receipt.status] }}<template v-if="receipt.finance_status"> · 财务{{ financeText[receipt.finance_status] || receipt.finance_status }}</template></p>
+          <p class="subline">仓储 <span class="pill" :data-state="receipt.status">{{ statusText[receipt.status] }}</span><template v-if="receipt.finance_status"> · 财务 {{ financeText[receipt.finance_status] || receipt.finance_status }}</template></p>
         </div>
         <button type="button" :disabled="sending" @click="refreshReceipt">刷新收货状态</button>
       </div>
@@ -470,8 +483,8 @@ onUnmounted(() => {
           <thead><tr><th scope="col">商品</th><th scope="col">仓库</th><th scope="col">批次／序列号</th><th scope="col" class="number">实收基本量</th><th scope="col">入库质态</th></tr></thead>
           <tbody><tr v-for="line in receipt.lines" :key="line.line_id">
             <th scope="row">{{ line.sku_description }}</th><td>{{ warehouses.get(line.warehouse_id)?.name || '仓库' }}</td>
-            <td>{{ line.internal_no || line.serial_no || '–' }}</td><td class="number">{{ quantity(line.base_qty) }}</td>
-            <td>{{ line.target_quality ? qualityText[line.target_quality] : '–' }}<template v-if="line.quality_reason && reasons[line.quality_reason]"> · {{ reasons[line.quality_reason] }}</template></td>
+            <td class="code">{{ line.internal_no || line.serial_no || '–' }}</td><td class="number">{{ quantity(line.base_qty) }}</td>
+            <td><span v-if="line.target_quality" class="pill" :data-state="line.target_quality">{{ qualityText[line.target_quality] }}</span><template v-else>–</template><template v-if="line.quality_reason && reasons[line.quality_reason]"> · {{ reasons[line.quality_reason] }}</template></td>
           </tr></tbody>
         </table>
       </div>
@@ -479,7 +492,7 @@ onUnmounted(() => {
         <button type="button" class="primary" :disabled="locked" @click="makeCommand('post', 'receipts/' + receipt.id + '/post', { expected_version: receipt.version })">收货过账</button>
       </div>
     </div>
-    <div v-if="sending || information || submissionError" class="outcome" role="status">
+    <div v-if="sending || information || submissionError" class="outcome" :class="{ 'outcome-error': !!submissionError, 'outcome-ok': !sending && !submissionError && !!information }" role="status">
       <p>{{ sending ? '正在提交单据…' : submissionError || information }}</p>
       <button v-if="operation && !sending" type="button" @click="send(true)">用原参数重试</button>
     </div>

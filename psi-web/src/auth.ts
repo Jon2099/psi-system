@@ -6,6 +6,9 @@ import { isWorkbenchPath } from './navigation'
 import type { AgentCredential } from './agent-api'
 import { AgentKey, AgentKeyUnavailable, authorizationLifetime } from './agent-keys'
 import { ApiError } from './api'
+import { enableBusinessRefresh } from './business-refresh'
+
+export class AuthorizationWindowError extends Error {}
 
 interface Authorization {
   domain: Domain | 'agent'
@@ -81,7 +84,10 @@ async function authorizationUrl(flow: Authorization, silent: boolean): Promise<U
   const url = new URL(server.authorization_endpoint!)
   const scopes = ['openid']
   if (flow.domain === 'agent') scopes.push(...agentScopes.split(/\s+/).filter(Boolean))
-  else if (server.scopes_supported?.includes(loginNameScope)) scopes.push(loginNameScope)
+  else {
+    if (server.scopes_supported?.includes(loginNameScope)) scopes.push(loginNameScope)
+    if (import.meta.env.VITE_BUSINESS_REFRESH !== 'false' && server.scopes_supported?.includes('offline_access')) scopes.push('offline_access')
+  }
   url.search = new URLSearchParams({
     client_id: client.client_id,
     response_type: 'code',
@@ -133,20 +139,37 @@ async function exchange(flow: Authorization, url: URL): Promise<Credential> {
   if (!identity || typeof identity.sid !== 'string' || result.token_type.toLowerCase() !== 'bearer') {
     throw new Error('登录凭据不符合工作台要求')
   }
-  const access = await oauth.validateJwtAccessToken(server, new Request(location.origin, {
-    headers: { Authorization: `Bearer ${result.access_token}` },
-  }), audiences[domain], { signal: AbortSignal.timeout(12_000) })
-  if (access.sub !== identity.sub || access.sid !== identity.sid || access.client_id !== oidcClientId) {
-    throw new Error('身份与业务授权不一致')
-  }
-  const reported = typeof result.expires_in === 'number' ? Date.now() + result.expires_in * 1000 : Infinity
-  const expiresAt = Math.min(access.exp * 1000, reported)
-  if (expiresAt <= Date.now()) {
-    throw new Error('登录凭据已过期')
-  }
+  const { sub: subject, sid: sessionId } = identity
   const loginName = typeof identity.preferred_username === 'string' ? identity.preferred_username.trim() : undefined
+  async function validate(tokens: oauth.TokenEndpointResponse, signal: AbortSignal) {
+    if (tokens.token_type.toLowerCase() !== 'bearer') throw new Error('业务授权类型不一致')
+    const access = await oauth.validateJwtAccessToken(server, new Request(location.origin, {
+      headers: { Authorization: `Bearer ${tokens.access_token}` },
+    }), audiences[domain], { signal })
+    if (access.sub !== subject || access.sid !== sessionId || access.client_id !== oidcClientId
+      || typeof access.grant_id !== 'string' || !access.grant_id) {
+      throw new Error('身份与业务授权不一致')
+    }
+    const reported = typeof tokens.expires_in === 'number' ? Date.now() + tokens.expires_in * 1000 : Infinity
+    const expiresAt = Math.min(access.exp * 1000, reported)
+    if (expiresAt <= Date.now()) throw new Error('登录凭据已过期')
+    return { expiresAt, grantId: access.grant_id }
+  }
+
+  const initial = await validate(result, AbortSignal.timeout(12_000))
   checkLoginGeneration(flow)
-  return { accessToken: result.access_token, subject: identity.sub, sessionId: identity.sid, expiresAt, loginName: loginName || undefined }
+  return enableBusinessRefresh({
+    accessToken: result.access_token, subject, sessionId,
+    expiresAt: initial.expiresAt, loginName: loginName || undefined,
+  }, result.refresh_token, async (token, signal) => {
+    checkLoginGeneration(flow)
+    const response = await oauth.refreshTokenGrantRequest(server, client, oauth.None(), token, { signal })
+    const next = await oauth.processRefreshTokenResponse(server, client, response)
+    const renewed = await validate(next, signal)
+    if (renewed.grantId !== initial.grantId) throw new Error('业务授权已切换')
+    checkLoginGeneration(flow)
+    return { accessToken: next.access_token, expiresAt: renewed.expiresAt, refreshToken: next.refresh_token }
+  })
 }
 
 export async function handleCallback(): Promise<{ domain: Domain, credential: Credential } | null> {
@@ -194,7 +217,7 @@ async function popupAuthorization<T>(
   prepare?: () => Promise<void>,
 ): Promise<T> {
   const popup = window.open('about:blank', '', 'popup,width=540,height=700')
-  if (!popup) throw new Error('请允许工作台打开账号授权窗口')
+  if (!popup) throw new AuthorizationWindowError('请允许工作台打开账号授权窗口')
   const controller = new AbortController()
   try {
     await prepare?.()
@@ -203,7 +226,7 @@ async function popupAuthorization<T>(
     const callback = new Promise<URL>((resolve, reject) => {
       const expire = window.setInterval(() => {
         if (popup.closed || Date.now() - flow.createdAt > authorizationLifetime) {
-          reject(new Error('账号授权窗口已关闭或过期'))
+          reject(new AuthorizationWindowError('账号授权窗口已关闭或过期'))
         }
       }, 500)
       controller.signal.addEventListener('abort', () => clearInterval(expire), { once: true })
@@ -288,7 +311,7 @@ async function redeemAgent(
   })
   const identity = oauth.getValidatedIdTokenClaims(result)
   if (!identity || identity.sub !== expected.subject || identity.sid !== expected.sessionId) {
-    throw new Error('账号中心会话已切换，请重新登录。')
+    throw new AuthorizationWindowError('账号中心会话已切换，请重新登录。')
   }
   const { subject, sessionId, loginName } = expected
   async function validate(tokens: oauth.TokenEndpointResponse) {

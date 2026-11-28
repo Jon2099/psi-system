@@ -4,7 +4,7 @@ use crate::{
     stock::lock_scope,
     trade::Trade,
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -43,7 +43,6 @@ struct Head {
     version: i64,
     doc_no: String,
     partner_id: Uuid,
-    business_date: NaiveDate,
     occurred_at: Option<DateTime<Utc>>,
 }
 
@@ -197,9 +196,6 @@ impl Shipment<'_> {
         sqlx::query("INSERT INTO trade_line(org_id,doc_line_id,posting_id,doc_id,sales_line_id,base_qty,net_price_per_base,amount_minor,cost_minor)
             SELECT $1,$2,$3,$4,id,$6::text::qty,net_price_per_base,$7,$8 FROM sales_order_line WHERE org_id=$1 AND id=$5").bind(self.org)
             .bind(l.id).bind(self.trade.id).bind(self.trade.doc).bind(s.sales_line_id).bind(qty).bind(amount).bind(cost).execute(&mut *db).await?;
-        sqlx::query("INSERT INTO report_dirty(org_id,business_date,warehouse_id,sku_id,lot_id,quality) VALUES($1,$2,$3,$4,$5,'qualified')
-            ON CONFLICT(org_id,warehouse_id,sku_id,lot_id,quality,business_date) DO UPDATE SET version=report_dirty.version+1,marked_at=excluded.marked_at")
-            .bind(self.org).bind(self.head.business_date).bind(s.warehouse_id).bind(s.sku_id).bind(s.lot_id).execute(db).await?;
         Ok(
             json!({"line_id":l.id,"order_line_id":s.sales_line_id,"amount_minor":amount.to_string(),"cost_minor":cost.to_string()}),
         )
@@ -222,7 +218,7 @@ pub(crate) async fn post_in(
         return Err(Error::Invalid);
     }
     let member = cmd.require_role(db, "warehouse_operator").await?;
-    let head:Head=sqlx::query_as("SELECT status,version,doc_no,partner_id,business_date,occurred_at FROM stock_doc WHERE org_id=$1 AND id=$2 AND kind='shipment' FOR UPDATE")
+    let head:Head=sqlx::query_as("SELECT status,version,doc_no,partner_id,occurred_at FROM stock_doc WHERE org_id=$1 AND id=$2 AND kind='shipment' FOR UPDATE")
         .bind(cmd.org).bind(doc).fetch_optional(&mut *db).await?.ok_or(Error::Hidden)?;
     let draft:Vec<Draft>=sqlx::query_as("SELECT l.id,l.warehouse_id,l.sku_id,l.lot_id,ss.reservation_id,l.unit_code,l.unit_qty::text FROM stock_doc_line l
         JOIN shipment_source ss ON (ss.org_id,ss.doc_line_id)=(l.org_id,l.id) WHERE l.org_id=$1 AND l.doc_id=$2 ORDER BY l.line_no FOR UPDATE OF l,ss")

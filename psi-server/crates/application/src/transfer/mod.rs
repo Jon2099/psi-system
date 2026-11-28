@@ -78,11 +78,7 @@ impl Posting {
         .bind(self.doc)
         .execute(&mut *db)
         .await?;
-        sqlx::query("UPDATE posting SET sealed_at=clock_timestamp() WHERE org_id=$1 AND id=$2")
-            .bind(self.org)
-            .bind(self.id)
-            .execute(db)
-            .await?;
+        crate::stock::seal_posting(db, self.org, self.id).await?;
         Ok(())
     }
 }

@@ -140,7 +140,7 @@ class Simulation:
 
 
 def verify(s, rng):
-    assert s.request("/me/access", actor=None, expected=401)["code"] == "INVALID_TOKEN"
+    assert s.request("/me/access", actor=None, expected=401)["code"] == "UNAUTHENTICATED"
     assert s.request("/me/access")["org_id"] == s.org
     assert s.request("/me/organizations")["items"][0]["org_id"] == s.org
     operator = s.credentials["actors"]["operator"]["member_id"]

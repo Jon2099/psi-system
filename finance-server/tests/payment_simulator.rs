@@ -146,11 +146,11 @@ async fn simulator_rejects_invalid_commands_and_modes() {
     tx.rollback().await.unwrap();
     assert_eq!(count(&db, org).await, 0);
 
+    let mut tx = db.begin().await.unwrap();
     sqlx::query("UPDATE finance_installation SET mode='standard'")
-        .execute(&db)
+        .execute(&mut *tx)
         .await
         .unwrap();
-    let mut tx = db.begin().await.unwrap();
     assert!(matches!(
         submit(
             &mut tx,
@@ -161,8 +161,4 @@ async fn simulator_rejects_invalid_commands_and_modes() {
         Error::Disabled
     ));
     tx.rollback().await.unwrap();
-    sqlx::query("UPDATE finance_installation SET mode='simulation'")
-        .execute(&db)
-        .await
-        .unwrap();
 }

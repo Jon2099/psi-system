@@ -6,21 +6,21 @@ use uuid::Uuid;
 
 pub async fn run(db: &PgPool, repeat: bool) -> Result<()> {
     if !repeat {
-        clean_tickets(db).await?;
+        clean_transient(db).await?;
         return maintain(db).await;
     }
     let shutdown = shutdown();
     tokio::pin!(shutdown);
     let mut hourly = tokio::time::interval(Duration::from_secs(3600));
-    let mut tickets = tokio::time::interval(Duration::from_secs(60));
+    let mut transient = tokio::time::interval(Duration::from_secs(60));
     hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tickets.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    transient.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        // Both jobs use the same single-connection maintenance pool, serially.
+        // Maintenance jobs use the same single-connection pool, serially.
         let result = tokio::select! {
             _ = &mut shutdown => return Ok(()),
             _ = hourly.tick() => maintain(db).await,
-            _ = tickets.tick() => clean_tickets(db).await,
+            _ = transient.tick() => clean_transient(db).await,
         };
         if let Err(error) = result {
             tracing::warn!(state=?error.downcast_ref::<sqlx::Error>().and_then(|e|e.as_database_error())
@@ -91,6 +91,26 @@ async fn clean_tickets(db: &PgPool) -> Result<()> {
     Ok(())
 }
 
+async fn clean_transient(db: &PgPool) -> Result<()> {
+    let interactions = sqlx::query(
+        "delete from oidc_browser_interaction where interaction_digest in (
+            select interaction_digest from oidc_browser_interaction
+            where expires_at<statement_timestamp()-interval '1 day'
+            order by expires_at limit 1000 for update skip locked)",
+    )
+    .execute(db)
+    .await;
+    let tickets = clean_tickets(db).await;
+    let interactions = interactions?.rows_affected();
+    if interactions == 1000 {
+        tracing::warn!(
+            interactions,
+            "expired browser interaction cleanup reached its batch limit"
+        );
+    }
+    tickets
+}
+
 async fn maintain(db: &PgPool) -> Result<()> {
     sqlx::query("select prepare_audit_partitions()")
         .execute(db)
@@ -120,9 +140,6 @@ async fn maintain(db: &PgPool) -> Result<()> {
             and t0.expires_at<clock_timestamp()-interval '90 days'
             and not exists (select 1 from account_ticket_delivery d where d.ticket_digest=t0.token_digest)
             order by t0.expires_at,t0.token_digest limit 250 for update of t0 skip locked)",
-        "delete from oidc_browser_interaction where interaction_digest in (
-            select interaction_digest from oidc_browser_interaction where expires_at<clock_timestamp()-interval '1 day'
-            order by expires_at,interaction_digest limit 250)",
         "delete from login_rate_window where (window_started_at,dimension,key_digest) in (
             select window_started_at,dimension,key_digest from login_rate_window
             where window_started_at<clock_timestamp()-interval '2 days'

@@ -44,10 +44,9 @@ struct Head {
     version: i64,
     created_by: Uuid,
     last_edited_by: Option<Uuid>,
-    business_date: NaiveDate,
 }
 async fn head(db: &mut PgConnection, org: Uuid, doc: Uuid) -> Result<Head> {
-    sqlx::query_as("SELECT status,version,created_by,last_edited_by,business_date FROM stock_doc WHERE org_id=$1 AND id=$2 AND kind='loss' FOR UPDATE")
+    sqlx::query_as("SELECT status,version,created_by,last_edited_by FROM stock_doc WHERE org_id=$1 AND id=$2 AND kind='loss' FOR UPDATE")
         .bind(org).bind(doc).fetch_optional(db).await?.ok_or(Error::Hidden)
 }
 async fn warehouses(db: &mut PgConnection, org: Uuid, doc: Uuid) -> Result<Vec<Uuid>> {

@@ -69,6 +69,10 @@ pub async fn run(db: &mut PgConnection, path: &str) -> Result<Value> {
     .await?
     {
         ensure!(original == hash, "idempotency conflict");
+        ensure!(
+            reply["code"] != "COMMAND_RECEIPT_EXPIRED",
+            "command receipt expired"
+        );
         tx.commit().await?;
         return Ok(reply);
     }

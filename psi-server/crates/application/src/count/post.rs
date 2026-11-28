@@ -95,15 +95,7 @@ pub(super) async fn apply(
             VALUES($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,CASE WHEN $11 THEN $12::text::qty ELSE -($12::text::qty) END,$13,$14)")
             .bind(org).bind(Uuid::now_v7()).bind(posting).bind(doc).bind(line).bind(r.bucket_id).bind(r.warehouse_id).bind(&r.quality)
             .bind(r.sku_id).bind(r.lot_id).bind(r.gain).bind(r.qty).bind(value).bind(time).execute(&mut *db).await?;
-        sqlx::query("INSERT INTO report_dirty(org_id,business_date,warehouse_id,sku_id,lot_id,quality)
-            SELECT org_id,business_date,$3,$4,$5,$6 FROM stock_doc WHERE org_id=$1 AND id=$2
-            ON CONFLICT(org_id,warehouse_id,sku_id,lot_id,quality,business_date) DO UPDATE SET version=report_dirty.version+1,marked_at=excluded.marked_at")
-            .bind(org).bind(doc).bind(r.warehouse_id).bind(r.sku_id).bind(r.lot_id).bind(r.quality).execute(&mut *db).await?;
     }
-    sqlx::query("UPDATE posting SET sealed_at=clock_timestamp() WHERE org_id=$1 AND id=$2")
-        .bind(org)
-        .bind(posting)
-        .execute(db)
-        .await?;
+    crate::stock::seal_posting(db, org, posting).await?;
     Ok(posting)
 }

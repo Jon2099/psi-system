@@ -167,7 +167,13 @@ async fn previous(db: &mut PgConnection, org: Uuid, digest: &[u8]) -> Result<Opt
         WHERE org_id=$1 AND actor_ref='bootstrap' AND command_type='member.bootstrap' AND idem_key='first-admin'")
         .bind(org).fetch_optional(db).await?;
     match stored {
-        Some((original, reply)) if original == digest => Ok(Some(reply)),
+        Some((original, reply)) if original == digest => {
+            ensure!(
+                reply["code"] != "COMMAND_RECEIPT_EXPIRED",
+                "bootstrap receipt expired"
+            );
+            Ok(Some(reply))
+        }
         Some(_) => bail!("organization already initialized with different inputs"),
         None => Ok(None),
     }

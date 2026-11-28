@@ -62,6 +62,9 @@ pub(super) async fn apply(
         if stored != hash.as_slice() {
             return Err(Status::already_exists("REPLAY_KEY_CONFLICT"));
         }
+        if receipt["code"] == "COMMAND_RECEIPT_EXPIRED" {
+            return Err(Status::failed_precondition("COMMAND_RECEIPT_EXPIRED"));
+        }
         let reply = serde_json::from_value(receipt)
             .map_err(|_| Status::internal("INVALID_STORED_RECEIPT"))?;
         tx.commit().await.map_err(database_error)?;

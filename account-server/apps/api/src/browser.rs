@@ -120,10 +120,46 @@ pub fn same_origin(app: &App, headers: &HeaderMap) -> Reply<()> {
     Ok(())
 }
 
+pub(crate) const PAGE_CSS: &str = "\
+:root{color-scheme:light;--ink:#152120;--ink-soft:#263a35;--quiet:#51605e;--rule:#e1eae6;--control:#bfd0ca;--surface:#fff;--surface-subtle:#f6f9f8;--accent:#176d64;--accent-hover:#125851;--accent-soft:#e3f0ec;--danger-bg:#fff0ee;--danger-ink:#922e2a;--danger-border:#f2cac6;--shadow:0 1px 2px rgba(21,33,32,.04),0 12px 32px -12px rgba(21,33,32,.11)}\
+*{box-sizing:border-box}\
+body{margin:0;min-height:100dvh;min-width:320px;display:grid;place-items:center;padding:20px 16px;font-family:\"IBM Plex Sans\",\"PingFang SC\",\"Hiragino Sans GB\",\"Microsoft YaHei\",system-ui,sans-serif;font-size:14px;line-height:1.5;color:var(--ink);background:radial-gradient(circle at 20% 15%,rgba(23,109,100,.09),transparent 45%),radial-gradient(circle at 82% 78%,rgba(23,109,100,.06),transparent 50%),#edf3f1;-webkit-font-smoothing:antialiased}\
+main{width:100%;max-width:420px;padding:28px 28px 30px;background:var(--surface);border:1px solid var(--rule);border-radius:16px;box-shadow:var(--shadow)}\
+.brand{display:inline-flex;align-items:center;gap:9px;margin-bottom:18px;font-size:13px;font-weight:600;color:var(--quiet);letter-spacing:.01em}\
+.mark{position:relative;width:16px;height:16px;border:2px solid var(--accent);border-radius:4px;background:rgba(23,109,100,.08);flex-shrink:0}\
+.mark::after{position:absolute;content:\"\";inset:3px 0 auto;height:2px;background:var(--accent)}\
+h1{margin:0 0 8px;font-size:22px;font-weight:600;line-height:1.35;letter-spacing:-.01em}\
+p{margin:0;line-height:1.6}\
+.desc{color:var(--quiet);margin-bottom:4px}\
+.desc+.btn{margin-top:16px}\
+form{display:grid;gap:16px;margin-top:18px}\
+.field{display:grid;gap:6px}\
+label{font-size:13px;font-weight:500;color:var(--ink-soft)}\
+input,button,.btn{font:inherit;min-height:44px;border-radius:8px;transition:background-color 150ms ease,border-color 150ms ease,box-shadow 150ms ease,transform 120ms ease}\
+input{width:100%;padding:0 12px;border:1px solid var(--control);background:var(--surface);color:var(--ink)}\
+input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(23,109,100,.14)}\
+button,.btn{display:inline-flex;align-items:center;justify-content:center;padding:0 16px;border:1px solid var(--control);background:var(--surface);color:var(--ink);font-weight:500;text-decoration:none;cursor:pointer}\
+button:hover,.btn:hover{background:var(--surface-subtle)}\
+button:active,.btn:active{transform:scale(.985)}\
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}\
+.primary{color:#fff;border-color:var(--accent);background:var(--accent)}\
+.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}\
+.submit-btn{width:100%;margin-top:4px}\
+.btn-group{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:4px}\
+.alert{padding:10px 12px;border-radius:8px;background:var(--danger-bg);border:1px solid var(--danger-border);color:var(--danger-ink);font-size:13px}\
+.summary{display:grid;gap:10px;padding:14px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--rule);font-size:13px}\
+.summary p{color:var(--ink-soft);overflow-wrap:anywhere}\
+.code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--ink)}\
+.scopes{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}\
+.scope{display:inline-block;padding:2px 8px;border-radius:5px;background:var(--surface);border:1px solid var(--rule);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--ink-soft)}\
+@media (max-width:460px){main{padding:22px 18px 24px}.btn-group{grid-template-columns:1fr}}\
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}";
+
 fn html(status: StatusCode, title: &str, contents: &str) -> Response {
     (status, Html(format!("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
-        <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title></head>\
-        <body><main><h1>{title}</h1>{contents}</main></body></html>"))).into_response()
+        <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title>\
+        <style>{PAGE_CSS}</style></head>\
+        <body><main><div class=\"brand\" aria-hidden=\"true\"><span class=\"mark\"></span><span>PSI 账号中心</span></div><h1>{title}</h1>{contents}</main></body></html>"))).into_response()
 }
 
 fn escaped(input: &str) -> String {
@@ -209,9 +245,11 @@ fn form_html(
     response
 }
 
-const LOGIN_INPUTS: &str = "<p><label>登录名 <input name=\"login_name\" maxlength=\"128\" autocomplete=\"username\" required></label></p>\
-    <p><label>口令 <input type=\"password\" name=\"password\" maxlength=\"128\" autocomplete=\"current-password\" required></label></p>\
-    <button type=\"submit\">登录</button>";
+const LOGIN_INPUTS: &str = "<div class=\"field\"><label for=\"login_name\">登录名</label>\
+    <input id=\"login_name\" name=\"login_name\" maxlength=\"128\" autocomplete=\"username\" placeholder=\"请输入登录名\" autofocus required></div>\
+    <div class=\"field\"><label for=\"password\">口令</label>\
+    <input id=\"password\" type=\"password\" name=\"password\" maxlength=\"128\" autocomplete=\"current-password\" placeholder=\"请输入口令\" required></div>\
+    <button type=\"submit\" class=\"primary submit-btn\">登录</button>";
 
 #[derive(FromRow)]
 struct Interaction {
@@ -352,6 +390,12 @@ fn known_scopes(input: &str, audience: &str) -> Option<Vec<String>> {
 
 #[cfg(test)]
 #[test]
+fn page_css_is_safe_for_inline_csp_hash() {
+    assert!(!PAGE_CSS.to_ascii_lowercase().contains("</style"));
+}
+
+#[cfg(test)]
+#[test]
 fn login_name_scope_is_limited_to_business_sign_in() {
     let request = format!("openid {LOGIN_NAME_SCOPE}");
     for audience in ["psi-api", "finance-api"] {
@@ -415,7 +459,7 @@ async fn consent_page(
         .await?;
     let org = request
         .org_id
-        .map(|org| format!("<p>企业：{org}</p>"))
+        .map(|org| format!("<p>企业标识：<span class=\"code\">{org}</span></p>"))
         .unwrap_or_default();
     let refresh = if request.scopes.iter().any(|s| s == "offline_access") {
         "，并在会话有效期内续期"
@@ -427,12 +471,18 @@ async fn consent_page(
     } else {
         ""
     };
+    let scopes = request
+        .scopes
+        .iter()
+        .map(|s| format!("<span class=\"scope\">{}</span>", escaped(s)))
+        .collect::<String>();
     let content = format!(
-        "<p>允许 {} 访问 {}{refresh}。</p>{org}{identity}<p>权限范围：{}</p>\
-        <button name=\"decision\" value=\"allow\">同意</button> <button name=\"decision\" value=\"deny\">拒绝</button>",
+        "<p class=\"desc\">允许 <strong>{}</strong> 访问 <span class=\"code\">{}</span>{refresh}。</p>\
+        <div class=\"summary\">{org}{identity}<div><span>权限范围</span><div class=\"scopes\">{scopes}</div></div></div>\
+        <div class=\"btn-group\"><button type=\"submit\" name=\"decision\" value=\"allow\" class=\"primary\">同意</button>\
+        <button type=\"submit\" name=\"decision\" value=\"deny\">拒绝</button></div>",
         escaped(client_name),
         escaped(&request.audience),
-        escaped(&request.scopes.join(" "))
     );
     Ok(binding.form("确认授权", "/session/authorize", &content))
 }
@@ -488,6 +538,16 @@ pub async fn authorize(
     {
         return Err(invalid());
     }
+    let _permit = app
+        .authorize_limit
+        .acquire(trusted_source(&app, &headers))
+        .map_err(|seconds| {
+            Failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error":"rate_limit_exceeded"}),
+                Some(seconds),
+            )
+        })?;
     let mut tx = app.db.begin().await?;
     let client = client::lookup(&mut tx, &query.client_id, Lock::Share)
         .await?
@@ -686,7 +746,7 @@ pub async fn login(
         let mut audit = Audit::new("login", None, None);
         audit.outcome = "failure";
         audit.insert(&mut db).await?;
-        let content = format!("<p role=\"alert\">登录名或口令有误。</p>{LOGIN_INPUTS}");
+        let content = format!("<p role=\"alert\" class=\"alert\">登录名或口令有误。</p>{LOGIN_INPUTS}");
         return Ok(form_html(
             StatusCode::UNAUTHORIZED,
             "登录账号中心",
@@ -811,7 +871,7 @@ pub async fn consent(
     complete_form_navigation(&headers, response)
 }
 
-pub async fn charge_rate(app: &App, headers: &HeaderMap, login: &str) -> Reply<()> {
+pub(crate) fn trusted_source(app: &App, headers: &HeaderMap) -> Option<String> {
     let trusted_proxy = headers
         .get("x-psi-proxy-token")
         .and_then(|value| value.to_str().ok())
@@ -819,24 +879,28 @@ pub async fn charge_rate(app: &App, headers: &HeaderMap, login: &str) -> Reply<(
             account_identity::constant_eq(value.as_bytes(), app.proxy_token.as_bytes())
         });
     if !trusted_proxy {
-        tracing::warn!("untrusted login source");
-        return Err(Failure::unavailable());
+        return None;
     }
     let source: IpAddr = headers
-        .get("x-psi-client-ip")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(|| {
-            tracing::warn!("missing or invalid trusted client IP");
-            Failure::unavailable()
-        })?;
-    let source = match source {
+        .get("x-psi-client-ip")?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    Some(match source {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
             || std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64)).to_string(),
             |mapped| mapped.to_string(),
         ),
-    };
+    })
+}
+
+pub async fn charge_rate(app: &App, headers: &HeaderMap, login: &str) -> Reply<()> {
+    let source = trusted_source(app, headers).ok_or_else(|| {
+        tracing::warn!("missing or invalid trusted login source");
+        Failure::unavailable()
+    })?;
     let runtime = app.runtime.get();
     let mut tx = app.login_db.begin().await?;
     sqlx::query("select set_config('lock_timeout',$1,true)")
@@ -935,7 +999,7 @@ async fn logout_start(app: &App, headers: &HeaderMap, query: LogoutQuery, post: 
             return Ok(html(
                 StatusCode::OK,
                 "请在账号中心确认退出",
-                "<p><a href=\"/oauth/logout\">打开退出页面</a></p>",
+                "<p class=\"desc\">点击下方按钮前往账号中心完成退出。</p><a class=\"btn primary submit-btn\" href=\"/oauth/logout\">打开退出页面</a>",
             ));
         }
         return Ok(logout_result());
@@ -965,7 +1029,7 @@ async fn logout_start(app: &App, headers: &HeaderMap, query: LogoutQuery, post: 
     Ok(binding.form(
         "退出账号中心",
         "/session/logout",
-        "<p>退出将结束此浏览器中的统一登录。</p><button type=\"submit\">确认退出</button>",
+        "<p class=\"desc\">退出将结束此浏览器中的统一登录。</p><button type=\"submit\" class=\"primary submit-btn\">确认退出</button>",
     ))
 }
 
@@ -973,7 +1037,7 @@ fn logout_result() -> Response {
     html(
         StatusCode::OK,
         "已退出",
-        "<p>此浏览器的账号中心会话已结束。</p>",
+        "<p class=\"desc\">此浏览器的账号中心会话已结束。</p>",
     )
 }
 

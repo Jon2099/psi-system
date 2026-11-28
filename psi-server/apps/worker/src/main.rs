@@ -226,6 +226,13 @@ async fn main() -> Result<()> {
             &clock,
             expire_export
         ),
+        run_job(
+            "command_receipt_retention",
+            shutdown.clone(),
+            Duration::from_secs(60),
+            &clock,
+            || psi_jobs::prune_command_receipts(&db)
+        ),
         run_job("report_expiry", shutdown, maintenance, &clock, || {
             psi_jobs::expire_report(&db)
         })

@@ -36,12 +36,5 @@ WITH source AS (
     FROM line l CROSS JOIN source s CROSS JOIN LATERAL (VALUES
         ($11::uuid,1,l.source_bucket_id,'pending',-l.base_qty,-s.cost),
         ($12::uuid,2,l.target_bucket_id,$6,l.base_qty,s.cost)) leg(id,n,bucket,quality,qty,cost)
-    RETURNING *
-), dirty AS (
-    INSERT INTO report_dirty(org_id,business_date,warehouse_id,sku_id,lot_id,quality)
-    SELECT e.org_id,d.business_date,e.warehouse_id,e.sku_id,e.lot_id,e.quality
-    FROM legs e JOIN stock_doc d ON (d.org_id,d.id)=(e.org_id,e.doc_id)
-    ON CONFLICT(org_id,warehouse_id,sku_id,lot_id,quality,business_date)
-    DO UPDATE SET version=report_dirty.version+1,marked_at=excluded.marked_at
 )
 SELECT doc_line_id FROM link

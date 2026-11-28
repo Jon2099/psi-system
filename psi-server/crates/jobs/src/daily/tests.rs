@@ -230,6 +230,18 @@ async fn evidence_is_owned_scoped_masked_and_expires_after_cleanup(db: PgPool) -
     sqlx::query("UPDATE report_snapshot SET snapshot_at=now()-interval '16 minutes',expires_at=now()-interval '1 minute'").execute(&db).await?;
     sqlx::query("UPDATE command_result SET response_body=jsonb_set(response_body,'{expires_at}',to_jsonb(now()-interval '1 minute'))").execute(&db).await?;
     assert!(super::super::expire_report(&db).await?);
+    sqlx::query(
+        "UPDATE command_result SET created_at=now()-interval '181 days' WHERE resource_id=$1",
+    )
+    .bind(id)
+    .execute(&db)
+    .await?;
+    assert!(super::super::prune_command_receipts(&db).await?);
+    assert!(!super::super::prune_command_receipts(&db).await?);
+    let (status, pruned): (i32, bool) = sqlx::query_as(
+        "SELECT response_status,receipt_pruned_at IS NOT NULL FROM command_result WHERE resource_id=$1",
+    ).bind(id).fetch_one(&db).await?;
+    assert_eq!((status, pruned), (410, true));
     let left: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM report_snapshot_row)+(SELECT count(*) FROM report_snapshot)",
     )

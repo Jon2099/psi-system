@@ -100,7 +100,7 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<()> {
     }
     let [first, ..] = args.as_slice() else {
         bail!(
-            "usage: account-api bootstrap-admin LOGIN | register-client ID REDIRECT AUDIENCE [LOGOUT] | add-client-audience ID AUDIENCE | erase-login-name SUBJECT"
+            "usage: account-api bootstrap-admin LOGIN | register-client ID REDIRECT AUDIENCE [LOGOUT] [--allow-refresh] | add-client-audience ID AUDIENCE | erase-login-name SUBJECT"
         );
     };
     let url =
@@ -114,10 +114,17 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<()> {
                 .context("administrator bootstrap has already run")?;
             println!("{}", json!({"issuer":issuer,"sub":id}));
         }
-        "register-client" if (3..=4).contains(&args.len()) => {
+        "register-client" if (3..=5).contains(&args.len()) => {
             let id = first;
             let redirect = &args[1];
             let audience = &args[2];
+            let (logout, allow_refresh) = match &args[3..] {
+                [] => (None, false),
+                [flag] if flag == "--allow-refresh" => (None, true),
+                [logout] => (Some(logout), false),
+                [logout, flag] if flag == "--allow-refresh" => (Some(logout), true),
+                _ => bail!("expected [LOGOUT] [--allow-refresh]"),
+            };
             ensure!(
                 client::identifier(id) && !client::reserved_workload(id),
                 "invalid client ID"
@@ -127,13 +134,13 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<()> {
                 "unknown resource audience"
             );
             let mut tx = db.begin().await?;
-            let changed = sqlx::query("insert into oauth_client(client_id,name,kind,allow_refresh) values($1,$1,'public',true)
-                on conflict do nothing").bind(id).execute(&mut *tx).await?;
+            let changed = sqlx::query("insert into oauth_client(client_id,name,kind,allow_refresh) values($1,$1,'public',$2)
+                on conflict do nothing").bind(id).bind(allow_refresh).execute(&mut *tx).await?;
             ensure!(changed.rows_affected() == 1, "client already exists");
             client::set_uris(&mut tx, id, std::slice::from_ref(redirect), false)
                 .await
                 .map_err(operation_error)?;
-            if let Some(logout) = args.get(3) {
+            if let Some(logout) = logout {
                 client::set_uris(&mut tx, id, std::slice::from_ref(logout), true)
                     .await
                     .map_err(operation_error)?;

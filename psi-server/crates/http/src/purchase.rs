@@ -16,7 +16,9 @@ impl From<purchase::Error> for Error {
         match err {
             purchase::Error::ReversalDependency(refs) => Self::ReversalDependency(refs),
             purchase::Error::AlreadyReversed(id) => Self::AlreadyReversed(id),
+            purchase::Error::CommandReceiptExpired => Self::CommandReceiptExpired,
             purchase::Error::ReportExpired => Self::ReportExpired,
+            purchase::Error::ReportRange => Self::ReportRange,
             purchase::Error::RateLimited => Self::RateLimited,
             purchase::Error::RecallIncomplete => Self::RecallIncomplete,
             purchase::Error::RecallEvidenceChanged => Self::RecallEvidenceChanged,

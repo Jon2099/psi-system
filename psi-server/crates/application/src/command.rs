@@ -29,6 +29,8 @@ pub enum Error {
     AlreadyReversed(Option<Uuid>),
     ReversalDependency(Value),
     ReportExpired,
+    CommandReceiptExpired,
+    ReportRange,
     RateLimited,
     RecallIncomplete,
     RecallEvidenceChanged,
@@ -120,6 +122,13 @@ impl Command<'_> {
         if stored != hash {
             return Err(Error::Conflict);
         }
+        if reply["code"] == "COMMAND_RECEIPT_EXPIRED" {
+            return Err(if matches!(action, "report.inventory" | "report.sales") {
+                Error::ReportExpired
+            } else {
+                Error::CommandReceiptExpired
+            });
+        }
         Ok(Some(reply))
     }
     pub(crate) async fn save_response(
@@ -157,6 +166,97 @@ impl Command<'_> {
         sqlx::query("INSERT INTO audit_event(org_id,id,actor_ref,actor_issuer,actor_subject,action,resource_type,resource_id,after_summary,request_id,correlation_id,occurred_at)
             VALUES($1,$2,$3,$4,$5,$6,$11,$7,$8,$9,$10,now())").bind(self.org).bind(Uuid::now_v7()).bind(member.to_string())
             .bind(self.issuer).bind(self.subject.to_string()).bind(action).bind(id).bind(body).bind(self.request_id).bind(self.correlation_id).bind(match action.split('.').next() { Some("order") if body["kind"]=="sales_order" => "sales_order", Some("order") => "purchase_order", Some("trade") => "posting",Some("alert")=>"alert",Some("trace_export")=>"trace_export",Some("report")=>"report_snapshot",Some("opening") => "opening_import",Some("unidentified_return") => "unidentified_return",Some("sales" | "reservation") => "sales_order",Some("purchase") => "purchase_order", Some("lot") => "lot", Some("recall") => "recall_case", Some("inspection") => "inspection",Some("sku")=>"sku",Some("partner")=>"partner",Some("warehouse")=>"warehouse", _ => "stock_doc" }).execute(db).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn retention_keeps_the_key_and_rejects_old_command_replays(
+        db: PgPool,
+    ) -> sqlx::Result<()> {
+        let org = Uuid::new_v4();
+        let actor = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        sqlx::query("INSERT INTO organization(id,name) VALUES($1,'fixture')")
+            .bind(org)
+            .execute(&db)
+            .await?;
+        let cmd = Command {
+            org,
+            issuer: "fixture",
+            subject: actor,
+            key: "receipt-key",
+            request_id: "fixture",
+            correlation_id: None,
+        };
+        let mut tx = db.begin().await?;
+        assert!(matches!(
+            cmd.claim(&mut tx, actor, "receipt.post", target, &[1; 32])
+                .await,
+            Ok(None)
+        ));
+        assert!(
+            cmd.save_response(&mut tx, actor, "receipt.post", 200, &json!({"id":target}))
+                .await
+                .is_ok()
+        );
+        sqlx::query(
+            "UPDATE command_result SET created_at=now()-interval '181 days' WHERE org_id=$1",
+        )
+        .bind(org)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("SELECT public.prune_command_receipts()")
+            .execute(&mut *tx)
+            .await?;
+        assert!(matches!(
+            cmd.claim(&mut tx, actor, "receipt.post", target, &[1; 32])
+                .await,
+            Err(Error::CommandReceiptExpired)
+        ));
+        assert!(matches!(
+            cmd.claim(&mut tx, actor, "receipt.post", target, &[2; 32])
+                .await,
+            Err(Error::Conflict)
+        ));
+        tx.rollback().await?;
+        Ok(())
+    }
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn warehouse_grants_can_be_read_and_locked_with_runtime_privileges(
+        db: PgPool,
+    ) -> sqlx::Result<()> {
+        let mut tx = db.begin().await?;
+        sqlx::raw_sql(
+            "CREATE ROLE psi_test_warehouse_reader;
+             GRANT USAGE ON SCHEMA public TO psi_test_warehouse_reader;
+             GRANT SELECT ON warehouse, warehouse_grant, business_warehouse_grant TO psi_test_warehouse_reader;
+             GRANT UPDATE (org_id) ON warehouse, warehouse_grant TO psi_test_warehouse_reader;
+             SET LOCAL ROLE psi_test_warehouse_reader;",
+        ).execute(&mut *tx).await?;
+        let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM business_warehouse_grant")
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!(visible, 0);
+        let cmd = Command {
+            org: Uuid::nil(),
+            issuer: "fixture",
+            subject: Uuid::nil(),
+            key: "",
+            request_id: "fixture",
+            correlation_id: None,
+        };
+        let result = cmd
+            .authorize_warehouses(&mut tx, Uuid::nil(), &mut vec![Uuid::new_v4()], true)
+            .await;
+        assert!(matches!(result, Err(Error::Denied)), "{result:?}");
+        tx.rollback().await?;
         Ok(())
     }
 }

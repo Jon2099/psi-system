@@ -12,7 +12,7 @@ use async_stream::stream;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State},
-    http::{HeaderMap, HeaderValue, Request, StatusCode, request::Parts},
+    http::{HeaderMap, HeaderValue, Request, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse},
     routing::{get, post},
@@ -105,7 +105,12 @@ impl IntoResponse for Error {
             Self::Busy | Self::SubjectBusy => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::SERVICE_UNAVAILABLE,
         };
-        let mut response = (status, Json(json!({"code":self.code()}))).into_response();
+        let code = match self {
+            Self::Unauthorized => "UNAUTHENTICATED",
+            Self::Forbidden => "PERMISSION_DENIED",
+            _ => self.code(),
+        };
+        let mut response = (status, Json(json!({"code":code}))).into_response();
         let header = response.headers_mut();
         header.insert(
             "cache-control",
@@ -227,6 +232,7 @@ pub async fn serve() -> anyhow::Result<()> {
         )
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn_with_state(app.clone(), edge_request))
+        .layer(middleware::from_fn(error_envelope))
         .route("/readyz", get(ready))
         .with_state(app.clone());
     let internal = Router::new()
@@ -248,6 +254,68 @@ pub async fn serve() -> anyhow::Result<()> {
         _ = crate::queue::publish_signals() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     }
+}
+
+async fn error_envelope(request: Request<axum::body::Body>, next: Next) -> Response {
+    let request_id = Uuid::now_v7().to_string();
+    let mut response = next.run(request).await;
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        let (mut parts, response_body) = response.into_parts();
+        let mut body = axum::body::to_bytes(response_body, 64 * 1024)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let (code, message) = match status {
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                ("INVALID_ARGUMENT", "请检查请求参数。")
+            }
+            StatusCode::UNAUTHORIZED => ("UNAUTHENTICATED", "请重新授权。"),
+            StatusCode::FORBIDDEN => ("PERMISSION_DENIED", "当前权限无法办理此操作。"),
+            StatusCode::NOT_FOUND => ("RESOURCE_NOT_VISIBLE", "记录不可见或不存在。"),
+            StatusCode::METHOD_NOT_ALLOWED => ("METHOD_NOT_ALLOWED", "此接口不支持该请求方法。"),
+            StatusCode::CONFLICT => ("STATE_CONFLICT", "请核对当前状态后再办理。"),
+            StatusCode::GONE => ("CURSOR_EXPIRED", "查询已过期，请重新读取。"),
+            StatusCode::PAYLOAD_TOO_LARGE => ("PAYLOAD_TOO_LARGE", "请求内容超出限制。"),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => ("UNSUPPORTED_MEDIA_TYPE", "请求格式不受支持。"),
+            StatusCode::TOO_MANY_REQUESTS => ("RATE_LIMITED", "请求过于频繁，请稍后重试。"),
+            StatusCode::SERVICE_UNAVAILABLE => {
+                ("SERVICE_UNAVAILABLE", "服务暂不可用，请稍后重试。")
+            }
+            _ => ("REQUEST_FAILED", "暂时无法完成请求。"),
+        };
+        if !body["code"].is_string() {
+            body["code"] = json!(code);
+        }
+        body["message"] = json!(message);
+        body["request_id"] = json!(request_id);
+        body["retryable"] = json!(matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        ));
+        if let Some(seconds) = parts
+            .headers
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            body["retry_after_ms"] = json!(seconds.saturating_mul(1000));
+        }
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        response = Response::from_parts(parts, Json(body).into_response().into_body());
+    }
+    response.headers_mut().insert(
+        "x-request-id",
+        HeaderValue::from_str(&request_id).expect("UUID header"),
+    );
+    tracing::info!(%request_id, %status, "request completed");
+    response
 }
 
 async fn edge_request(
@@ -1669,4 +1737,57 @@ async fn save_memory(
         deletion::archive(&app.db, &app.vault.db, &marker).await?;
     }
     Ok(Json(current))
+}
+
+#[cfg(test)]
+mod error_response_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn adds_error_fields_and_preserves_protocol_headers() -> anyhow::Result<()> {
+        let app = Router::new()
+            .route(
+                "/nonce",
+                get(|| async { Error::Nonce("test-nonce".into()) }),
+            )
+            .route("/busy", get(|| async { Error::Busy }))
+            .route("/auth", get(|| async { Error::Unauthorized }))
+            .route("/denied", get(|| async { Error::Forbidden }))
+            .route("/hidden", get(|| async { Error::Hidden }))
+            .layer(middleware::from_fn(error_envelope));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::new();
+        let nonce = client.get(format!("http://{addr}/nonce")).send().await?;
+        assert_eq!(nonce.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(nonce.headers()["dpop-nonce"], "test-nonce");
+        assert_eq!(
+            nonce.headers()["www-authenticate"],
+            r#"DPoP error="use_dpop_nonce""#
+        );
+        let request_id = nonce.headers()["x-request-id"].to_str()?.to_owned();
+        let body: Value = nonce.json().await?;
+        assert_eq!(body["code"], "USE_DPOP_NONCE");
+        assert_eq!(body["request_id"], request_id);
+        assert_eq!(body["retryable"], false);
+        let busy = client.get(format!("http://{addr}/busy")).send().await?;
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(busy.headers()["retry-after"], "10");
+        let body: Value = busy.json().await?;
+        assert_eq!(body["retry_after_ms"], 10_000);
+        assert_eq!(body["retryable"], true);
+        for (path, status, code) in [
+            ("auth", StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
+            ("denied", StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
+            ("hidden", StatusCode::NOT_FOUND, "RESOURCE_NOT_VISIBLE"),
+        ] {
+            let response = client.get(format!("http://{addr}/{path}")).send().await?;
+            assert_eq!(response.status(), status);
+            assert_eq!(response.json::<Value>().await?["code"], code);
+        }
+        assert_eq!(Error::Unauthorized.run_code(), "AUTHORIZATION_REQUIRED");
+        server.abort();
+        Ok(())
+    }
 }

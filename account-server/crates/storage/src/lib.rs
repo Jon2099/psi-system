@@ -91,6 +91,24 @@ pub async fn now(tx: &mut PgConnection) -> sqlx::Result<DateTime<Utc>> {
         .await
 }
 
+#[derive(Default)]
+pub struct AuditRequest {
+    pub request_id: Option<String>,
+    pub correlation_id: Option<String>,
+    pub source_ref: Option<String>,
+}
+
+tokio::task_local! {
+    static AUDIT_REQUEST: AuditRequest;
+}
+
+pub async fn with_audit_request<T>(
+    request: AuditRequest,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    AUDIT_REQUEST.scope(request, work).await
+}
+
 pub struct Audit<'a> {
     pub action: &'a str,
     pub actor: Option<Uuid>,
@@ -128,10 +146,19 @@ impl<'a> Audit<'a> {
             }));
         }
         let (kind, id) = self.target.unzip();
+        let (request_id, correlation_id, source_ref) = AUDIT_REQUEST
+            .try_with(|request| {
+                (
+                    request.request_id.clone(),
+                    request.correlation_id.clone(),
+                    request.source_ref.clone(),
+                )
+            })
+            .unwrap_or_default();
         sqlx::query(
             "insert into identity_audit
-            (action,actor_id,subject_id,target_kind,target_id,reason,detail,outcome)
-            values ($1,$2,$3,$4,$5,$6,$7,$8)",
+            (action,actor_id,subject_id,target_kind,target_id,reason,detail,outcome,request_id,correlation_id,source_ref)
+            values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
         )
         .bind(self.action)
         .bind(self.actor)
@@ -141,6 +168,9 @@ impl<'a> Audit<'a> {
         .bind(reason)
         .bind(self.detail)
         .bind(self.outcome)
+        .bind(request_id)
+        .bind(correlation_id)
+        .bind(source_ref)
         .execute(tx)
         .await?;
         Ok(())

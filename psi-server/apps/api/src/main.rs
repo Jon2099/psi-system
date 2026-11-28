@@ -14,14 +14,12 @@ async fn main() -> Result<()> {
         .flatten_event(true)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
+    let db_options: PgConnectOptions = setting("DATABASE_URL")?.parse()?;
+    let mcp_address = env::var("PSI_MCP_ADDR").ok();
     let db = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(if mcp_address.is_some() { 8 } else { 10 })
         .acquire_timeout(Duration::from_secs(3))
-        .connect_with(
-            setting("DATABASE_URL")?
-                .parse::<PgConnectOptions>()?
-                .application_name("psi-api"),
-        )
+        .connect_with(db_options.clone().application_name("psi-api"))
         .await?;
     let accounts = Accounts::connect(
         setting("ACCOUNT_GRPC_URL")?,
@@ -62,10 +60,13 @@ async fn main() -> Result<()> {
         }
         Ok::<(), anyhow::Error>(())
     };
-    let mcp_db = db.clone();
     let mcp_clock = clock.clone();
     let mcp = async move {
-        if let Ok(address) = env::var("PSI_MCP_ADDR") {
+        if let Some(address) = mcp_address {
+            let mcp_db = PgPoolOptions::new()
+                .max_connections(2)
+                .acquire_timeout(Duration::from_secs(3))
+                .connect_lazy_with(db_options.application_name("psi-mcp"));
             psi_http::mcp::Listener {
                 address: address.parse()?,
                 ca: fs::read(setting("PSI_MCP_CA_FILE")?)?,

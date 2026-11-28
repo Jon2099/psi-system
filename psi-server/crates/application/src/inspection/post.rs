@@ -82,11 +82,7 @@ pub(super) async fn apply(
         .bind(doc)
         .execute(&mut *db)
         .await?;
-    sqlx::query("UPDATE posting SET sealed_at=clock_timestamp() WHERE org_id=$1 AND id=$2")
-        .bind(org)
-        .bind(posting)
-        .execute(db)
-        .await?;
+    crate::stock::seal_posting(db, org, posting).await?;
     Ok(
         json!({"id":id,"version":i.version+1,"status":"posted","disposition_doc_id":doc,"posting_id":posting,"lines":lines}),
     )

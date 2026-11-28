@@ -103,9 +103,9 @@ watch([() => props.api, () => props.catalogue], (_, __, onCleanup) => {
   <section class="preferences">
     <h2>默认仓库</h2>
     <p :id="description">本轮未指定仓库且没有会话筛选时使用。</p>
-    <p v-if="loading" role="status">正在读取个人偏好…</p>
-    <p v-if="!catalogue">当前企业的业务授权无法读取仓库。</p>
-    <p v-else-if="!loading && !warehouseError && !warehouses.length">当前没有可选仓库。</p>
+    <p v-if="loading" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取个人偏好…</p>
+    <p v-if="!catalogue" class="subline">当前企业的业务授权无法读取仓库。</p>
+    <p v-else-if="!loading && !warehouseError && !warehouses.length" class="subline">当前没有可选仓库。</p>
     <form class="preference-form" @submit.prevent="change()">
       <label :for="field">仓库</label>
       <select :id="field" v-model="selected" :aria-describedby="description" :disabled="busy || !warehouses.length || !!loadError">
@@ -116,19 +116,20 @@ watch([() => props.api, () => props.catalogue], (_, __, onCleanup) => {
       <button type="submit" class="primary" :disabled="!canSave">保存</button>
       <button v-if="memory?.value" type="button" :disabled="!canRemove" @click="change(true)">移除</button>
     </form>
-    <p v-if="loadError || warehouseError" role="alert" class="notice">
+    <p v-if="loadError || warehouseError" role="alert" class="notice notice-danger">
       {{ loadError || warehouseError }}
       <button type="button" :disabled="busy" @click="load">重新读取</button>
     </p>
-    <p v-if="saveError" role="alert" class="notice">{{ saveError }}</p>
-    <p v-if="confirmation" role="status">{{ confirmation }}</p>
+    <p v-if="saveError" role="alert" class="notice notice-danger">{{ saveError }}</p>
+    <p v-if="confirmation" role="status" class="notice notice-success">{{ confirmation }}</p>
   </section>
 </template>
 
 <style scoped>
-.preferences { max-width: 640px; padding: 16px; border: 1px solid var(--rule); border-radius: 8px; }
-.preferences p { margin-top: 8px; }
-.preferences .notice { margin-bottom: 0; }
-.preference-form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
-.preference-form select { flex: 1 1 9rem; padding-inline: 10px; }
+.preferences { max-width: 640px; padding: 20px; border: 1px solid var(--rule); border-radius: 12px; background: var(--surface); }
+.preferences > p { margin-top: 8px; }
+.preferences .notice { margin-top: 14px; margin-bottom: 0; }
+.preference-form { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.preference-form label { color: var(--quiet); font-size: 13px; font-weight: 500; }
+.preference-form select { flex: 1 1 11rem; padding-inline: 12px; }
 </style>

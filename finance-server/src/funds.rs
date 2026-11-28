@@ -570,6 +570,9 @@ pub async fn confirm(
     let evidence = nonempty(&req.evidence_ref, 500)?;
     let amount = minor(&req.confirmed_amount_minor, 1)?;
     let row = lock(conn, actor.org, id).await?;
+    if row.requested_by == actor.id {
+        return Err(Error::forbidden());
+    }
     check_version(row.version, req.expected_version)?;
     if !matches!(row.status.as_str(), "failed" | "review") || amount > row.amount_minor {
         return Err(Error::conflict("INSTRUCTION_REVIEW_REQUIRED"));

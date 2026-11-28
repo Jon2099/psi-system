@@ -7,8 +7,10 @@ use crate::{
 };
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode},
+    extract::{Path, Query, Request, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post, put},
 };
 use serde_json::{Value, json};
@@ -295,7 +297,71 @@ pub fn router(app: App) -> Router {
                 get(read_handler).layer(Extension(Read::DemoReceipt)),
             );
     }
-    router.with_state(app)
+    router
+        .layer(middleware::from_fn(error_envelope))
+        .with_state(app)
+}
+
+async fn error_envelope(request: Request, next: Next) -> Response {
+    let request_id = Uuid::now_v7().to_string();
+    let mut response = next.run(request).await;
+    let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        let (mut parts, response_body) = response.into_parts();
+        let mut body = axum::body::to_bytes(response_body, 64 * 1024)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let (code, message) = match status {
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                ("INVALID_ARGUMENT", "请检查请求参数。")
+            }
+            StatusCode::UNAUTHORIZED => ("UNAUTHENTICATED", "请重新授权。"),
+            StatusCode::FORBIDDEN => ("PERMISSION_DENIED", "当前权限无法办理此操作。"),
+            StatusCode::NOT_FOUND => ("RESOURCE_NOT_VISIBLE", "记录不可见或不存在。"),
+            StatusCode::METHOD_NOT_ALLOWED => ("METHOD_NOT_ALLOWED", "此接口不支持该请求方法。"),
+            StatusCode::CONFLICT => ("STATE_CONFLICT", "请核对当前状态后再办理。"),
+            StatusCode::GONE => ("CURSOR_EXPIRED", "查询已过期，请重新读取。"),
+            StatusCode::PAYLOAD_TOO_LARGE => ("PAYLOAD_TOO_LARGE", "请求内容超出限制。"),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => ("UNSUPPORTED_MEDIA_TYPE", "请求格式不受支持。"),
+            StatusCode::TOO_MANY_REQUESTS => ("RATE_LIMITED", "请求过于频繁，请稍后重试。"),
+            StatusCode::SERVICE_UNAVAILABLE => {
+                ("SERVICE_UNAVAILABLE", "服务暂不可用，请稍后重试。")
+            }
+            _ => ("REQUEST_FAILED", "暂时无法完成请求。"),
+        };
+        if !body["code"].is_string() {
+            body["code"] = json!(code);
+        }
+        body["message"] = json!(message);
+        body["request_id"] = json!(request_id);
+        body["retryable"] = json!(matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        ));
+        if let Some(seconds) = parts
+            .headers
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            body["retry_after_ms"] = json!(seconds.saturating_mul(1000));
+        }
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        response = Response::from_parts(parts, Json(body).into_response().into_body());
+    }
+    response.headers_mut().insert(
+        "x-request-id",
+        HeaderValue::from_str(&request_id).expect("UUID header"),
+    );
+    tracing::info!(%request_id, %status, "request completed");
+    response
 }
 
 async fn health(State(app): State<App>) -> Result<Json<Value>> {
@@ -573,5 +639,54 @@ async fn command(
         "trade.retry" => events::retry(conn, actor, id()?, body).await,
         "simulation.hold" => events::demo_hold(conn, actor, body).await,
         _ => Err(Error::missing()),
+    }
+}
+
+#[cfg(test)]
+mod error_response_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn adds_request_metadata_to_fresh_and_replayed_business_errors() -> anyhow::Result<()> {
+        let app = Router::new()
+            .route("/fresh", get(|| async { Err::<(), _>(Error::version(3)) }))
+            .route("/auth", get(|| async { Error::auth() }))
+            .route("/denied", get(|| async { Error::forbidden() }))
+            .route("/hidden", get(|| async { Error::missing() }))
+            .route(
+                "/replayed",
+                get(|| async { (StatusCode::CONFLICT, Json(Error::version(3).body())) }),
+            )
+            .layer(middleware::from_fn(error_envelope));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::new();
+        let mut request_ids = Vec::new();
+        for path in ["fresh", "replayed"] {
+            let response = client.get(format!("http://{addr}/{path}")).send().await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let request_id = response.headers()["x-request-id"].to_str()?.to_owned();
+            Uuid::parse_str(&request_id)?;
+            let body: Value = response.json().await?;
+            assert_eq!(body["request_id"], request_id);
+            assert_eq!(body["code"], "VERSION_CONFLICT");
+            assert_eq!(body["details"]["current_version"], 3);
+            assert_eq!(body["retryable"], false);
+            assert!(body["message"].is_string());
+            request_ids.push(request_id);
+        }
+        assert_ne!(request_ids[0], request_ids[1]);
+        for (path, status, code) in [
+            ("auth", StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
+            ("denied", StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
+            ("hidden", StatusCode::NOT_FOUND, "RESOURCE_NOT_VISIBLE"),
+        ] {
+            let response = client.get(format!("http://{addr}/{path}")).send().await?;
+            assert_eq!(response.status(), status);
+            assert_eq!(response.json::<Value>().await?["code"], code);
+        }
+        server.abort();
+        Ok(())
     }
 }

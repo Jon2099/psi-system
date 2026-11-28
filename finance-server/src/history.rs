@@ -478,3 +478,124 @@ pub(crate) async fn issue(
         .execute(conn).await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod wal_tests {
+    use super::*;
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires a disposable PostgreSQL server with wal_level=logical"]
+    async fn projects_real_wal_and_preserves_an_issued_cutoff_on_restart(db: PgPool) -> Result<()> {
+        let org = Uuid::new_v4();
+        let baseline_item = Uuid::new_v4();
+        insert_item(&db, org, baseline_item).await?;
+        let slot = format!("finance_test_{}", Uuid::new_v4().simple());
+        let baseline: String = sqlx::query_scalar(
+            "SELECT lsn::text FROM pg_create_logical_replication_slot($1::text::name, 'pgoutput')",
+        )
+        .bind(&slot)
+        .fetch_one(&db)
+        .await?;
+        let result = verify_projection(&db, org, baseline_item, &slot, &baseline).await;
+        sqlx::query("SELECT pg_drop_replication_slot($1::text::name)")
+            .bind(&slot)
+            .execute(&db)
+            .await?;
+        result
+    }
+
+    async fn insert_item(db: &PgPool, org: Uuid, item: Uuid) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO clearing_item (org_id,id,kind,partner_id,book,side,currency,amount_minor)
+             VALUES ($1,$2,'trade',$3,'customer','debit','CNY',100)",
+        )
+        .bind(org)
+        .bind(item)
+        .bind(Uuid::new_v4())
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    async fn verify_projection(
+        db: &PgPool,
+        org: Uuid,
+        baseline_item: Uuid,
+        slot: &str,
+        baseline: &str,
+    ) -> Result<()> {
+        let mut exporter = db.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *exporter)
+            .await?;
+        let snapshot: String = sqlx::query_scalar("SELECT pg_export_snapshot()")
+            .fetch_one(&mut *exporter)
+            .await?;
+        let timeline = source(&mut exporter).await?.timeline;
+        bootstrap(db, slot, &snapshot, baseline, timeline).await?;
+        exporter.commit().await?;
+
+        let item = Uuid::new_v4();
+        insert_item(db, org, item).await?;
+        let cutoff: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(db)
+            .await?;
+        let mut conn = db.acquire().await?;
+        ensure!(
+            matches!(issue(&mut conn, org, cutoff).await, Err(error) if error.code == "HISTORY_PROJECTION_PENDING"),
+            "issued a cutoff before a WAL barrier"
+        );
+
+        let first = step(&mut conn).await?;
+        let position = first["applied_lsn"]
+            .as_str()
+            .context("missing applied LSN")?;
+        let position = position.parse::<Lsn>()?;
+        ensure!(position > baseline.parse()?, "projection did not advance");
+        ensure!(
+            slot_position(&mut conn, slot).await? == position,
+            "slot did not acknowledge the durable position"
+        );
+        let projected: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT entry_id,is_baseline FROM finance_history_entry
+             WHERE org_id=$1 AND entry_kind='item' AND committed_at <= $2 ORDER BY is_baseline DESC",
+        )
+        .bind(org)
+        .bind(cutoff)
+        .fetch_all(&mut *conn)
+        .await?;
+        ensure!(
+            projected == [(baseline_item, true), (item, false)],
+            "baseline and WAL entries were not both projected before the cutoff"
+        );
+        issue(&mut conn, org, cutoff)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.code))?;
+        let query = "SELECT snapshot_id,through_lsn::text FROM finance_history_cutoff
+                     WHERE org_id=$1 AND cutoff=$2";
+        let issued_cutoff = || {
+            sqlx::query_as::<_, (Uuid, String)>(query)
+                .bind(org)
+                .bind(cutoff)
+        };
+        let issued = issued_cutoff().fetch_one(&mut *conn).await?;
+        conn.close().await?;
+
+        let mut restarted = db.acquire().await?;
+        let next = step(&mut restarted).await?;
+        let next = next["applied_lsn"].as_str().context("missing next LSN")?;
+        ensure!(next.parse::<Lsn>()? > position, "restart did not advance");
+        let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM finance_history_entry")
+            .fetch_one(&mut *restarted)
+            .await?;
+        ensure!(entries == 2, "restart changed the projected entries");
+        issue(&mut restarted, org, cutoff)
+            .await
+            .map_err(|error| anyhow::anyhow!(error.code))?;
+        ensure!(
+            issued_cutoff().fetch_one(&mut *restarted).await? == issued,
+            "restart changed an issued cutoff"
+        );
+        Ok(())
+    }
+}

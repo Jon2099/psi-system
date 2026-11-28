@@ -23,7 +23,7 @@ python3 本地部署/setup.py --ops register-client psi-admin \
 
 ## Agent 客户端持钥授权
 
-先应用 Flyway V2，并将全部账号副本升级到能识别绑钥票的版本。每个登记的 Agent 客户端初始模式为 `off`，通过运维命令按客户端切换。命令的第三个参数可选 `off`、`optional` 或 `required`。
+空库使用 Flyway 应用 V1 基线。运行过旧版基线的开发库先按部署说明重建，再启动账号服务。每个登记的 Agent 客户端初始模式为 `off`，通过运维命令按客户端切换。命令的第三个参数可选 `off`、`optional` 或 `required`。
 
 ```sh
 account-api configure-agent-dpop CLIENT_ID optional
@@ -87,3 +87,7 @@ uv run --script tests/dpop_smoke.py
 ```
 
 脚本经真实 HTTP 完成授权、换码与刷新，再以 mTLS 调用账号 gRPC 检查两跳换票、两种用途、判活与撤权。受理凭证由独立测试签发方生成。Web 持钥与续期、Agent HTTP 入口、SSE 和 Worker 租约的验收记录见整体设计。[Agent 验收记录](../psi-agent/agent-service/docs/经营Agent总体设计与验收.md)
+
+每个账号 API 副本为浏览器授权入口保留 4 个并发名额，每 60 秒最多接纳 600 次格式有效的授权请求，其中每个由可信代理识别的来源最多 120 次。超过本地额度时，入口返回 `429` 和 `Retry-After`。生产网关仍需按来源和入口流量限速。维护进程每分钟清理最多 1000 条过期超过一天的浏览器交互记录。多副本部署应根据实际流量及清理告警核对容量。
+
+运维命令登记的客户端默认禁用刷新。工作台客户端如需续期，在可选登出地址之后或直接在受众之后加 `--allow-refresh`。部署账号进程时需分别提供名称与限流 HMAC 密钥。升级既有数据库时保持原有名称密钥值，已登记的登录名摘要依赖该密钥。

@@ -79,6 +79,10 @@ pub async fn review(db: &mut PgConnection, path: &str) -> Result<Value> {
         .fetch_one(&mut *tx)
         .await?;
         ensure!(stored == hash, "idempotency conflict");
+        ensure!(
+            reply["code"] != "COMMAND_RECEIPT_EXPIRED",
+            "command receipt expired"
+        );
         tx.commit().await?;
         return Ok(reply);
     }

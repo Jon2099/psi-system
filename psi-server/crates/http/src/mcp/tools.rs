@@ -2,9 +2,6 @@ use super::*;
 use rmcp::model::Tool;
 use serde_json::Map;
 
-const MAX_IDS: usize = 200;
-const MAX_WINDOW_DAYS: i64 = 366;
-
 pub(super) struct Definition {
     pub name: &'static str,
     description: &'static str,
@@ -109,7 +106,7 @@ impl Definition {
                 let spec = match f {
                     "order_id" | "member_id" | "lot_id" | "evidence_ref" => uuid.clone(),
                     "warehouse_ids" | "sku_ids" => {
-                        json!({"type":"array","items":uuid,"minItems":1,"maxItems":MAX_IDS})
+                        json!({"type":"array","items":uuid,"minItems":1,"maxItems":report::MAX_REPORT_IDS})
                     }
                     "start" | "end" => json!({"type":"string","format":"date-time"}),
                     "order_kind" => json!({"type":"string","enum":["purchase","sales"]}),
@@ -152,7 +149,7 @@ impl Definition {
         if ["warehouse_ids", "sku_ids"].iter().any(|k| {
             args.get(*k)
                 .and_then(Value::as_array)
-                .is_some_and(|a| a.len() > MAX_IDS)
+                .is_some_and(|a| a.len() > report::MAX_REPORT_IDS)
         }) {
             return Err(Error::ReportRange);
         }
@@ -167,19 +164,6 @@ impl Definition {
             "inventory_period_summary" => {
                 let input: report::InventoryPeriod =
                     serde_json::from_value(Value::Object(args)).map_err(|_| Error::Invalid)?;
-                let start = input
-                    .period
-                    .start
-                    .parse::<chrono::DateTime<chrono::Utc>>()
-                    .map_err(|_| Error::Invalid)?;
-                let end = input
-                    .period
-                    .end
-                    .parse::<chrono::DateTime<chrono::Utc>>()
-                    .map_err(|_| Error::Invalid)?;
-                if end - start > chrono::Duration::days(MAX_WINDOW_DAYS) {
-                    return Err(Error::ReportRange);
-                }
                 let key = Uuid::now_v7().to_string();
                 let cmd = Command {
                     org,
@@ -249,14 +233,14 @@ impl Definition {
                     .ok_or(Error::Invalid)?;
                 let sql = match kind {
                     "warehouse" => "select jsonb_build_object('id',w.id,'name',w.name,'code',w.code)
-                        from warehouse w join warehouse_grant g on (g.org_id,g.warehouse_id)=(w.org_id,w.id)
-                        where w.org_id=$1 and g.member_id=$2 and w.enabled and not w.system_managed
+                        from warehouse w join business_warehouse_grant g on (g.org_id,g.warehouse_id)=(w.org_id,w.id)
+                        where w.org_id=$1 and g.member_id=$2 and w.enabled
                         and (lower(w.name)=lower($3) or lower(w.code)=lower($3)
                          or strpos(lower(w.name),lower($3))>0)
                         order by (lower(w.name)=lower($3) or lower(w.code)=lower($3)) desc,w.code,w.id limit 11",
                     "sku" => "select jsonb_build_object('id',s.id,'name',s.name,'code',s.code,'specification',s.specification)
                         from sku s where s.org_id=$1 and s.enabled
-                        and exists(select from warehouse_grant g where g.org_id=$1 and g.member_id=$2)
+                        and exists(select from business_warehouse_grant g where g.org_id=$1 and g.member_id=$2)
                         and (lower(s.name)=lower($3) or lower(s.code)=lower($3)
                          or strpos(lower(s.name),lower($3))>0)
                         order by (lower(s.name)=lower($3) or lower(s.code)=lower($3)) desc,s.code,s.id limit 11",

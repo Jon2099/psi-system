@@ -33,7 +33,7 @@ finance-server/target/debug/finance-server serve
 | --- | --- |
 | `FINANCE_MODE` | `standard` 为默认模式，`simulation` 启用测试账套 |
 | `FINANCE_DATABASE_URL` | 财务 PostgreSQL 连接串。首次部署用 `migrate` 应用迁移并初始化账套模式 |
-| `FINANCE_HTTP_ADDR` | HTTP 监听地址。标准环境由统一 HTTPS 网关转发 |
+| `FINANCE_HTTP_ADDR` | 默认仅监听回环。标准环境在隔离网络的 TLS 网关后监听其他地址时，需设 `FINANCE_HTTP_PRIVATE_NETWORK=true` 并限制网关以外的访问。仿真环境始终仅监听回环 |
 | `FINANCE_CURSOR_KEY` | 生产分页签名密钥，至少 32 字节，同一组 API 实例共享 |
 | `FINANCE_ACCOUNT_URL` | 账号服务的内网 HTTPS gRPC 地址。标准 API 用它在线检查令牌和成员主体 |
 | `FINANCE_GRPC_ADDR` | 接收进销存过账、冻结请求和账号目录复核的内网 mTLS 地址 |

@@ -64,4 +64,6 @@ export interface Credential {
   sessionId: string
   expiresAt: number
   loginName?: string
+  canRenew?: () => boolean
+  renew?: (signal: AbortSignal, rejectedToken?: string) => Promise<void>
 }

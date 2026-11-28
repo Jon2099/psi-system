@@ -46,6 +46,8 @@ DATABASE_URL="$PSI_WORKER_DATABASE_URL" cargo run --locked -p psi-worker
 
 MCP 网关使用身份为 `spiffe://psi.local/agent-gateway` 的客户端证书，以及账号服务为受众 `psi-mcp` 签发的委托票据。工具列表取票据范围与当前成员岗位的交集。授权企业来自票据，报表证据绑定生成快照的成员。成员目录联调时，在账号服务将 `ACCOUNT_PSI_DIRECTORY_URL` 指向 `PSI_GRPC_ADDR` 对应的 HTTPS 地址，并配置身份为 `spiffe://psi.local/account-server` 的目录客户端证书。成员引用有效期为五分钟。[工具与参数](docs/进销存服务MCP设计.md)
 
+启用 MCP 后，业务 HTTP 和 MCP 分别使用最多 8 和 2 条数据库连接。未启用 MCP 时，业务 HTTP 保留 10 条。库存期间与销售贡献报表单次查询最多 366 天，每个显式仓库或 SKU 列表最多 200 个 ID，生成事务中的 SQL 单条语句最多执行 10 秒。
+
 完成订单数值验收用例后，可以用同一仓库、SKU、批次和销售单验证 MCP。运行者需要该企业的业务读权限、成本查看权和成员目录权限，网关委托票放在环境变量 `PSI_TEST_MCP_TOKEN` 中。
 
 ```sh
@@ -98,7 +100,7 @@ python3 ops/check_runtime_roles.py --pg-bin "$PG16_BIN" --migrate-bin target/deb
 
 ## 指标采集与压测
 
-API 和 Worker 可分别设置 `PSI_METRICS_ADDR`，在独立的内网端口提供 `GET /metrics`。每个副本都作为单独的采集目标。Prometheus 使用 `psi-api` 和 `psi-worker` 两个任务名，以 `cluster` 标签区分环境和集群。采集端口仅通过内部监控网络访问。
+API 和 Worker 可分别设置 `PSI_METRICS_ADDR`，在独立的内网端口提供 `GET /metrics`。每个副本都作为单独的采集目标。Prometheus 使用 `psi-api` 和 `psi-worker` 两个任务名，以 `cluster` 标签区分环境和集群。采集端口仅通过内部监控网络访问。监听非回环地址时显式设 `PSI_METRICS_PRIVATE_NETWORK=true`，并在部署网络限制只允许监控端访问。
 
 API 输出按过账、报表和其他操作划分的请求耗时直方图，按状态类别区分处理结果。API 和 Worker 都输出本进程连接池的已打开、空闲和最大连接数。API 和 Worker 使用 JSON 日志，可用 `correlation_id` 关联请求、过账号和财务事件。Worker 额外输出 PostgreSQL 事务提交、回滚、死锁和当前锁等待，以及出入站事件、死信、通知、临期扫描、日结重算和追溯导出的积压数量与最老年龄。成功过账的 P95 规则使用 500 ms 门槛。各 Worker 读取的是同一主库，规则用最大值汇总数据库队列，避免对副本上的相同记录重复计数。[Prometheus 告警规则](ops/monitoring/psi.rules.yml)
 
@@ -644,3 +646,5 @@ DATABASE_URL="$PSI_MIGRATION_DATABASE_URL" cargo run --locked -p psi-migrate -- 
 | `loss_value_minor` | 仓内报损和盘亏按实际仓库列示，在途短少归收仓。按客户或订单分组时，未归属损耗单列；筛选某个客户或订单时省略损耗 |
 
 默认按确认或过账时刻取数，`basis=business_date` 时按各单据的业务日期取数。在订单算例中，确认订单额 160 元，净销售额 80 元，销售成本 48 元，贡献差额 32 元，另列仓库损耗 24 元。[销售贡献验收脚本](tests/sales_report_acceptance.py)
+
+开发环境仍在初始化阶段，如已执行旧版基线，清空该环境的进销存数据库后应用当前基线。使用独立数据库角色的环境，在初始迁移后执行 `configure-roles`。Worker 将超过 180 天的完整回执替换为最小过期记录，重复键仍保留，过期报表仍可向原所有者返回 410。

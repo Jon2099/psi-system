@@ -279,6 +279,14 @@ pub async fn serve(
     clock: psi_clock::Clock,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    if !address.ip().is_loopback()
+        && std::env::var("PSI_METRICS_PRIVATE_NETWORK").as_deref() != Ok("true")
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "non-loopback metrics requires PSI_METRICS_PRIVATE_NETWORK=true on an isolated monitoring network",
+        ));
+    }
     let listener = TcpListener::bind(address).await?;
     let collector = collector.unwrap_or_else(|| db.clone());
     let app = Router::new()

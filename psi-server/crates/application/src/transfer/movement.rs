@@ -68,15 +68,10 @@ impl Posting {
         sqlx::query("UPDATE stock_doc_line l SET source_bucket_id=$3,target_bucket_id=$4,target_quality=b.quality,quality_reason='transfer'
             FROM stock_balance b WHERE l.org_id=$1 AND l.id=$2 AND (b.org_id,b.id)=(l.org_id,$4)")
             .bind(self.org).bind(line).bind(source).bind(target).execute(&mut *db).await?;
-        sqlx::query("WITH legs AS (
-            INSERT INTO stock_entry(org_id,id,posting_id,doc_id,doc_line_id,leg_no,bucket_id,warehouse_id,quality,sku_id,lot_id,delta_qty,delta_value,posted_at)
+        sqlx::query("INSERT INTO stock_entry(org_id,id,posting_id,doc_id,doc_line_id,leg_no,bucket_id,warehouse_id,quality,sku_id,lot_id,delta_qty,delta_value,posted_at)
             SELECT b.org_id,v.id,$2,$3,$4,v.leg,b.id,b.warehouse_id,b.quality,b.sku_id,b.lot_id,v.sign*$9::text::qty,v.sign*$10::bigint,$11
             FROM (VALUES ($5::uuid,$7::uuid,1, -1),($6::uuid,$8::uuid,2,1)) v(bucket,id,leg,sign)
-            JOIN stock_balance b ON b.org_id=$1 AND b.id=v.bucket ORDER BY v.leg
-            RETURNING org_id,doc_id,warehouse_id,sku_id,lot_id,quality)
-            INSERT INTO report_dirty(org_id,business_date,warehouse_id,sku_id,lot_id,quality)
-            SELECT e.org_id,d.business_date,e.warehouse_id,e.sku_id,e.lot_id,e.quality FROM legs e JOIN stock_doc d ON (d.org_id,d.id)=(e.org_id,e.doc_id)
-            ON CONFLICT(org_id,warehouse_id,sku_id,lot_id,quality,business_date) DO UPDATE SET version=report_dirty.version+1,marked_at=excluded.marked_at")
+            JOIN stock_balance b ON b.org_id=$1 AND b.id=v.bucket ORDER BY v.leg")
             .bind(self.org).bind(self.id).bind(self.doc).bind(line).bind(source).bind(target).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(qty).bind(cost).bind(self.time).execute(db).await?;
         Ok(())
     }

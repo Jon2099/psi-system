@@ -136,6 +136,13 @@ pub async fn expire_report(db: &PgPool) -> sqlx::Result<bool> {
     Ok(key.is_some())
 }
 
+pub async fn prune_command_receipts(db: &PgPool) -> sqlx::Result<bool> {
+    let count: i64 = sqlx::query_scalar("SELECT public.prune_command_receipts()")
+        .fetch_one(db)
+        .await?;
+    Ok(count > 0)
+}
+
 pub async fn expire_directory_refs(db: &PgPool) -> sqlx::Result<bool> {
     let deleted = sqlx::query(
         "DELETE FROM member_directory_ref WHERE token_hash IN (

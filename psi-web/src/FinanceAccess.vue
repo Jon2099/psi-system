@@ -11,6 +11,12 @@ import { navigate } from './navigation'
 const props = defineProps<{ read: ScopedRead, write: Write, readOrder?: ScopedRead, payoutOrder?: string, agentEnabled?: boolean }>()
 const emit = defineEmits<{ ask: [value: { context: Context, label: string }, trigger: HTMLButtonElement] }>()
 interface Instruction { instruction_id: string, kind: string, status: string, currency: string, amount_minor: string }
+const paymentPage = ref<InstanceType<typeof PurchasePayment>>()
+defineExpose({
+  canLeave: () => paymentPage.value?.canLeave() ?? true,
+  draftStatus: () => paymentPage.value?.draftStatus(),
+})
+
 const instructionId = ref(new URLSearchParams(location.search).get('instruction') || '')
 const instruction = shallowRef<Instruction>()
 const instructionError = ref('')
@@ -99,31 +105,47 @@ watch(() => props.payoutOrder, (order) => {
   <section class="inventory">
     <template v-if="payoutOrder">
       <div class="title-row"><h1>采购付款凭证</h1></div>
-      <PurchasePayment :key="payoutOrder" :order-id="payoutOrder" :read="read" :read-order="readOrder" :write="write" />
+      <PurchasePayment ref="paymentPage" :key="payoutOrder" :order-id="payoutOrder" :read="read" :read-order="readOrder" :write="write" />
     </template>
     <template v-else>
-      <div class="title-row"><h1>财务权限</h1><button type="button" :disabled="loading" @click="load">刷新权限</button></div>
-      <p v-if="loading || error" role="status" class="subline">{{ loading ? '正在读取财务岗位…' : error }}</p>
+      <div class="title-row">
+        <h1>财务权限</h1>
+        <button type="button" :disabled="loading" @click="load">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>
+          <span>刷新权限</span>
+        </button>
+      </div>
+      <p v-if="loading" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取财务岗位…</p>
+      <p v-else-if="error" role="alert" class="notice notice-danger">{{ error }}</p>
       <dl v-if="data" class="permissions">
-        <dt>当前岗位</dt><dd>{{ data.roles.map(role => roles[role] || role).join('、') || '无' }}</dd>
-        <dt>当前权限</dt><dd>{{ data.capabilities.length ? data.capabilities.join('、') : '无' }}</dd>
+        <dt>当前岗位</dt>
+        <dd>{{ data.roles.map(role => roles[role] || role).join('、') || '无' }}</dd>
+        <dt>当前权限</dt>
+        <dd>
+          <div v-if="data.capabilities.length" class="capability-list">
+            <span v-for="cap in data.capabilities" :key="cap" class="capability-chip">{{ cap }}</span>
+          </div>
+          <span v-else>无</span>
+        </dd>
       </dl>
       <section v-if="agentEnabled || instructionId" class="operation-panel">
-        <h2>资金指令</h2>
+        <div class="title-row">
+          <h2>资金指令</h2>
+          <button v-if="agentEnabled && instruction" type="button" @click="emit('ask', {
+            context: { reference: { kind: 'instruction', id: instruction.instruction_id } },
+            label: (instructionKinds[instruction.kind] || '资金') + '指令',
+          }, $event.currentTarget as HTMLButtonElement)">问这张单</button>
+        </div>
         <form class="filters" @submit.prevent="loadInstruction">
-          <label>指令 ID <input v-model="instructionId" size="38" autocomplete="off" required></label>
+          <label>指令 ID <input v-model="instructionId" class="code" size="38" placeholder="输入 36 位资金指令 UUID" autocomplete="off" required></label>
           <button type="submit" :disabled="readingInstruction">读取当前原单</button>
         </form>
-        <p v-if="instructionError" role="alert" class="notice">{{ instructionError }}</p>
+        <p v-if="instructionError" role="alert" class="notice notice-danger">{{ instructionError }}</p>
         <dl v-if="instruction" class="permissions">
           <dt>类型</dt><dd>{{ instructionKinds[instruction.kind] || instruction.kind }}</dd>
-          <dt>当前状态</dt><dd>{{ instructionStates[instruction.status] || instruction.status }}</dd>
-          <dt>指令金额</dt><dd>{{ instruction.currency === 'CNY' ? yuan(instruction.amount_minor) : instruction.amount_minor + ' (' + instruction.currency + ' 最小单位)' }}</dd>
+          <dt>当前状态</dt><dd><span class="pill" :data-state="['failed', 'rejected', 'cancelled'].includes(instruction.status) ? 'blocked' : ['draft', 'review', 'processing'].includes(instruction.status) ? 'pending' : 'qualified'">{{ instructionStates[instruction.status] || instruction.status }}</span></dd>
+          <dt>指令金额</dt><dd class="code">{{ instruction.currency === 'CNY' ? yuan(instruction.amount_minor) : instruction.amount_minor + ' (' + instruction.currency + ' 最小单位)' }}</dd>
         </dl>
-        <button v-if="agentEnabled && instruction" type="button" @click="emit('ask', {
-          context: { reference: { kind: 'instruction', id: instruction.instruction_id } },
-          label: (instructionKinds[instruction.kind] || '资金') + '指令',
-        }, $event.currentTarget as HTMLButtonElement)">问这张单</button>
       </section>
     </template>
   </section>

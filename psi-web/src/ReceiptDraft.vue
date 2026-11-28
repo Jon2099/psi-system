@@ -202,7 +202,7 @@ function submit(): void {
           </template>
         </div>
       </div>
-      <p v-if="error" role="alert" class="notice">{{ error }}</p>
+      <p v-if="error" role="alert" class="notice notice-danger">{{ error }}</p>
       <div class="operation-actions">
         <button type="button" @click="rows.push(makeRow(first))">加一行</button>
         <button type="submit" class="primary">保存收货草稿</button>

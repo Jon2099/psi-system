@@ -34,7 +34,7 @@ impl Provider {
         let url =
             https(&definition.url).map_err(|_| anyhow::anyhow!("invalid provider HTTPS URL"))?;
         ensure!(
-            origins.is_empty() || origins.contains(&url.origin().ascii_serialization()),
+            origins.contains(&url.origin().ascii_serialization()),
             "provider origin is outside the local allowlist"
         );
         if definition.kind == Kind::OpencodeGo {
@@ -134,6 +134,18 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_provider_requires_an_approved_origin() {
+        let provider = || Definition {
+            kind: Kind::OpenaiCompatible,
+            url: "https://example.org/v1/chat/completions".into(),
+            api_key: "test-key".into(),
+        };
+        assert!(Provider::managed("test", provider(), &[]).is_err());
+        assert!(Provider::managed("test", provider(), &["https://example.net".into()]).is_err());
+        assert!(Provider::managed("test", provider(), &["https://example.org".into()]).is_ok());
+    }
 
     #[test]
     fn disables_thinking_only_for_opencode_glm_flash_classification() {

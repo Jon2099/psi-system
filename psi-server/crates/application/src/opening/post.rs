@@ -124,9 +124,6 @@ pub(super) async fn apply(
         sqlx::query("INSERT INTO stock_entry(org_id,id,posting_id,doc_id,doc_line_id,leg_no,bucket_id,warehouse_id,quality,sku_id,lot_id,delta_qty,delta_value,posted_at)
             VALUES($1,$2,$3,$4,$5,1,$6,$7,$8,$9,$10,$11::text::qty,$12,$13)").bind(org).bind(Uuid::now_v7()).bind(posting).bind(doc)
             .bind(target).bind(bucket).bind(line.warehouse_id).bind(&line.quality).bind(line.sku_id).bind(lot).bind(&line.base_qty).bind(p.value).bind(time).execute(&mut *db).await?;
-        sqlx::query("INSERT INTO report_dirty(org_id,business_date,warehouse_id,sku_id,lot_id,quality) VALUES($1,$2,$3,$4,$5,$6)
-            ON CONFLICT(org_id,warehouse_id,sku_id,lot_id,quality,business_date) DO UPDATE SET version=report_dirty.version+1,marked_at=excluded.marked_at")
-            .bind(org).bind(head.business_date).bind(line.warehouse_id).bind(line.sku_id).bind(lot).bind(&line.quality).execute(&mut *db).await?;
         sqlx::query("UPDATE opening_import_row SET status='posted',version=version+1,updated_at=now() WHERE org_id=$1 AND id=$2")
             .bind(org).bind(r.id).execute(&mut *db).await?;
         targets.push(json!({"row_no":r.row_no,"row_id":r.id,"target_id":target}));
@@ -136,11 +133,7 @@ pub(super) async fn apply(
         .bind(doc)
         .execute(&mut *db)
         .await?;
-    sqlx::query("UPDATE posting SET sealed_at=clock_timestamp() WHERE org_id=$1 AND id=$2")
-        .bind(org)
-        .bind(posting)
-        .execute(&mut *db)
-        .await?;
+    crate::stock::seal_posting(&mut *db, org, posting).await?;
     sqlx::query("UPDATE opening_import SET status='posted',posting_id=$3,stock_doc_id=$4,posted_at=$5,version=version+1 WHERE org_id=$1 AND id=$2")
         .bind(org).bind(batch).bind(posting).bind(doc).bind(time).execute(db).await?;
     Ok(Posted {

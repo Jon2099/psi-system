@@ -840,6 +840,7 @@ CREATE TABLE command_result (
     response_status integer,
     response_body jsonb,
     created_at timestamptz DEFAULT now() NOT NULL,
+    receipt_pruned_at timestamptz,
     PRIMARY KEY (org_id, actor_ref, command_type, idem_key),
     CHECK ((response_status IS NULL) = (response_body IS NULL))
 );
@@ -3073,3 +3074,42 @@ CREATE TABLE trace_export (
 CREATE INDEX trace_export_claim ON trace_export (retry_at,id) WHERE status IN ('queued','running');
 CREATE INDEX trace_export_cleanup ON trace_export (expires_at,id) WHERE status='ready' AND object_deleted_at IS NULL;
 CREATE INDEX trace_export_quota ON trace_export (org_id,member_id,requested_at);
+
+
+-- 命令回执保留及仓库权限读模型
+CREATE INDEX command_receipt_retention ON public.command_result (created_at,org_id,actor_ref,command_type,idem_key)
+    WHERE receipt_pruned_at IS NULL AND response_status IS NOT NULL;
+
+-- Preserve the original key and request hash, and preserve report expiry for the owner.
+CREATE FUNCTION public.prune_command_receipts() RETURNS bigint
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+    WITH expired AS (
+        SELECT org_id,actor_ref,command_type,idem_key FROM public.command_result
+        WHERE receipt_pruned_at IS NULL AND response_status IS NOT NULL
+            AND created_at < statement_timestamp()-interval '180 days'
+        ORDER BY created_at,org_id,actor_ref,command_type,idem_key
+        LIMIT 250 FOR UPDATE SKIP LOCKED
+    ), pruned AS (
+        UPDATE public.command_result r
+        SET receipt_pruned_at=statement_timestamp(), response_status=410,
+            response_body=jsonb_strip_nulls(jsonb_build_object(
+                'code','COMMAND_RECEIPT_EXPIRED',
+                'expires_at', CASE WHEN r.command_type IN ('report.inventory','report.sales')
+                                   THEN r.response_body->'expires_at' END
+            ))
+        FROM expired e WHERE (r.org_id,r.actor_ref,r.command_type,r.idem_key)
+            =(e.org_id,e.actor_ref,e.command_type,e.idem_key)
+        RETURNING 1
+    )
+    SELECT count(*) FROM pruned;
+$$;
+
+REVOKE EXECUTE ON FUNCTION public.prune_command_receipts() FROM PUBLIC;
+
+-- Business users receive grants on physical warehouses. Callers choose whether
+-- historical reads include inactive warehouses and how to derive virtual transit.
+CREATE VIEW public.business_warehouse_grant WITH (security_invoker = true) AS
+SELECT g.org_id,g.member_id,g.warehouse_id,w.enabled,w.kind
+FROM public.warehouse_grant g
+JOIN public.warehouse w ON (w.org_id,w.id)=(g.org_id,g.warehouse_id)
+WHERE NOT w.system_managed;

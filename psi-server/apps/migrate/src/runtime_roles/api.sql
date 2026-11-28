@@ -1,5 +1,5 @@
 GRANT USAGE ON SCHEMA public,psi_archive TO __ROLE__;
-GRANT SELECT ON organization,member,member_role,member_capability,warehouse,warehouse_grant,
+GRANT SELECT ON organization,member,member_role,member_capability,warehouse,warehouse_grant,business_warehouse_grant,
     partner,sku,sku_unit,purchase_order,purchase_order_line,sales_order,sales_order_line,lot,
     stock_control,stock_balance,stock_doc,stock_doc_line,stock_doc_approval_history,posting,stock_entry,
     reservation,reservation_event,receipt_source,shipment_source,return_source,reversal_source,

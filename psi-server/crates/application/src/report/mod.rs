@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+pub const MAX_REPORT_IDS: usize = 200;
+pub const MAX_REPORT_WINDOW: chrono::Duration = chrono::Duration::days(366);
+
 pub const ROLES: &[&str] = &[
     "purchaser",
     "salesperson",
@@ -220,7 +223,7 @@ async fn access(
     }
     let warehouses: Vec<Uuid> =
         serde_json::from_value(h.params["warehouse_ids"].clone()).map_err(|_| Error::State)?;
-    let granted:i64=sqlx::query_scalar("SELECT count(*) FROM warehouse_grant WHERE org_id=$1 AND member_id=$2 AND warehouse_id=ANY($3)")
+    let granted:i64=sqlx::query_scalar("SELECT count(*) FROM business_warehouse_grant WHERE org_id=$1 AND member_id=$2 AND warehouse_id=ANY($3)")
         .bind(org).bind(member).bind(&warehouses).fetch_one(&mut *db).await?;
     if granted != warehouses.len() as i64 {
         return Err(Error::Hidden);
@@ -420,6 +423,9 @@ async fn build(
         .into_iter()
         .flatten()
     {
+        if ids.len() > MAX_REPORT_IDS {
+            return Err(Error::ReportRange);
+        }
         ids.sort();
         ids.dedup();
         if ids.is_empty() {
@@ -439,6 +445,9 @@ async fn build(
             if start >= end {
                 return Err(Error::Invalid);
             }
+            if end - start > MAX_REPORT_WINDOW {
+                return Err(Error::ReportRange);
+            }
             input.start = start.to_rfc3339();
             input.end = end.to_rfc3339();
             (None, None, Some(start), Some(end))
@@ -452,10 +461,16 @@ async fn build(
             if start >= end {
                 return Err(Error::Invalid);
             }
+            if end - start > MAX_REPORT_WINDOW {
+                return Err(Error::ReportRange);
+            }
             (Some(start), Some(end), None, None)
         }
     };
     let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '10s'")
+        .execute(&mut *tx)
+        .await?;
     let org = cmd.org;
     let member = cmd.require_any_role(&mut tx, kind.roles()).await?;
     let id = Uuid::now_v7();
@@ -474,7 +489,7 @@ async fn build(
         Input::Inventory(i) => &i.period,
         Input::Sales(s) => &s.period,
     };
-    let mut wh:Vec<Uuid>=sqlx::query_scalar("SELECT g.warehouse_id FROM warehouse_grant g JOIN warehouse w ON (w.org_id,w.id)=(g.org_id,g.warehouse_id) WHERE g.org_id=$1 AND g.member_id=$2 AND NOT w.system_managed AND w.kind<>'transit' ORDER BY g.warehouse_id")
+    let mut wh:Vec<Uuid>=sqlx::query_scalar("SELECT warehouse_id FROM business_warehouse_grant WHERE org_id=$1 AND member_id=$2 AND kind<>'transit' ORDER BY warehouse_id")
         .bind(org).bind(member).fetch_all(&mut *tx).await?;
     let implicit = input.warehouse_ids.is_none();
     if let Some(selected) = &input.warehouse_ids {
@@ -594,4 +609,47 @@ async fn build(
         .await?;
     tx.commit().await?;
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_reports_are_rejected_before_acquiring_a_connection() -> anyhow::Result<()> {
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://127.0.0.1:1/unused")?;
+        pool.close().await;
+        let command = || Command {
+            org: Uuid::nil(),
+            issuer: "test",
+            subject: Uuid::nil(),
+            key: "test",
+            request_id: "test",
+            correlation_id: None,
+        };
+        let inventory = serde_json::from_value(json!({
+            "start": "2024-01-01T00:00:00Z", "end": "2025-01-01T00:00:01Z", "timezone": "UTC"
+        }))?;
+        assert!(matches!(
+            create(&pool, command(), inventory).await,
+            Err(Error::ReportRange)
+        ));
+        let sales_period = serde_json::from_value(json!({
+            "basis": "business_date", "start": "2024-01-01", "end": "2025-01-02", "timezone": "UTC"
+        }))?;
+        assert!(matches!(
+            sales(&pool, command(), sales_period).await,
+            Err(Error::ReportRange)
+        ));
+        let inventory = serde_json::from_value(json!({
+            "start": "2025-01-01T00:00:00Z", "end": "2025-02-01T00:00:00Z", "timezone": "UTC",
+            "sku_ids": vec![Uuid::nil(); MAX_REPORT_IDS + 1]
+        }))?;
+        assert!(matches!(
+            create_agent_inventory(&pool, command(), inventory).await,
+            Err(Error::ReportRange)
+        ));
+        Ok(())
+    }
 }

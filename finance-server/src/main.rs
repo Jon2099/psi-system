@@ -202,6 +202,11 @@ async fn main() -> anyhow::Result<()> {
         !simulation || is_loopback(address.ip()),
         "the simulation HTTP listener must use loopback"
     );
+    ensure!(
+        is_loopback(address.ip())
+            || env::var("FINANCE_HTTP_PRIVATE_NETWORK").as_deref() == Ok("true"),
+        "non-loopback finance HTTP requires FINANCE_HTTP_PRIVATE_NETWORK=true behind a TLS gateway on an isolated network"
+    );
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!(addr=%listener.local_addr()?,"finance HTTP listener ready");
     let mut workers = tokio::task::JoinSet::new();

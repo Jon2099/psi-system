@@ -210,7 +210,7 @@ onUnmounted(() => { for (const request of lookups.values()) request.abort() })
         </div>
         <button v-if="lines.length > 1" type="button" class="text-button" @click="remove(index)">移除此行</button>
       </fieldset>
-      <p v-if="error" role="alert" class="notice">{{ error }}</p>
+      <p v-if="error" role="alert" class="notice notice-danger">{{ error }}</p>
       <div class="operation-actions purchase-actions">
         <span v-if="total !== undefined">预计价款 <strong>{{ yuan(total) }}</strong></span>
         <button type="button" @click="lines.push(makeLine())">添加采购行</button>

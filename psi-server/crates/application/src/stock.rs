@@ -43,3 +43,29 @@ pub(crate) async fn lock_control(
     .await?;
     Ok(())
 }
+
+pub(crate) async fn seal_posting(
+    db: &mut PgConnection,
+    org: Uuid,
+    posting: Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH sealed AS (
+            UPDATE posting SET sealed_at=clock_timestamp()
+            WHERE org_id=$1 AND id=$2 RETURNING org_id,id,doc_id
+        )
+        INSERT INTO report_dirty(org_id,business_date,warehouse_id,sku_id,lot_id,quality)
+        SELECT DISTINCT e.org_id,d.business_date,e.warehouse_id,e.sku_id,e.lot_id,e.quality
+        FROM sealed p
+        JOIN stock_doc d ON (d.org_id,d.id)=(p.org_id,p.doc_id)
+        JOIN stock_entry e ON (e.org_id,e.posting_id)=(p.org_id,p.id)
+        ORDER BY e.org_id,e.warehouse_id,e.sku_id,e.lot_id,e.quality,d.business_date
+        ON CONFLICT(org_id,warehouse_id,sku_id,lot_id,quality,business_date)
+        DO UPDATE SET version=report_dirty.version+1,marked_at=excluded.marked_at",
+    )
+    .bind(org)
+    .bind(posting)
+    .execute(db)
+    .await?;
+    Ok(())
+}

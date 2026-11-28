@@ -24,7 +24,7 @@ https://{$PSI_ACCOUNT_HOST}:443 {
 		reverse_proxy {$PSI_AGENT_PSI_WEB:host.docker.internal:8081}
 	}
 
-	@account path /readyz /healthz /admin/* /oauth/* /session/* /.well-known/* /jwks /jwks.json /assets/account/*
+	@account path /readyz /healthz /admin/* /oauth/* /session/* /.well-known/* /jwks /jwks.json /assets/account/* /activation/complete /password/reset/complete /me/password
 	handle @account {
 		reverse_proxy account:8080 {
 			header_up X-PSI-Client-IP {remote_host}

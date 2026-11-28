@@ -337,13 +337,15 @@ impl Models {
         let inline = crate::setting("AGENT_MODELS_JSON").ok();
         let file = crate::setting("AGENT_MODELS_FILE").ok();
         let managed_origins = if crate::setting("AGENT_NACOS_MODELS_DATA_ID").is_ok() {
-            Some(
-                crate::setting("AGENT_NACOS_MODEL_ORIGIN")
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .map(|origin| https(origin).map(|url| url.origin().ascii_serialization()))
-                    .collect::<Result<Vec<_>>>()?,
-            )
+            let origins = crate::setting("AGENT_NACOS_MODEL_ORIGIN")?
+                .split_whitespace()
+                .map(|origin| https(origin).map(|url| url.origin().ascii_serialization()))
+                .collect::<Result<Vec<_>>>()?;
+            ensure!(
+                !origins.is_empty(),
+                "AGENT_NACOS_MODEL_ORIGIN must list approved HTTPS origins"
+            );
+            Some(origins)
         } else {
             None
         };
@@ -1154,7 +1156,11 @@ mod tests {
         let models = Models {
             http: Client::new(),
             system_prompt: Arc::from("test"),
-            managed_origins: Some(vec![]),
+            managed_origins: Some(vec![
+                "https://example.org".into(),
+                "https://example.net".into(),
+                "https://opencode.ai".into(),
+            ]),
             runtime: Arc::new(RwLock::new(RuntimeState {
                 routing: Models::default_route(&[], 0),
                 candidates: Arc::new(vec![]),
@@ -1211,7 +1217,11 @@ mod tests {
         let models = Models {
             http: Client::new(),
             system_prompt: Arc::from("test"),
-            managed_origins: Some(vec![]),
+            managed_origins: Some(vec![
+                "https://example.org".into(),
+                "https://example.net".into(),
+                "https://opencode.ai".into(),
+            ]),
             runtime: Arc::new(RwLock::new(RuntimeState {
                 routing: Models::default_route(std::slice::from_ref(&legacy), 0),
                 candidates: Arc::new(vec![legacy.clone()]),

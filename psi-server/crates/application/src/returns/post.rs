@@ -3,7 +3,6 @@ use crate::{
     command::{Command, Error, Result},
     trade::Trade,
 };
-use chrono::NaiveDate;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use std::collections::BTreeSet;
@@ -14,7 +13,6 @@ struct Head {
     status: String,
     version: i64,
     doc_no: String,
-    business_date: NaiveDate,
     partner_id: Uuid,
 }
 #[derive(sqlx::FromRow)]
@@ -186,7 +184,7 @@ impl LockedDoc {
         doc: Uuid,
         kind: Kind,
     ) -> Result<Self> {
-        let head:Head=sqlx::query_as("SELECT status,version,doc_no,business_date,partner_id FROM stock_doc WHERE org_id=$1 AND id=$2 AND kind=$3 FOR UPDATE")
+        let head:Head=sqlx::query_as("SELECT status,version,doc_no,partner_id FROM stock_doc WHERE org_id=$1 AND id=$2 AND kind=$3 FOR UPDATE")
         .bind(org).bind(doc).bind(kind.name()).fetch_optional(&mut *db).await?.ok_or(Error::Hidden)?;
         let rows:Vec<Draft>=sqlx::query_as("SELECT l.id,r.original_line_id,l.warehouse_id,r.bucket_id,l.base_qty::text,l.unit_qty::text,l.unit_code,l.target_quality
         FROM stock_doc_line l JOIN return_source r ON (r.org_id,r.doc_line_id)=(l.org_id,l.id) WHERE l.org_id=$1 AND l.doc_id=$2 ORDER BY l.line_no FOR UPDATE OF l,r")
@@ -264,9 +262,6 @@ impl LockedDoc {
             sqlx::query("INSERT INTO trade_line(org_id,doc_line_id,posting_id,doc_id,original_line_id,sales_line_id,purchase_line_id,base_qty,net_price_per_base,amount_minor,cost_minor)
             SELECT $1,$2,$3,$4,doc_line_id,sales_line_id,purchase_line_id,$6::text::qty,net_price_per_base,$7,$8 FROM trade_line WHERE org_id=$1 AND doc_line_id=$5")
             .bind(org).bind(l.id).bind(trade.id).bind(doc).bind(s.id).bind(p.qty).bind(p.amount).bind(leg.cost).execute(&mut *db).await?;
-            sqlx::query("INSERT INTO report_dirty(org_id,business_date,warehouse_id,sku_id,lot_id,quality) VALUES($1,$2,$3,$4,$5,$6)
-            ON CONFLICT(org_id,warehouse_id,sku_id,lot_id,quality,business_date) DO UPDATE SET version=report_dirty.version+1,marked_at=excluded.marked_at")
-            .bind(org).bind(head.business_date).bind(s.warehouse_id).bind(s.sku_id).bind(s.lot_id).bind(&leg.quality).execute(&mut *db).await?;
             lines.push(json!({"line_id":l.id,"order_line_id":s.sales_line_id.or(s.purchase_line_id),"original_line_id":s.id,"amount_minor":p.amount.to_string(),"cost_minor":leg.cost.to_string()}));
         }
         let update_orders = match kind {

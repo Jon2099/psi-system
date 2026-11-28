@@ -70,6 +70,12 @@ impl Feed {
             }
         };
         let models_data_id = setting("AGENT_NACOS_MODELS_DATA_ID").ok();
+        if models_data_id.is_some() {
+            ensure!(
+                setting("AGENT_NACOS_USERNAME").is_ok(),
+                "the managed model catalog requires authenticated r-nacos"
+            );
+        }
         if let Some(data_id) = &models_data_id {
             ensure!(
                 remote.is_some(),

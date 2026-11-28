@@ -26,6 +26,11 @@ services:
   nacos:
     image: qingpan/rnacos:v0.8.8-alpine
     restart: unless-stopped
+    environment:
+      RNACOS_ENABLE_OPEN_API_AUTH: "true"
+      RNACOS_ENABLE_NO_AUTH_CONSOLE: "false"
+      RNACOS_INIT_ADMIN_USERNAME: ${PSI_NACOS_ADMIN_USERNAME:-admin}
+      RNACOS_INIT_ADMIN_PASSWORD: ${PSI_NACOS_ADMIN_PASSWORD:?run setup.py}
     ports:
       - "127.0.0.1:${PSI_NACOS_PORT:-18848}:8848"
       - "127.0.0.1:${PSI_NACOS_GRPC_PORT:-19848}:9848"

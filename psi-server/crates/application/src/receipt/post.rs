@@ -1,6 +1,6 @@
 use super::{lock_sources, terms};
 use crate::command::{Command, Error, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
@@ -12,7 +12,6 @@ struct Head {
     doc_no: String,
     status: String,
     version: i64,
-    business_date: NaiveDate,
     occurred_at: Option<DateTime<Utc>>,
     partner_id: Uuid,
 }
@@ -110,9 +109,6 @@ impl Posting<'_> {
         sqlx::query("INSERT INTO trade_line(org_id,doc_line_id,posting_id,doc_id,purchase_line_id,base_qty,net_price_per_base,amount_minor,cost_minor)
             SELECT $1,$2,$3,$4,id,$6::text::qty,net_price_per_base,$7,$7 FROM purchase_order_line WHERE org_id=$1 AND id=$5")
             .bind(org).bind(line.id).bind(self.id).bind(self.doc).bind(line.purchase_line_id).bind(&line.base_qty).bind(amount).execute(&mut *db).await?;
-        sqlx::query("INSERT INTO report_dirty(org_id,business_date,warehouse_id,sku_id,lot_id,quality) VALUES($1,$2,$3,$4,$5,$6)
-            ON CONFLICT(org_id,warehouse_id,sku_id,lot_id,quality,business_date) DO UPDATE SET version=report_dirty.version+1,marked_at=excluded.marked_at")
-            .bind(org).bind(self.head.business_date).bind(line.warehouse_id).bind(line.sku_id).bind(line.lot_id).bind(&quality).execute(db).await?;
         Ok(
             json!({"line_id":line.id,"order_line_id":line.purchase_line_id,"amount_minor":amount.to_string(),"cost_minor":amount.to_string()}),
         )
@@ -137,7 +133,7 @@ pub(crate) async fn post_in(
     }
     let hash = Sha256::digest(format!("{doc}:{version}").as_bytes());
     let member = cmd.require_role(db, "warehouse_operator").await?;
-    let head:Head=sqlx::query_as("SELECT doc_no,status,version,business_date,occurred_at,partner_id FROM stock_doc WHERE org_id=$1 AND id=$2 AND kind='receipt' FOR UPDATE")
+    let head:Head=sqlx::query_as("SELECT doc_no,status,version,occurred_at,partner_id FROM stock_doc WHERE org_id=$1 AND id=$2 AND kind='receipt' FOR UPDATE")
         .bind(cmd.org).bind(doc).fetch_optional(&mut *db).await?.ok_or(Error::Hidden)?;
     let lines:Vec<Line>=sqlx::query_as("SELECT l.id,l.warehouse_id,l.sku_id,l.lot_id,l.tracking_mode,l.base_qty::text,rs.purchase_line_id
         FROM stock_doc_line l JOIN receipt_source rs ON (rs.org_id,rs.doc_line_id)=(l.org_id,l.id)

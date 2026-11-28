@@ -63,6 +63,14 @@ Mac 的数据库连接串放在私有的 `本地部署/.local/mac-dev/database.e
 
 已有本机工作负载证书与 `service.env` 时，用 `bash 本地部署/mac-dev.sh run` 在 Mac 前台运行进销存 API 和 Worker、财务 API 和 Agent 进程。若私有配置里包含 `account.env`，同时启动本机账号 API。另开终端运行 `bash 本地部署/mac-dev.sh web`。HTTPS 本地配置的工作台入口为 `https://localhost:5173/agent`，Vite 在同一站点代理账号与业务 API。浏览器首次访问需信任本机 `tls/web-local.crt` 中的开发证书。账号端登记 `https://localhost:5173/auth/callback`、Agent 持钥权限与受理公钥。
 
+通过 `PSI_MAC_DEV_LOCAL_CONFIG=1 bash 本地部署/mac-dev.sh run` 可用默认配置或私有环境中的本地配置启动 Mac 进程。该模式跳过 r-nacos，Agent 需要本地模型配置才可调用模型。
+
 ## 数据库基线
 
 账号、进销存、财务、Agent 和独立凭据库分别保留一份版本 1 初始迁移。首次建库只应用对应基线。曾应用本次合并前迁移的开发库从空库重建，由 Flyway 或 SQLx 生成新的迁移记录。各域仍使用各自数据库、角色与迁移目录。
+
+本地 r-nacos 的兼容 API 和控制台均启用认证。新数据卷的管理员密码由部署脚本写入私有配置。升级现有 r-nacos 数据卷时，私有配置中的 `PSI_NACOS_ADMIN_USERNAME` 和 `PSI_NACOS_ADMIN_PASSWORD` 必须与卷内已设置的管理员凭据一致，初始化参数只对新卷生效。
+
+账号与 Agent 默认使用本地配置。需要热更新时，为各服务分别配置 r-nacos 地址和专用读取凭据。账号 Compose 使用 `PSI_ACCOUNT_NACOS_ADDR`、`PSI_ACCOUNT_NACOS_USERNAME` 和 `PSI_ACCOUNT_NACOS_PASSWORD`，Agent 使用 `PSI_AGENT_NACOS_URL`、`PSI_AGENT_NACOS_USERNAME` 和 `PSI_AGENT_NACOS_PASSWORD`。管理员凭据由部署脚本用于初始化，运行时服务使用各自获准的读取身份。
+
+账号网关默认发布到宿主机回环地址。部署脚本选用非回环账号主机名时，首次配置默认开放 IPv4 网卡。可通过 `PSI_ACCOUNT_BIND_IP` 显式选择服务网卡或保留回环地址。

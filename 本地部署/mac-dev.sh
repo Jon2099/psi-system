@@ -61,10 +61,15 @@ source "$workspace/psi-agent/.env.local"
 if [[ -f "$profile/account.env" ]]; then source "$profile/account.env"; fi
 set +a
 
+if [[ "${PSI_MAC_DEV_LOCAL_CONFIG:-0}" == 1 ]]; then
+  unset ACCOUNT_NACOS_ADDR ACCOUNT_NACOS_USERNAME ACCOUNT_NACOS_PASSWORD
+  unset AGENT_NACOS_URL AGENT_NACOS_USERNAME AGENT_NACOS_PASSWORD AGENT_NACOS_MODELS_DATA_ID
+fi
+
 if [[ "$action" == web ]]; then
   export PSI_MAC_DEV=1 VITE_ACCOUNT_ISSUER="$ACCOUNT_ISSUER" VITE_OIDC_CLIENT_ID="${PSI_DEV_OIDC_CLIENT_ID:-psi-mac-dev-web}"
   export VITE_AGENT_PATH=/agent/api/v1 VITE_FINANCE_PATH=/finance/api/v1
-  export VITE_AGENT_SCOPES='psi.inventory.read psi.lot.read psi.order.read finance.items.read finance.allocations.read finance.instructions.read finance.differences.read account.self.read'
+  export VITE_AGENT_SCOPES='offline_access psi.inventory.read psi.lot.read psi.order.read finance.items.read finance.allocations.read finance.instructions.read finance.differences.read account.self.read'
   exec npm --prefix "$workspace/psi-web" run dev -- --host 127.0.0.1 --port 5173 --strictPort
 fi
 

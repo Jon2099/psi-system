@@ -19,7 +19,7 @@ import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import build_opener, ProxyHandler
+from urllib.request import build_opener, ProxyHandler, Request
 
 HERE = Path(__file__).resolve().parent
 LOCAL = HERE / ".local"
@@ -29,6 +29,7 @@ SECRET_KEYS = (
     "PSI_POSTGRES_PASSWORD", "PSI_MIGRATION_PASSWORD", "PSI_RUNTIME_PASSWORD",
     "PSI_BUSINESS_PASSWORD", "PSI_FINANCE_PASSWORD", "PSI_AGENT_PASSWORD", "PSI_ACCOUNT_HMAC_KEY",
     "PSI_CLEANUP_PASSWORD", "PSI_DELIVERY_PASSWORD",
+    "PSI_NACOS_ADMIN_PASSWORD",
     "PSI_ACCOUNT_PROXY_TOKEN", "PSI_ACCOUNT_NAME_HMAC_KEY", "PSI_ACCOUNT_RATE_HMAC_KEY",
 )
 
@@ -63,6 +64,8 @@ def settings(args):
     if args.https_port:
         values["PSI_HTTPS_PORT"] = str(args.https_port)
     values.setdefault("PSI_HTTPS_PORT", "8443")
+    if values["PSI_ACCOUNT_HOST"] not in ("localhost", "127.0.0.1"):
+        values.setdefault("PSI_ACCOUNT_BIND_IP", "0.0.0.0")
     authority = values["PSI_ACCOUNT_HOST"]
     if values["PSI_HTTPS_PORT"] != "443":
         authority += ":" + values["PSI_HTTPS_PORT"]
@@ -131,35 +134,49 @@ def workload_certificate(name):
         return cert
 
 
-def provision_nacos(port):
+def provision_nacos(port, username, password):
     base = f"http://127.0.0.1:{int(port)}/nacos/v1"
     http = build_opener(ProxyHandler({}))
-    namespaces = base + "/console/namespaces"
+    credentials = urlencode({"username": username, "password": password}).encode()
     for attempt in range(30):
         try:
-            with http.open(namespaces, timeout=2) as result:
-                rows = json.load(result)["data"]
+            with http.open(base + "/auth/login", credentials, timeout=2) as result:
+                token = json.load(result)["accessToken"]
+                if not token:
+                    raise ValueError("r-nacos 管理员鉴权返回空令牌")
             break
+        except HTTPError as error:
+            if error.code in (400, 401, 403):
+                raise ValueError("r-nacos 拒绝管理员凭据，请检查已有数据卷的管理员设置") from None
+            if attempt == 29:
+                raise
         except (URLError, OSError):
             if attempt == 29:
                 raise
-            time.sleep(1)
+        time.sleep(1)
+
+    def request(path, data=None):
+        return http.open(Request(base + path, data=data, headers={"accessToken": token}), timeout=4)
+
+    namespaces = "/console/namespaces"
+    with request(namespaces) as result:
+        rows = json.load(result)["data"]
     if not any(row.get("namespace") == "dev" for row in rows):
         payload = urlencode({"customNamespaceId": "dev", "namespaceName": "dev",
                              "namespaceDesc": "PSI local development"}).encode()
-        with http.open(namespaces, payload, timeout=4) as result:
+        with request(namespaces, payload) as result:
             if result.read().strip() != b"true":
                 raise ValueError("r-nacos dev 命名空间创建失败")
-    configs = base + "/cs/configs"
+    configs = "/cs/configs"
     selector = {"dataId": "api.runtime.toml", "group": "PSI_ACCOUNT", "tenant": "dev"}
     try:
-        with http.open(configs + "?" + urlencode(selector), timeout=4):
+        with request(configs + "?" + urlencode(selector)):
             return
     except HTTPError as error:
         if error.code != 404:
             raise
     content = (HERE.parent / "account-server" / "config" / "default.toml").read_text()
-    with http.open(configs, urlencode({**selector, "type": "text", "content": content}).encode(), timeout=4) as result:
+    with request(configs, urlencode({**selector, "type": "text", "content": content}).encode()) as result:
         if result.read().strip() != b"true":
             raise ValueError("r-nacos 账号参数初始化失败")
 
@@ -224,7 +241,11 @@ def deploy(args):
         with (HERE / "postgres" / "provision.sql").open("rb") as sql:
             run(compose + ["exec", "-T", "postgres", "psql", "-X", "-v", "ON_ERROR_STOP=1",
                            "-U", "psi_postgres", "-d", "postgres"], stdin=sql)
-        provision_nacos(values.get("PSI_NACOS_PORT", os.environ.get("PSI_NACOS_PORT", "18848")))
+        provision_nacos(
+            os.environ.get("PSI_NACOS_PORT", values.get("PSI_NACOS_PORT", "18848")),
+            os.environ.get("PSI_NACOS_ADMIN_USERNAME", values.get("PSI_NACOS_ADMIN_USERNAME", "admin")),
+            os.environ.get("PSI_NACOS_ADMIN_PASSWORD", values["PSI_NACOS_ADMIN_PASSWORD"]),
+        )
         if args.migrate_only:
             run(compose + ["--profile", "account", "run", "--rm", "flyway"])
             prepare_audit(compose)

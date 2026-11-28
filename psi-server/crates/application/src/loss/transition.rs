@@ -125,7 +125,7 @@ pub async fn transition(
     verify_review(&mut tx, org, doc, &h, action).await?;
     let mut reply = json!({"id":doc,"status":next,"version":h.version+1});
     if action == Action::Post {
-        reply["posting_id"] = json!(post::apply(&mut tx, org, member, doc, h.business_date).await?);
+        reply["posting_id"] = json!(post::apply(&mut tx, org, member, doc).await?);
     } else {
         sqlx::query("UPDATE stock_doc SET status=$3,version=version+1,approved_by=$4 WHERE org_id=$1 AND id=$2")
             .bind(org).bind(doc).bind(next).bind((action==Action::Approve).then_some(member)).execute(&mut *tx).await?;

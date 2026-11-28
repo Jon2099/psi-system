@@ -1,4 +1,5 @@
 mod admin;
+mod authorize_limit;
 mod browser;
 mod client;
 mod delegation;
@@ -37,6 +38,7 @@ struct State {
     db: PgPool,
     login_db: PgPool,
     ticket_read_slots: Semaphore,
+    authorize_limit: authorize_limit::Limit,
     issuer: String,
     keys: SigningKeys,
     admission_keys: dpop::AdmissionKeys,
@@ -114,6 +116,61 @@ impl From<anyhow::Error> for Failure {
         tracing::error!("account cryptography operation failed");
         Self::unavailable()
     }
+}
+
+async fn trace_account_request(
+    axum::extract::State(app): axum::extract::State<App>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use tracing::Instrument;
+
+    let request_id = uuid::Uuid::now_v7().to_string();
+    let correlation_id = request
+        .headers()
+        .get("x-correlation-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .map(str::to_owned);
+    let source_ref = browser::trusted_source(&app, request.headers()).map(|source| {
+        format!(
+            "ip-hmac:{}",
+            hex::encode(account_identity::digest(
+                &app.rate_hmac,
+                "http-audit-source",
+                &[&source]
+            ))
+        )
+    });
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|path| path.as_str().to_owned());
+    let span = tracing::info_span!("account_http", %request_id, ?correlation_id, ?route);
+    let context = account_storage::AuditRequest {
+        request_id: Some(request_id.clone()),
+        correlation_id,
+        source_ref,
+    };
+    let mut response = account_storage::with_audit_request(
+        context,
+        async move {
+            let response = next.run(request).await;
+            tracing::info!(status = %response.status(), "request completed");
+            response
+        }
+        .instrument(span),
+    )
+    .await;
+    response.headers_mut().insert(
+        "x-request-id",
+        HeaderValue::from_str(&request_id).expect("UUID header"),
+    );
+    response
 }
 
 fn json_response(status: u16, value: Value) -> Response {
@@ -227,6 +284,7 @@ async fn main() -> Result<()> {
         db,
         login_db: pool(&url, 4).await?,
         ticket_read_slots: Semaphore::new(4),
+        authorize_limit: authorize_limit::Limit::new(),
         keys: signing_keys().await?,
         admission_keys: dpop::admission_keys()?,
         nonce_keys: dpop::NonceKeys::load()?,
@@ -261,6 +319,13 @@ async fn main() -> Result<()> {
             "dpop-nonce".parse()?,
             header::WWW_AUTHENTICATE,
         ]);
+    let style_hash = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(account_identity::sha256(browser::PAGE_CSS))
+    };
+    let csp = HeaderValue::from_str(&format!(
+        "default-src 'none'; style-src 'sha256-{style_hash}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    ))?;
     let internal_state = state.clone();
     let delivery_state = state.clone();
     let routes = Router::new()
@@ -281,6 +346,10 @@ async fn main() -> Result<()> {
         .merge(admin::routes())
         .merge(client::routes())
         .layer(cors)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            trace_account_request,
+        ))
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
@@ -292,9 +361,7 @@ async fn main() -> Result<()> {
         ))
         .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(
-                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-            ),
+            csp,
         ))
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -355,15 +422,8 @@ async fn signing_keys() -> Result<SigningKeys> {
 }
 
 fn hmac_key(name: &str) -> Result<Vec<u8>> {
-    let key = hex::decode(
-        env::var(name)
-            .or_else(|_| env::var("ACCOUNT_HMAC_KEY"))
-            .with_context(|| format!("read {name}"))?,
-    )?;
-    anyhow::ensure!(
-        key.len() >= 32,
-        "ACCOUNT_HMAC_KEY must contain at least 32 bytes"
-    );
+    let key = hex::decode(env::var(name).with_context(|| format!("read {name}"))?)?;
+    anyhow::ensure!(key.len() >= 32, "{name} must contain at least 32 bytes");
     Ok(key)
 }
 

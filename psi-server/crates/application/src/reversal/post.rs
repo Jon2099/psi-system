@@ -118,10 +118,6 @@ async fn reverse_stock(
             .bind(org).bind(leg.bucket_id).bind(Uuid::now_v7()).bind(posting).bind(doc).bind(leg.line).bind(leg.leg_no)
             .bind(&leg.qty).bind(leg.value).bind(time).execute(&mut *db).await?;
     }
-    sqlx::query("INSERT INTO report_dirty(org_id,business_date,warehouse_id,sku_id,lot_id,quality)
-        SELECT DISTINCT e.org_id,d.business_date,e.warehouse_id,e.sku_id,e.lot_id,e.quality FROM stock_entry e JOIN stock_doc d ON (d.org_id,d.id)=(e.org_id,e.doc_id)
-        WHERE e.org_id=$1 AND e.posting_id=$2 ON CONFLICT(org_id,warehouse_id,sku_id,lot_id,quality,business_date)
-        DO UPDATE SET version=report_dirty.version+1,marked_at=excluded.marked_at").bind(org).bind(posting).execute(db).await?;
     Ok(())
 }
 
@@ -310,11 +306,7 @@ pub(super) async fn apply(
         .bind(doc)
         .execute(&mut *db)
         .await?;
-        sqlx::query("UPDATE posting SET sealed_at=clock_timestamp() WHERE org_id=$1 AND id=$2")
-            .bind(org)
-            .bind(posting)
-            .execute(db)
-            .await?;
+        crate::stock::seal_posting(db, org, posting).await?;
     }
     Ok(())
 }

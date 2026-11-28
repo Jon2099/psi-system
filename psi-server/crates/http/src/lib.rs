@@ -442,6 +442,7 @@ enum Error {
     Semantic,
     Invalid,
     ReportExpired,
+    CommandReceiptExpired,
     TraceExportExpired,
     RateLimited,
     ReportRange,
@@ -460,6 +461,11 @@ impl Error {
                 StatusCode::BAD_REQUEST,
                 "REPORT_RANGE_TOO_LARGE",
                 "请拆分查询时间或对象范围",
+            ),
+            Self::CommandReceiptExpired => (
+                StatusCode::GONE,
+                "COMMAND_RECEIPT_EXPIRED",
+                "原命令回执已过保留期，请核对业务结果",
             ),
             Self::ReportExpired => (
                 StatusCode::GONE,
@@ -605,19 +611,20 @@ async fn trace_request(
         .get::<axum::extract::MatchedPath>()
         .cloned();
     let method = req.method().clone();
-    let req_id = req
-        .headers()
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_graphic()))
-        .map(str::to_owned)
-        .unwrap_or_else(|| Uuid::now_v7().to_string());
-    let correlation = req
-        .headers()
-        .get("x-correlation-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty() && s.len() <= 128)
-        .map(str::to_owned);
+    let req_id = Uuid::now_v7().to_string();
+    let correlation = ["x-correlation-id", "x-request-id"]
+        .iter()
+        .find_map(|header| {
+            req.headers()
+                .get(*header)
+                .and_then(|value| value.to_str().ok())
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 128
+                        && id.bytes().all(|byte| byte.is_ascii_graphic())
+                })
+                .map(str::to_owned)
+        });
     req.extensions_mut().insert(RequestIds {
         id: req_id.clone(),
         correlation: correlation.clone(),
@@ -625,13 +632,12 @@ async fn trace_request(
     let mut res = next.run(req).await;
     if let Some(error) = res.extensions().get::<Error>().cloned() {
         let (status, code, message) = error.details();
-        let mut body = json!({"code":code,"message":message,"request_id":req_id,"retryable":status==StatusCode::SERVICE_UNAVAILABLE});
+        let mut body = json!({"code":code,"message":message,"request_id":req_id,"retryable":matches!(status, StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS)});
         if let Error::AlreadyReversed(Some(id)) = error {
-            body["reversal_id"] = json!(id);
+            body["details"] = json!({"reversal_id": id});
         }
         if let Error::LotExpired(line, lot) | Error::LotRecalled(line, lot) = error {
-            body["line_id"] = json!(line);
-            body["lot_id"] = json!(lot);
+            body["details"] = json!({"line_id": line, "lot_id": lot});
         }
         if let Error::ReversalDependency(ref blockers) = error {
             body["details"] = blockers.clone();
@@ -859,8 +865,8 @@ async fn warehouses(
     let (mut tx, member) = catalog_reader(&app, &user, org, true).await?;
     let rows = sqlx::query_as::<_, Warehouse>(
         "SELECT w.id,w.code,w.name,w.enabled FROM warehouse w
-        JOIN warehouse_grant g ON g.org_id=w.org_id AND g.warehouse_id=w.id
-        WHERE w.org_id=$1 AND g.member_id=$2 AND NOT w.system_managed
+        JOIN business_warehouse_grant g ON g.org_id=w.org_id AND g.warehouse_id=w.id
+        WHERE w.org_id=$1 AND g.member_id=$2
         AND ($3::boolean IS NULL OR w.enabled=$3) AND ($4::uuid IS NULL OR w.id>$4)
         AND (strpos(lower(w.code),lower($5))>0 OR strpos(lower(w.name),lower($5))>0)
         ORDER BY w.id LIMIT $6",
@@ -891,8 +897,8 @@ async fn warehouse(
     let id = Uuid::parse_str(&id).map_err(|_| Error::Invalid)?;
     let (mut tx, member) = catalog_reader(&app, &user, org, true).await?;
     let row=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',w.id,'code',w.code,'name',w.name,'enabled',w.enabled,'timezone',w.timezone,'kind',w.kind)
-        FROM warehouse w JOIN warehouse_grant g ON g.org_id=w.org_id AND g.warehouse_id=w.id
-        WHERE w.org_id=$1 AND w.id=$2 AND g.member_id=$3 AND NOT w.system_managed")
+        FROM warehouse w JOIN business_warehouse_grant g ON g.org_id=w.org_id AND g.warehouse_id=w.id
+        WHERE w.org_id=$1 AND w.id=$2 AND g.member_id=$3")
         .bind(org).bind(id).bind(member).fetch_optional(&mut *tx).await?.ok_or(Error::Hidden)?;
     tx.commit().await?;
     Ok(Json(row))

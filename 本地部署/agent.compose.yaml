@@ -93,7 +93,7 @@ services:
       AGENT_GATEWAY_URL: https://agent-gateway:9443/mcp
       AGENT_PROBE_BIND: 127.0.0.1:9080
       AGENT_VAULT_URL: https://agent-api:9443/internal/vault
-      AGENT_NACOS_URL: ${PSI_AGENT_NACOS_URL:-http://nacos:8848}
+      AGENT_NACOS_URL: ${PSI_AGENT_NACOS_URL:-}
       AGENT_NACOS_NAMESPACE: ${PSI_AGENT_NACOS_NAMESPACE:-dev}
       AGENT_NACOS_GRPC_PORT: ${PSI_AGENT_NACOS_GRPC_PORT:-}
       AGENT_NACOS_USERNAME: ${PSI_AGENT_NACOS_USERNAME:-}
@@ -143,6 +143,11 @@ services:
         VITE_PSI_PATH: ${PSI_AGENT_PSI_PATH-/api/v1}
         VITE_FINANCE_PATH: ${PSI_AGENT_FINANCE_PATH:-}
         VITE_AGENT_SCOPES: ${PSI_AGENT_WEB_SCOPES:-offline_access psi.inventory.read psi.lot.read psi.order.read account.self.read}
+        VITE_ACCOUNT_ISSUER: ${PSI_WORKBENCH_ACCOUNT_ISSUER:-}
+        VITE_BUSINESS_REFRESH: ${PSI_WORKBENCH_BUSINESS_REFRESH:-true}
+        VITE_OIDC_CLIENT_ID: ${PSI_WORKBENCH_OIDC_CLIENT_ID:-}
+    environment:
+      WORKBENCH_ACCOUNT_ORIGIN: ${PSI_WORKBENCH_ACCOUNT_ORIGIN:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/agent"]

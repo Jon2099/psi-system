@@ -6,7 +6,7 @@ const macDevelopment = process.env.PSI_MAC_DEV === '1'
 const cert = process.env.PSI_DEV_TLS_CERT
 const key = process.env.PSI_DEV_TLS_KEY
 const accountToken = process.env.ACCOUNT_PROXY_TOKEN
-const accountRoutes = '^/(?:oauth/|session/|admin/|\.well-known/|assets/account/|(?:jwks(?:\.json)?|readyz|healthz)(?:[?]|$))'
+const accountRoutes = String.raw`^/(?:oauth/|session/|admin/|\.well-known/|assets/account/|(?:jwks(?:\.json)?|readyz|healthz|activation/complete|password/reset/complete|me/password)(?:\?|$))`
 const proxy: Record<string, string | ProxyOptions> = {
   '/api/v1': 'http://127.0.0.1:56809',
   '/finance/api/v1': {
