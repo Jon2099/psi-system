@@ -116,7 +116,24 @@ function draftStatus(rejectedMutation = false): 'pending' | 'editing' | 'rejecte
   if (operation.value) return rejectedMutation && !operation.value.uncertain ? 'rejected' : 'pending'
   if (firstLine.value) return 'editing'
 }
-defineExpose({ canLeave, draftStatus })
+function openSource(orderId: string | null, receiptId: string | null): boolean {
+  if (!detailOpen.value) return false
+  if (orderId && order.value?.id === orderId) {
+    detailScroll.value?.scrollTo({ top: 0 })
+    detailHeading.value?.focus()
+    return true
+  }
+  if (receiptId && receipt.value?.id === receiptId && receipt.value.kind === 'receipt') {
+    receiptHeading.value?.focus()
+    return true
+  }
+  if (receiptId && sourceDocuments.value.some(item => item.kind === 'receipt' && item.id === receiptId)) {
+    void showReceipt(receiptId)
+    return true
+  }
+  return false
+}
+defineExpose({ canLeave, draftStatus, openSource })
 
 function beforeUnload(event: BeforeUnloadEvent): void {
   event.preventDefault()

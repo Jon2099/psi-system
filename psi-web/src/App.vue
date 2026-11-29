@@ -178,12 +178,27 @@ function chooseDomain(value: Domain, purchase = false, order = '', source?: URL)
   domain.value = value
   purchasing.value = purchase
   payoutOrder.value = order
-  if (source) navigate(source, 'push')
+  if (source) {
+    navigate(source, 'push')
+    navigationRevision.value += 1
+  }
   else updateUrl(true, 'push')
 }
 
 function openStockSource(href: string | undefined): void {
   if (href) chooseDomain('psi', true, '', new URL(href, location.origin))
+}
+
+function openAgentRecord(href: string): void {
+  const url = new URL(href, location.origin)
+  if (url.origin !== location.origin || url.searchParams.get('org') !== orgId.value) return
+  if (url.pathname === '/purchasing/receipts') {
+    if (purchasePage.value?.openSource(url.searchParams.get('order'), url.searchParams.get('receipt'))) return
+    openStockSource(href)
+  }
+  else if (url.pathname === '/finance' && servicePaths.finance) {
+    chooseDomain('finance', false, '', url)
+  }
 }
 
 function dropAgentCredential(): Promise<void> {
@@ -768,7 +783,7 @@ const writeFinance = scopedWriter('finance')
               :preferences-page="agentPage === 'preferences'" :navigation-revision="navigationRevision"
               :organization="workspace.name" :org-id="orgId" :pending="agentPending" :authorization-notice="agentNotice"
               :catalogue="workspace.domains.includes('psi') ? readInventory : undefined" :can-open-purchase-payment="canOpenPurchasePayment"
-              @authorize="allowAgent" @open-purchase-payment="openPurchasePayment"
+              @authorize="allowAgent" @open-record="openAgentRecord" @open-purchase-payment="openPurchasePayment"
               @show-preferences="openAgentPage('preferences')" @show-conversation="openAgentPage()" />
             <PurchaseReceipts v-else-if="purchaseAccess && domain === 'psi' && purchasing"
               :key="`${orgId}:${navigationRevision}`" ref="purchasePage" :read="readInventory" :write="writePurchase"
@@ -776,7 +791,8 @@ const writeFinance = scopedWriter('finance')
               @ask="openAgentPanel" @close-assistant="closeAgentPanel">
               <template #assistant>
                 <AgentView v-if="agentOverPurchase && agentPanelProps" :key="orgId" v-bind="agentPanelProps"
-                  @authorize="allowAgent" @close="closeAgentPanel" @open-purchase-payment="openPurchasePayment" />
+                  @authorize="allowAgent" @close="closeAgentPanel" @open-record="openAgentRecord"
+                  @open-purchase-payment="openPurchasePayment" />
               </template>
             </PurchaseReceipts>
             <InventoryView v-else-if="inventoryAccess && domain === 'psi' && !purchasing" :key="`${orgId}:${navigationRevision}`" :read="readInventory"
@@ -805,7 +821,8 @@ const writeFinance = scopedWriter('finance')
             </div>
           </div>
           <AgentView v-if="!agentOverPurchase && agentPanelProps" :key="orgId" v-bind="agentPanelProps"
-            @authorize="allowAgent" @close="closeAgentPanel" @open-purchase-payment="openPurchasePayment" />
+            @authorize="allowAgent" @close="closeAgentPanel" @open-record="openAgentRecord"
+            @open-purchase-payment="openPurchasePayment" />
         </div>
       </template>
     </main>

@@ -1,0 +1,11 @@
+services:
+  agent-worker:
+    environment:
+      AGENT_NACOS_URL: ${PSI_AGENT_NACOS_URL:-http://nacos:8848}
+      AGENT_NACOS_NAMESPACE: ${PSI_AGENT_NACOS_NAMESPACE:-dev}
+      AGENT_NACOS_USERNAME: ${PSI_AGENT_NACOS_USERNAME:?set in .local/compose.env}
+      AGENT_NACOS_PASSWORD: ${PSI_AGENT_NACOS_PASSWORD:?set in .local/compose.env}
+      AGENT_NACOS_MODELS_DATA_ID: ${PSI_AGENT_NACOS_MODELS_DATA_ID:-worker.models.json}
+      AGENT_NACOS_MODEL_ORIGIN: ${PSI_AGENT_NACOS_MODEL_ORIGIN:-https://opencode.ai}
+      AGENT_MODELS_JSON: ""
+      AGENT_MODELS_FILE: ""

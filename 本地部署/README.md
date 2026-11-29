@@ -53,11 +53,21 @@ docker compose --env-file .local/compose.env --profile account run --rm flyway i
 
 启动时先检查工作台容器能够提供 `/agent`，随后应用 Caddy 网关配置。
 
+### 树莓派 Nacos 模型目录
+
+在树莓派的私有文件 `本地部署/.local/compose.env` 中填写 `PSI_AGENT_NACOS_USERNAME` 和 `PSI_AGENT_NACOS_PASSWORD`，使用能读取模型目录所在命名空间的 Nacos 账号。保留此文件及 Nacos 数据卷以供重部署。Compose 覆盖文件 [agent-nacos.compose.yaml](agent-nacos.compose.yaml) 默认使用 Docker 网络中的 `http://nacos:8848`，读取 `dev / PSI_AGENT / worker.models.json`，允许的供应商来源为 `https://opencode.ai`。如部署环境有不同的地址、命名空间、目录名或供应商来源，可分别用 `PSI_AGENT_NACOS_URL`、`PSI_AGENT_NACOS_NAMESPACE`、`PSI_AGENT_NACOS_MODELS_DATA_ID` 和 `PSI_AGENT_NACOS_MODEL_ORIGIN` 覆盖。
+
+用 `agent_setup.py` 部署时在原命令追加 `--models-from-nacos`。脚本会在私有环境文件中保存 `PSI_AGENT_MODELS_FROM_NACOS=true`，之后重跑会自动沿用。直接用 Compose 重部署树莓派时，从 `本地部署` 目录执行，沿用现有项目名、`--env-file .local/compose.env` 和镜像覆盖配置，并将 `-f agent-nacos.compose.yaml` 放在最后一个 `-f` 参数。模型由对话后台统一从 Nacos 读取。
+
+模型主备、供应商凭据和企业授权在 Nacos 模型目录中维护。发布模型目录时递增 `revision`。对话后台启动时加载目录，此后每 10 秒重新读取，新的对话轮次会自动采用已生效的修订。可在 `agent-worker` 日志中核对加载的修订。
+
 ## Mac 原生开发与树莓派数据库
 
 Mac 原生进程可以直接连接树莓派的 PSI PostgreSQL。已有 PostgreSQL 的回环映射继续供树莓派本机使用。将 [LAN 映射配置](mac-dev.compose.yaml) 放入树莓派的现有 PSI Compose 目录，并将 [转发程序](postgres/postgres-lan.py) 复制到远端 `.local/mac-dev/postgres-lan.py`。在树莓派设置 `PSI_MAC_DEV_LAN_IP` 为设备的局域网地址，再使用现有 PSI 项目名和环境文件运行 `docker compose -p psi-local --env-file .local/compose.env -f compose.yaml -f mac-dev.compose.yaml up -d --no-deps postgres-mac-dev`。Mac 的开发连接串指向树莓派的 LAN 地址与端口，数据库仍按 PSI、财务、Agent 和凭据库分开。
 
 Mac 的数据库连接串放在私有的 `本地部署/.local/mac-dev/database.env`。加载文件后，在 Mac 分别运行 `psi-migrate`、`finance-server migrate` 和 `psi-agent-service migrate`，再启动本地进程。r-nacos 可通过 SSH 转发回环端口 `18848` 和 `19848`，Agent 的模型配置与本地密钥见 [Agent 启动说明](../psi-agent/README.md#本地启动)。
+
+Mac 对话后台读取树莓派的模型目录时，可在私有文件 `本地部署/.local/mac-dev/agent-nacos.env` 中设置 `AGENT_NACOS_URL=http://127.0.0.1:18848`、`AGENT_NACOS_GRPC_PORT=19848`、`AGENT_NACOS_NAMESPACE`、`AGENT_NACOS_MODELS_DATA_ID`、`AGENT_NACOS_MODEL_ORIGIN` 及 Nacos 读取账号密码。此文件覆盖 `psi-agent/.env.local` 中的同名设置，重启本地 Worker 后即可直读模型目录。
 
 需要从局域网直接打开 r-nacos 网页后台时，在树莓派的 `本地部署/.local/compose.env` 中将 `PSI_NACOS_CONSOLE_BIND` 设为树莓派的 LAN 地址。`PSI_NACOS_CONSOLE_PORT` 默认 `20848`。从 `本地部署` 目录执行 `docker compose --env-file .local/compose.env -f compose.yaml up -d --no-deps nacos` 应用映射。当前开发树莓派的后台地址为 `http://192.168.31.56:20848/rnacos/`。
 

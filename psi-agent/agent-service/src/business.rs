@@ -733,6 +733,20 @@ impl Plan {
         }
     }
 
+    pub(crate) fn assistant_identity() -> Self {
+        let mut plan = Self::empty(None, Filters::default());
+        plan.clarification(
+            "我是经营助手，能帮助您查询库存、采购与销售履约、财务往来和账号状态，并查看您有权限访问的数据依据。",
+        );
+        plan
+    }
+
+    pub(crate) fn unclear_reference_question() -> Self {
+        let mut plan = Self::empty(None, Filters::default());
+        plan.clarification("请说明要核对这份单据的哪项业务信息，例如收货数量或付款状态。");
+        plan
+    }
+
     pub fn history_clarification(filters: Filters, offers: Vec<crate::recall::Offered>) -> Self {
         let mut plan = Self::empty(None, filters);
         plan.clarification(if offers.is_empty() {
@@ -1899,7 +1913,7 @@ pub fn plan(
     });
     let inferred = inferred.filter(|_| !new_topic && pending_metric.is_none());
     let previous_intent = followup.and_then(|previous| previous.intent);
-    let intent = classified.or(inferred).or(previous_intent).or_else(|| {
+    let intent = inferred.or(classified).or(previous_intent).or_else(|| {
         input
             .context
             .reference
@@ -1932,10 +1946,10 @@ pub fn plan(
     plan.uses_previous = inherited.is_some() || pending_metric.is_some();
     plan.mark_input_filters(input, inherited);
     if intent.is_some() {
-        let source = if classified.is_some() {
-            Source::Message
-        } else if inferred.is_some() {
+        let source = if inferred.is_some() {
             Source::Model
+        } else if classified.is_some() {
+            Source::Message
         } else if previous_intent.is_some() {
             Source::inherited()
         } else {
@@ -4341,6 +4355,23 @@ mod tests {
             },
             None,
         )
+    }
+
+    #[test]
+    fn model_info_and_unrecognized_reference_do_not_plan_business_reads() {
+        let identity = Plan::assistant_identity();
+        assert!(
+            identity
+                .clarification
+                .as_deref()
+                .unwrap()
+                .starts_with("我是经营助手，能帮助您")
+        );
+        for plan in [identity, Plan::unclear_reference_question()] {
+            assert!(plan.intent.is_none());
+            assert!(plan.calls.is_empty());
+            assert!(plan.filters.reference.is_none());
+        }
     }
 
     #[test]

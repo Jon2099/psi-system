@@ -9,7 +9,7 @@ use crate::{
     db::{self, Run},
     gateway::WorkerTools,
     history::{History, Visibility},
-    model::Models,
+    model::{AssistantIntent, IntentDecision, Models},
     policy::{Policy, Review as PolicyReview},
     recall::{self, Target as RecallTarget},
     setting,
@@ -1049,22 +1049,32 @@ impl Worker {
         let warehouse = preferred
             .filter(|value| review.value(value).is_ok())
             .and_then(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()));
-        let mut inferred: Option<Intent> = None;
+        let has_reference = input.context.reference.is_some();
+        let classified = business::classify(&input.text);
         let can_inherit_intent =
             prior.is_some_and(|plan| plan.intent.is_some()) && business::is_followup(&input.text);
-        if !input.text.is_empty()
-            && business::classify(&input.text).is_none()
-            && !can_inherit_intent
+        let needs_inference = !input.text.trim().is_empty()
+            && (has_reference || classified.is_none() && !can_inherit_intent)
             && !business::inventory_topic(&input.text)
             && !business::continues_inventory_metric(&input.text, prior)
-            && input.context.reference.is_none()
+            && reply_anchor.is_none()
             && !input.context.clears_scope()
             && input.context.inventory_grouping.is_none()
-            && resume_from.is_none()
-            && self.models.configured(run.org_id)
-        {
-            inferred = self.models.infer(&self.db, run, &history).await?;
-        }
+            && resume_from.is_none();
+        let inferred = if needs_inference && self.models.configured(run.org_id) {
+            match self.models.infer(&self.db, run, &history).await? {
+                Some(IntentDecision::Business(intent)) => Some(intent),
+                Some(IntentDecision::Assistant(AssistantIntent::AssistantIdentity)) => {
+                    return Ok((Plan::assistant_identity(), revision));
+                }
+                None if has_reference => return Ok((Plan::unclear_reference_question(), revision)),
+                None => None,
+            }
+        } else if needs_inference && has_reference && classified.is_none() {
+            return Ok((Plan::unclear_reference_question(), revision));
+        } else {
+            None
+        };
         let calendar = if let Some(origin) = reply_anchor {
             calendar(
                 origin.received_at,

@@ -27,7 +27,10 @@ const props = defineProps<{
   catalogue?: ScopedRead
   canOpenPurchasePayment?: boolean
 }>()
-const emit = defineEmits<{ authorize: [], close: [], openPurchasePayment: [order: string], showPreferences: [], showConversation: [] }>()
+const emit = defineEmits<{
+  authorize: [], close: [], openRecord: [href: string],
+  openPurchasePayment: [order: string], showPreferences: [], showConversation: [],
+}>()
 const heading = useId()
 const titleElement = ref<HTMLElement>()
 const composer = useId()
@@ -881,7 +884,7 @@ async function record(run: string, item: Evidence): Promise<void> {
     const url = new URL(route, location.origin)
     url.searchParams.set('org', props.orgId)
     url.searchParams.set(param, target.id)
-    location.assign(url)
+    emit('openRecord', url.href)
   }
   catch (error) {
     if (signal.aborted) return
@@ -1237,7 +1240,7 @@ onUnmounted(() => {
               <div class="agent-question"><p>{{ turn.text }}</p><time :datetime="turn.received_at">{{ displayLocalTime(turn.received_at) }}</time></div>
               <div class="agent-reply">
                 <div class="agent-reply-heading">
-                  <h3>{{ turn.status === 'clarification' ? '请确认查询条件' : '经营助手' }}</h3>
+                  <h3>经营助手</h3>
                   <p v-if="active(turn.status)" role="status">
                     {{ pausedProgress.has(turn.run_id) ? '暂时无法更新进度' : stage[turn.run_id] || statusText[turn.status] }}
                   </p>
@@ -1385,7 +1388,8 @@ onUnmounted(() => {
                     <div v-for="field in card.references" :key="field.key"><dt>{{ field.label }}</dt><dd class="code">{{ field.value }}</dd></div>
                   </dl>
                 </details>
-                <a v-if="card.href" :href="card.href" class="evidence-card-link">打开当前收货单</a>
+                <button v-if="card.href" type="button" class="text-button evidence-card-link"
+                  @click="emit('openRecord', card.href)">打开当前收货单</button>
               </li>
             </ol>
             <p v-else-if="evidence.page && !readingEvidence">当前没有可显示的明细行。</p>
@@ -1675,7 +1679,7 @@ onUnmounted(() => {
 .evidence-card-metrics dd { font-size: 16px; font-weight: 600; }
 .evidence-card-fields dd { font-size: 13px; }
 .evidence-card details[open] .evidence-card-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); }
-.evidence-card-link { color: var(--accent); font-size: 13px; font-weight: 500; text-underline-offset: 3px; }
+.evidence-card-link { color: var(--accent); font-size: 13px; font-weight: 500; }
 .agent-composer {
   background: var(--surface);
   border: 1px solid var(--control);

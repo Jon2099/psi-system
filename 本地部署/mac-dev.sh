@@ -57,7 +57,8 @@ umask 077
 set -a
 source "$profile/database.env"
 source "$profile/service.env"
-source "$workspace/psi-agent/.env.local"
+if [[ -f "$workspace/psi-agent/.env.local" ]]; then source "$workspace/psi-agent/.env.local"; fi
+if [[ -f "$profile/agent-nacos.env" ]]; then source "$profile/agent-nacos.env"; fi
 if [[ -f "$profile/account.env" ]]; then source "$profile/account.env"; fi
 set +a
 

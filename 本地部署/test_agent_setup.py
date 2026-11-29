@@ -3,7 +3,46 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from agent_setup import startup_file_digests
+from agent_setup import configure_nacos_models, startup_file_digests
+
+
+class NacosModelsTest(unittest.TestCase):
+    def test_explicit_selection_persists_for_redeployment(self):
+        values = {
+            "PSI_AGENT_NACOS_USERNAME": "fixture-reader",
+            "PSI_AGENT_NACOS_PASSWORD": "fixture-password",
+            "PSI_AGENT_MODELS_FILE": "/run/psi/old-snapshot.json",
+        }
+        self.assertTrue(configure_nacos_models(values, requested=True))
+        self.assertEqual(values["PSI_AGENT_MODELS_FROM_NACOS"], "true")
+        self.assertNotIn("PSI_AGENT_MODELS_FILE", values)
+        self.assertTrue(configure_nacos_models(values.copy(), requested=False))
+
+    def test_nacos_selection_requires_both_private_credentials(self):
+        for username, password, missing in (
+            ("", "fixture-password", "USERNAME"),
+            ("fixture-reader", " ", "PASSWORD"),
+        ):
+            with self.subTest(missing=missing):
+                values = {
+                    "PSI_AGENT_NACOS_USERNAME": username,
+                    "PSI_AGENT_NACOS_PASSWORD": password,
+                    "PSI_AGENT_MODELS_FILE": "/run/psi/existing.json",
+                }
+                original = values.copy()
+                with self.assertRaisesRegex(ValueError, f"PSI_AGENT_NACOS_{missing}"):
+                    configure_nacos_models(values, requested=True)
+                self.assertEqual(values, original)
+
+    def test_other_deployments_keep_their_existing_model_configuration(self):
+        values = {
+            "PSI_AGENT_NACOS_USERNAME": "fixture-runtime-reader",
+            "PSI_AGENT_NACOS_PASSWORD": "fixture-password",
+            "PSI_AGENT_MODELS_FILE": "/run/psi/models.json",
+        }
+        original = values.copy()
+        self.assertFalse(configure_nacos_models(values, requested=False))
+        self.assertEqual(values, original)
 
 
 class StartupFilesTest(unittest.TestCase):

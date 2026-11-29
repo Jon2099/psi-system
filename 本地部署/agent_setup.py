@@ -128,6 +128,17 @@ def startup_file_digests(services):
     return digests
 
 
+def configure_nacos_models(values, requested):
+    if not requested and values.get("PSI_AGENT_MODELS_FROM_NACOS") != "true":
+        return False
+    for key in ("PSI_AGENT_NACOS_USERNAME", "PSI_AGENT_NACOS_PASSWORD"):
+        if not values.get(key, "").strip():
+            raise ValueError(f"请在 .local/compose.env 配置 {key}")
+    values["PSI_AGENT_MODELS_FROM_NACOS"] = "true"
+    values.pop("PSI_AGENT_MODELS_FILE", None)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--psi-mcp", help="由 Docker 网络访问的进销存 MCP HTTPS 地址")
@@ -135,6 +146,7 @@ def main():
     parser.add_argument("--finance-mcp", help="由 Docker 网络访问的财务 MCP HTTPS 地址")
     parser.add_argument("--finance-web", help="由 Docker 网络访问的财务 HTTP 上游")
     parser.add_argument("--payment-mcp", help="由 Docker 网络访问的支付 MCP HTTPS 地址")
+    parser.add_argument("--models-from-nacos", action="store_true", help="从 Nacos 读取模型目录并保留此设置")
     args = parser.parse_args()
     if not ENV.exists():
         parser.error("先用 setup.py 初始化本地账号服务")
@@ -142,6 +154,10 @@ def main():
     with (LOCAL / "setup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         values = dict(line.split("=", 1) for line in ENV.read_text().splitlines())
+        try:
+            use_nacos_models = configure_nacos_models(values, args.models_from_nacos)
+        except ValueError as error:
+            parser.error(str(error))
         values.setdefault("PSI_AGENT_VAULT_PASSWORD", secrets.token_hex(32))
         values.setdefault("PSI_ACCOUNT_DPOP_NONCE_KEY", secrets.token_hex(32))
         for key in ["EDGE_TOKEN", "DPOP_NONCE_KEY", "CURSOR_KEY", "VAULT_KEY", "REDIS_CONTEXT_KEY"]:
@@ -173,6 +189,8 @@ def main():
 
         base = compose_base(False)
         compose = base + ["-f", "agent.compose.yaml"]
+        if use_nacos_models:
+            compose += ["-f", "agent-nacos.compose.yaml"]
         with tempfile.NamedTemporaryFile(dir=LOCAL) as staged:
             staged.write("".join(f"{key}={value}\n" for key, value in values.items()).encode())
             staged.flush()
