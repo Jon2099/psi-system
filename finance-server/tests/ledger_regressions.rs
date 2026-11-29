@@ -48,6 +48,7 @@ async fn setup() -> Session {
         account: None,
         psi: None,
         cursor_key: [9; 32],
+        organization_names: Default::default(),
     };
     tokio::spawn(async move {
         axum::serve(listener, router(app)).await.unwrap();
@@ -83,6 +84,22 @@ async fn closed_account_rejects_new_settlements_but_allows_replay() {
         .call("POST", "/settlements", settlement.clone())
         .await;
     assert_eq!(status, 201, "{body}");
+
+    let mut changed = settlement.clone();
+    changed["amount_minor"] = json!("101");
+    let (status, conflict) = session.call("POST", "/settlements", changed).await;
+    assert_eq!(status, 409, "{conflict}");
+    assert_eq!(conflict["code"], "BANK_FLOW_CONFLICT");
+    assert_eq!(conflict["details"]["settlement_id"], body["settlement_id"]);
+    let (status, original) = session
+        .call(
+            "GET",
+            &format!("/settlements/{}", body["settlement_id"].as_str().unwrap()),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{original}");
+    assert_eq!(original["amount_minor"], "100");
 
     let (status, closed) = session
         .call(

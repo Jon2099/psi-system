@@ -93,7 +93,10 @@ pub async fn register(conn: &mut PgConnection, actor: &Actor, body: Value) -> Re
     ).bind(actor.org).bind(req.bank_account_id).bind(bank_ref).fetch_optional(&mut *conn).await?;
     if let Some((id, original)) = prior {
         if original != hash {
-            return Err(Error::conflict("BANK_FLOW_CONFLICT"));
+            return Err(Error {
+                details: json!({"settlement_id":id}),
+                ..Error::conflict("BANK_FLOW_CONFLICT")
+            });
         }
         return Ok(json!({"settlement_id":id,"item_id":id,"status":"draft","version":1}));
     }

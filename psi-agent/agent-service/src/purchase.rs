@@ -129,6 +129,7 @@ struct ReturnCredit {
     source_line: Uuid,
     original_item: Uuid,
     available_minor: i128,
+    remaining_minor: i128,
 }
 
 struct PaymentProof {
@@ -144,6 +145,7 @@ fn payment_proof(
     observations: Observations<'_>,
     debit: Uuid,
     mut cutoff: LedgerCutoff,
+    direction: &str,
 ) -> Option<PaymentProof> {
     let (evidence, response) = observations.iter().find(|(source, _)| {
         source.call.tool == Tool::FinanceSettlementEvidence
@@ -155,7 +157,7 @@ fn payment_proof(
         || id(&settlement["settlement_id"]) != Some(debit)
         || settlement["simulated"] != false
         || settlement["status"] != "posted"
-        || settlement["direction"] != "out"
+        || settlement["direction"] != direction
         || settlement["book"] != "supplier"
         || settlement["currency"] != "CNY"
         || !matches!(
@@ -175,6 +177,90 @@ fn payment_proof(
         channel: settlement["source"] == "payment",
         instruction: id(&settlement["instruction_id"]),
     })
+}
+
+fn active_allocations(rows: Vec<&Value>) -> Option<Vec<(&Value, i128)>> {
+    let mut active = BTreeMap::new();
+    let mut reversed = BTreeMap::new();
+    for row in rows {
+        let amount = integer(&row["amount_minor"])?;
+        if amount <= 0 {
+            return None;
+        }
+        let (entries, key) = match row["direction"].as_str()? {
+            "forward" => (&mut active, "allocation_id"),
+            "reverse" => (&mut reversed, "reverses_allocation_id"),
+            _ => return None,
+        };
+        if entries.insert(id(&row[key])?, (row, amount)).is_some() {
+            return None;
+        }
+    }
+    for (original, (row, amount)) in reversed {
+        let (forward, booked) = active.remove(&original)?;
+        if amount != booked
+            || row["debit"] != forward["debit"]
+            || row["credit"] != forward["credit"]
+        {
+            return None;
+        }
+    }
+    Some(active.into_values().collect())
+}
+
+fn receipt_refunds(
+    observations: Observations<'_>,
+    item: Uuid,
+    credit: &ReturnCredit,
+    partner: Uuid,
+    cutoff: &mut LedgerCutoff,
+    dependencies: &mut BTreeSet<Uuid>,
+    refunds: &BTreeMap<Uuid, i128>,
+) -> Option<BTreeMap<Uuid, i128>> {
+    let rows = finance_rows(
+        observations,
+        Tool::FinanceAllocationTrace,
+        "item_id",
+        item,
+        dependencies,
+        cutoff,
+    )?;
+    if rows.iter().any(|row| {
+        id(&row["debit_item_id"]) != Some(item)
+            || row["debit"]["kind"] != "open_item"
+            || id(&row["debit"]["id"]) != Some(item)
+            || id(&row["partner_id"]) != Some(partner)
+            || row["book"] != "supplier"
+            || row["currency"] != "CNY"
+    }) {
+        return None;
+    }
+    let mut updated = refunds.clone();
+    let mut total = 0_i128;
+    for (row, amount) in active_allocations(rows)? {
+        let target = id(&row["credit"]["id"])?;
+        if id(&row["credit_item_id"]) != Some(target) {
+            return None;
+        }
+        match row["credit"]["kind"].as_str()? {
+            "open_item" if target == credit.original_item => {}
+            "settlement" => {
+                let proof = payment_proof(observations, target, *cutoff, "in")?;
+                if proof.channel {
+                    return None;
+                }
+                let refunded = updated.entry(target).or_default();
+                *refunded = refunded.checked_add(amount)?;
+                if *refunded > proof.applied {
+                    return None;
+                }
+                dependencies.insert(proof.evidence);
+                total = total.checked_add(amount)?;
+            }
+            _ => return None,
+        }
+    }
+    (total == credit.available_minor).then_some(updated)
 }
 
 fn channel_confirmation(
@@ -375,6 +461,7 @@ pub fn conclusion(observations: Observations<'_>) -> Option<Conclusion> {
                                 source_line,
                                 original_item: id(&row["original_item_id"])?,
                                 available_minor: applied,
+                                remaining_minor: remaining,
                             },
                         )
                         .is_some()
@@ -421,9 +508,7 @@ pub fn conclusion(observations: Observations<'_>) -> Option<Conclusion> {
             &mut dependencies,
             &mut cutoff,
         )?;
-        let mut active = BTreeMap::new();
-        let mut reversed = BTreeMap::new();
-        for row in rows {
+        for row in &rows {
             if id(&row["credit_item_id"]) != Some(item)
                 || row["credit"]["kind"] != "open_item"
                 || id(&row["credit"]["id"]) != Some(item)
@@ -433,41 +518,9 @@ pub fn conclusion(observations: Observations<'_>) -> Option<Conclusion> {
             {
                 return None;
             }
-            let amount = integer(&row["amount_minor"])?;
-            if amount <= 0 {
-                return None;
-            }
-            match row["direction"].as_str()? {
-                "forward" => {
-                    if active
-                        .insert(id(&row["allocation_id"])?, (row, amount))
-                        .is_some()
-                    {
-                        return None;
-                    }
-                }
-                "reverse" => {
-                    if reversed
-                        .insert(id(&row["reverses_allocation_id"])?, (row, amount))
-                        .is_some()
-                    {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
-        }
-        for (original, (row, amount)) in reversed {
-            let (forward, booked) = active.remove(&original)?;
-            if amount != booked
-                || row["debit"] != forward["debit"]
-                || row["credit"] != forward["credit"]
-            {
-                return None;
-            }
         }
         let mut matched = 0_i128;
-        for (_, (row, amount)) in active {
+        for (row, amount) in active_allocations(rows)? {
             let debit = id(&row["debit"]["id"])?;
             match row["debit"]["kind"].as_str()? {
                 "open_item" => {
@@ -479,7 +532,7 @@ pub fn conclusion(observations: Observations<'_>) -> Option<Conclusion> {
                     offset = offset.checked_add(amount)?;
                 }
                 "settlement" => {
-                    if let Some(proof) = payment_proof(observations, debit, cutoff) {
+                    if let Some(proof) = payment_proof(observations, debit, cutoff, "out") {
                         let total = payments.entry(debit).or_insert(0_i128);
                         *total = total.checked_add(amount)?;
                         if *total > proof.applied {
@@ -515,8 +568,31 @@ pub fn conclusion(observations: Observations<'_>) -> Option<Conclusion> {
         outstanding = outstanding.checked_add(payable.remaining_minor)?;
         ordered_payable = ordered_payable.checked_add(payable.original_minor)?;
     }
-    if returns.values().any(|credit| credit.available_minor != 0) {
-        return None;
+    let mut verified_refunds = BTreeMap::new();
+    let mut refund_dependencies = BTreeSet::new();
+    let mut outstanding_credits = 0_i128;
+    let mut unverified_refunds = 0_i128;
+    for (item, credit) in returns {
+        outstanding_credits = outstanding_credits.checked_add(credit.remaining_minor)?;
+        if credit.available_minor == 0 {
+            continue;
+        }
+        let mut refund_cutoff = cutoff;
+        let mut proof = BTreeSet::new();
+        if let Some(updated) = receipt_refunds(
+            observations,
+            item,
+            &credit,
+            partner,
+            &mut refund_cutoff,
+            &mut proof,
+            &verified_refunds,
+        ) {
+            verified_refunds = updated;
+            refund_dependencies.extend(proof);
+        } else {
+            unverified_refunds = unverified_refunds.checked_add(credit.available_minor)?;
+        }
     }
     let status = match (
         complete_order,
@@ -606,6 +682,32 @@ pub fn conclusion(observations: Observations<'_>) -> Option<Conclusion> {
         confirmed.dependencies.extend(channel_dependencies);
         facts.push(confirmed);
     }
+    let refunded = verified_refunds
+        .values()
+        .try_fold(0_i128, |sum, amount| sum.checked_add(*amount))?;
+    if refunded > 0 {
+        let mut refund = fact(
+            format!("{scope}供应商返款已到账并核销"),
+            format_yuan(refunded),
+            Some("元".into()),
+        );
+        refund.dependencies.extend(refund_dependencies);
+        facts.push(refund);
+    }
+    if outstanding_credits > 0 {
+        facts.push(fact(
+            format!("{scope}未核销退供贷项"),
+            format_yuan(outstanding_credits),
+            Some("元".into()),
+        ));
+    }
+    if unverified_refunds > 0 {
+        facts.push(fact(
+            format!("{scope}退供已核销但返款凭证待核实"),
+            format_yuan(unverified_refunds),
+            Some("元".into()),
+        ));
+    }
     let gap = if unverified > 0 {
         Some("历史付款凭证覆盖不足，待核实金额按账面核销列示。")
     } else if !complete_order {
@@ -624,6 +726,69 @@ mod tests {
     use crate::business::Call;
     use serde_json::json;
 
+    #[test]
+    fn supplier_refund_requires_the_related_incoming_settlement_and_active_allocation() {
+        let item = Uuid::new_v4();
+        let payable = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+        let settlement = Uuid::new_v4();
+        let allocation = Uuid::new_v4();
+        let row = json!({
+            "allocation_id":allocation, "direction":"forward", "book":"supplier",
+            "currency":"CNY", "partner_id":partner, "amount_minor":"2400",
+            "debit_item_id":item, "credit_item_id":settlement,
+            "debit":{"kind":"open_item","id":item},
+            "credit":{"kind":"settlement","id":settlement},
+        });
+        let mut observed = vec![
+            observation(
+                Tool::FinanceAllocationTrace,
+                json!({"item_id":item}),
+                json!({"coverage":"complete","data":{"items":[row]}}),
+            ),
+            observation(
+                Tool::FinanceSettlementEvidence,
+                json!({"settlement_id":settlement}),
+                json!({"coverage":"complete","data":{
+                    "settlement_id":settlement,"status":"posted","direction":"in","book":"supplier",
+                    "currency":"CNY","source":"bank","amount_minor":"2400","applied_minor":"2400","simulated":false
+                }}),
+            ),
+        ];
+        let credit = ReturnCredit {
+            source_line: Uuid::new_v4(),
+            original_item: payable,
+            available_minor: 2400,
+            remaining_minor: 0,
+        };
+        let check = |observations: Observations<'_>| {
+            receipt_refunds(
+                observations,
+                item,
+                &credit,
+                partner,
+                &mut LedgerCutoff {
+                    at: None,
+                    snapshot: None,
+                },
+                &mut BTreeSet::new(),
+                &BTreeMap::new(),
+            )
+        };
+        assert_eq!(check(&observed).unwrap()[&settlement], 2400);
+        observed[1].1["data"]["direction"] = json!("out");
+        assert!(check(&observed).is_none());
+        observed[1].1["data"]["direction"] = json!("in");
+        let mut reversed = observed[0].1["data"]["items"][0].clone();
+        reversed["direction"] = json!("reverse");
+        reversed["reverses_allocation_id"] = json!(allocation);
+        observed[0].1["data"]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(reversed);
+        assert!(check(&observed).is_none());
+    }
+
     fn observation(tool: Tool, args: Value, body: Value) -> (Evidence, Value) {
         (
             Evidence {
@@ -637,6 +802,7 @@ mod tests {
                 period_role: None,
                 warehouses: vec![],
                 warehouse_scope: None,
+                warehouse_labels: Vec::new(),
                 consistency: None,
                 has_more_finance_rows: None,
                 target: None,

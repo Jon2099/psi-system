@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import type { ScopedRead, Write } from './api'
 import type { Access } from './types'
-import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { allPages, ApiError, message } from './api'
 import { yuan } from './format'
 import { newIdempotencyKey } from './idempotency'
 
 const props = defineProps<{ orderId: string, read: ScopedRead, readOrder?: ScopedRead, write: Write }>()
+const emit = defineEmits<{ openSource: [href: string] }>()
 
 interface Order {
   id: string
@@ -29,13 +30,28 @@ interface BankAccount {
   closed_on?: string
 }
 interface Receipt { settlement_id: string, status: string }
+interface ReceiptDetail extends Receipt { amount_minor: string, bank_business_date?: string }
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 const order = shallowRef<Order>()
 const accounts = shallowRef<BankAccount[]>([])
 const draft = ref({ account: '', reference: '', date: '', amount: '', counterparty: '', suffix: '', evidence: '' })
-const receipt = shallowRef<Receipt>()
-const receiptStatus = ref<string>()
+const receipt = shallowRef<Receipt & { order: Order, amount: string }>()
+const receiptHeading = ref<HTMLHeadingElement>()
+const receiptDetail = shallowRef<ReceiptDetail>()
+const receiptStatus = ref('')
+const receiptLookup = ref('')
+const receiptError = ref('')
+const readingReceipt = ref(false)
+const receiptStates: Record<string, string> = { draft: '待复核', posted: '已过账', rejected: '已驳回', reversed: '已冲销' }
+const orderLink = computed(() => {
+  if (!props.readOrder || !receipt.value) return undefined
+  const url = new URL('/purchasing/receipts', location.origin)
+  const org = new URLSearchParams(location.search).get('org')
+  if (org) url.searchParams.set('org', org)
+  url.searchParams.set('order', receipt.value.order.id)
+  return url.pathname + url.search
+})
 const pending = shallowRef<{ key: string, body: string }>()
 const loading = ref(false)
 const saving = ref(false)
@@ -75,6 +91,26 @@ const amountMinor = computed(() => {
   const minor = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'))
   if (minor > 0n && minor <= 9223372036854775807n) return minor.toString()
 })
+
+async function readReceipt(showDetail = true): Promise<void> {
+  const id = receiptLookup.value
+  if (!id || readingReceipt.value) return
+  receiptError.value = ''
+  readingReceipt.value = true
+  try {
+    const detail = await props.read<ReceiptDetail>(`settlements/${id}`, life.signal)
+    if (!life.signal.aborted && receiptLookup.value === id && detail.settlement_id === id) {
+      receiptStatus.value = detail.status
+      if (showDetail) receiptDetail.value = detail
+    }
+  }
+  catch (cause) {
+    if (showDetail && !life.signal.aborted && receiptLookup.value === id) receiptError.value = message(cause)
+  }
+  finally {
+    readingReceipt.value = false
+  }
+}
 
 async function currentOrder(signal: AbortSignal): Promise<Order> {
   if (!props.readOrder) throw new Error('请先授权进销存，再核对采购单。')
@@ -135,6 +171,10 @@ async function submit(): Promise<void> {
   orderCheck = check
   saving.value = true
   error.value = ''
+  receiptLookup.value = ''
+  receiptDetail.value = undefined
+  receiptStatus.value = ''
+  receiptError.value = ''
   try {
     const latest = await currentOrder(checkSignal)
     checkSignal.throwIfAborted()
@@ -150,16 +190,21 @@ async function submit(): Promise<void> {
     pending.value = submission
     const result = await props.write<Receipt>('settlements', submission.key, submission.body, life.signal)
     life.signal.throwIfAborted()
-    receipt.value = result
+    receipt.value = { ...result, order: latest, amount }
     pending.value = undefined
-    void props.read<Receipt>(`settlements/${result.settlement_id}`, life.signal).then(current => {
-      if (!life.signal.aborted && current.settlement_id === result.settlement_id) receiptStatus.value = current.status
-    }).catch(() => {})
+    receiptLookup.value = result.settlement_id
+    void readReceipt(false)
+    await nextTick()
+    receiptHeading.value?.focus()
   }
   catch (cause) {
     if (!life.signal.aborted && !check.signal.aborted) {
       const definitive = cause instanceof ApiError && [400, 403, 404, 409, 422].includes(cause.status)
       if (definitive && (!retry || cause.code === 'BANK_FLOW_CONFLICT' || cause.code === 'BANK_ACCOUNT_CLOSED')) pending.value = undefined
+      if (cause instanceof ApiError && cause.code === 'BANK_FLOW_CONFLICT') {
+        const id = (cause.details as { settlement_id?: unknown })?.settlement_id
+        if (typeof id === 'string' && uuid.test(id)) receiptLookup.value = id
+      }
       error.value = paymentError(cause)
     }
   }
@@ -183,19 +228,41 @@ onUnmounted(() => {
 <template>
   <section class="operation-panel purchase-payment" data-ui aria-label="采购付款凭证">
     <div class="title-row">
-      <h2>核对采购单</h2>
+      <h2 v-if="receipt" ref="receiptHeading" tabindex="-1">付款凭证登记回执</h2>
+      <h2 v-else>核对采购单</h2>
       <button v-if="!receipt" type="button" class="quiet" :disabled="loading || saving" @click="load">重新核对原单</button>
     </div>
     <p v-if="loading" class="loading-bar" role="status"><span class="spinner" aria-hidden="true" />正在读取采购单和企业银行账户…</p>
     <p v-if="error" class="notice notice-danger" role="alert">{{ error }}</p>
-    <p v-if="receipt" class="notice notice-success" role="status">
-      已登记凭证 <span class="code">{{ receipt.settlement_id }}</span>。
-      <template v-if="receiptStatus === 'draft'">请由另一位有权成员复核。</template>
-      <template v-else-if="receiptStatus === 'posted'">该凭证已过账。</template>
-      <template v-else>请在财务记录中核对当前状态。</template>
-    </p>
+    <template v-if="receipt">
+      <p class="notice notice-success" role="status">
+        凭证已登记。{{ (receiptStatus || receipt.status) === 'draft' ? '请由另一位有权成员复核。' : '' }}
+      </p>
+      <dl class="permissions">
+        <template v-if="orderLink">
+          <dt>本次办理采购单</dt><dd class="code">{{ receipt.order.doc_no }}</dd>
+          <dt>供应商</dt><dd>{{ receipt.order.partner_name }}</dd>
+        </template>
+        <dt>实付金额</dt><dd class="code">{{ yuan(receipt.amount) }}</dd>
+        <dt>复核状态</dt><dd>{{ receiptStates[receiptStatus || receipt.status] || '请读取凭证详情核对' }}</dd>
+        <dt>付款凭证号</dt><dd class="code">{{ receipt.settlement_id }}</dd>
+      </dl>
+    </template>
     <p v-else-if="pending && !saving" role="status" class="notice">付款凭证提交结果待确认。请核对银行流水，并使用原录入信息重试。</p>
     <p v-else-if="unsaved" class="subline">录入暂存在当前页面。财务授权到期后，未保存的内容需要重新录入。</p>
+    <div v-if="receiptLookup" class="operation-actions payment-record-actions">
+      <a v-if="orderLink" class="quiet" :href="orderLink" @click.left.exact.prevent="emit('openSource', orderLink)">返回原采购单</a>
+      <button type="button" :disabled="readingReceipt || saving" @click="readReceipt()">
+        {{ readingReceipt ? '正在读取…' : receiptDetail ? '重新读取凭证' : receipt ? '查看付款凭证' : '查询原银行流水凭证' }}
+      </button>
+    </div>
+    <p v-if="receiptError" class="notice notice-danger" role="alert">{{ receiptError }}</p>
+    <dl v-if="receiptDetail" class="permissions" aria-label="财务凭证详情" aria-live="polite">
+      <dt>已读取凭证号</dt><dd class="code">{{ receiptDetail.settlement_id }}</dd>
+      <dt>流水日期</dt><dd>{{ receiptDetail.bank_business_date || '—' }}</dd>
+      <dt>登记金额</dt><dd class="code">{{ yuan(receiptDetail.amount_minor) }}</dd>
+      <dt>凭证状态</dt><dd>{{ receiptStates[receiptDetail.status] || '状态待核实' }}</dd>
+    </dl>
     <template v-if="!receipt && order">
       <dl class="permissions">
         <dt>采购单</dt><dd class="code">{{ order.doc_no }}</dd>
@@ -222,7 +289,7 @@ onUnmounted(() => {
           <label class="form-label">收款账号后四位 <input v-model="draft.suffix" class="code" pattern="[A-Za-z0-9]{4}" maxlength="4" autocomplete="off" required></label>
           <label class="form-label payment-wide">凭证附件引用 <input v-model="draft.evidence" maxlength="500" autocomplete="off" required></label>
         </fieldset>
-        <div class="operation-actions">
+        <div class="operation-actions payment-submit">
           <button type="submit" class="primary" :disabled="saving || !amountMinor">{{ saving ? '正在登记…' : pending ? '重试原登记' : '登记付款凭证草稿' }}</button>
         </div>
       </form>
@@ -232,6 +299,16 @@ onUnmounted(() => {
 
 <style scoped>
 .payment-guidance { margin-top: 14px; }
+.payment-record-actions { flex-wrap: wrap; justify-content: flex-start; }
+.payment-submit {
+  position: sticky;
+  bottom: 0;
+  z-index: var(--z-sticky);
+  margin-top: 0;
+  padding: 10px 0;
+  border-top: 1px solid var(--rule);
+  background: var(--surface);
+}
 .payment-fields {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -244,7 +321,7 @@ onUnmounted(() => {
   background: var(--surface-subtle);
 }
 .payment-fields label { display: grid; gap: 6px; min-width: 0; }
-.payment-fields input, .payment-fields select { width: 100%; min-width: 0; }
+.payment-fields input, .payment-fields select { width: 100%; min-width: 0; scroll-margin-bottom: 64px; }
 .payment-wide { grid-column: 1 / -1; }
 @media (max-width: 900px) {
   .payment-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }

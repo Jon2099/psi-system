@@ -1,7 +1,7 @@
 import { agentPreferencesPath } from './config'
 
 const workbenchPaths = new Set(['/', '/warehouse/inventory', '/purchasing/receipts', '/finance', '/agent', agentPreferencesPath])
-const scopedFilters = ['warehouse', 'sku', 'quality', 'order', 'receipt', 'instruction', 'payout_order', 'conversation']
+const scopedFilters = ['warehouse', 'sku', 'quality', 'order', 'receipt', 'purchase_return', 'instruction', 'payout_order', 'conversation']
 let accepted = { href: location.href, index: 0 }
 
 export function isWorkbenchPath(path: string): boolean {

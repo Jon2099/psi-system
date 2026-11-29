@@ -23,6 +23,7 @@ pub enum Error {
     Version,
     State,
     Frozen,
+    ReceiptFrozen(Vec<Uuid>),
     SerialConflict,
     InspectionQtyExceeded,
     ReturnExceeded,

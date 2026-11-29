@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AgentApi, ConditionSource, Context, PaymentStatement, Conversation, Evidence, EvidencePage, Page, QueryCondition, Run, Turn, Window } from './agent-api'
+import type { AgentApi, ConditionSource, Context, PaymentStatement, Conversation, Evidence, EvidencePage, FailedInput, Page, QueryCondition, Run, Turn, Window } from './agent-api'
 import type { AgentSubmission } from './agent-submissions'
 import type { ScopedRead } from './api'
 import type { Item } from './types'
@@ -8,7 +8,7 @@ import { active, agentError, runError } from './agent-api'
 import { consumeEvents } from './agent-events'
 import { allPages, ApiError } from './api'
 import { agentScopes, servicePaths } from './config'
-import { displayTime, displayTimestamp } from './format'
+import { displayLocalTime, displayReportText, displayTime, quantity, stockDocuments, yuan } from './format'
 import { navigate } from './navigation'
 import AgentPreferences from './AgentPreferences.vue'
 import CatalogueSelect from './CatalogueSelect.vue'
@@ -33,9 +33,13 @@ const titleElement = ref<HTMLElement>()
 const composer = useId()
 const submissionMessage = useId()
 const evidenceHeadingId = useId()
+const warehouseNoticeId = useId()
+const merchantHintId = useId()
+const statementScopeHintId = useId()
 const draftInput = ref<HTMLTextAreaElement>()
 const latest = ref<HTMLElement>()
 const evidenceHeading = ref<HTMLElement>()
+const evidenceList = ref<HTMLOListElement>()
 const messageElement = ref<HTMLElement>()
 const conversations = shallowRef<Conversation[]>([])
 const conversation = ref('')
@@ -48,6 +52,9 @@ const draft = ref('')
 const includeContext = ref(true)
 const selection = shallowRef<{ text: string, run: string, context?: Context }>()
 const resumeFrom = shallowRef<{ run: string, turn: number }>()
+const retryQuery = shallowRef<{ input: FailedInput, text: string, turn: number }>()
+const retryProducts = shallowRef<Item[]>([])
+const checkingRetryProducts = ref(false)
 const startNewTask = ref(false)
 const startsTaskByText = computed(() => /^(?:请\s*)?(?:另查|(?:换个问题|另起查询|新问题)(?=$|[\s。，,：:]))/u.test(draft.value.trim()))
 const startsTask = computed(() => startNewTask.value || startsTaskByText.value)
@@ -68,6 +75,11 @@ const merchantRef = ref('')
 const statementDate = ref('')
 const statementKind = ref<PaymentStatement['report_kind']>('trade')
 const statementScope = ref('')
+const statementScopeHints: Record<PaymentStatement['report_kind'], string> = {
+  trade: '填写签约配置中交易账单的交易范围代码。',
+  fund_flow: '填写签约配置中资金流水账单的账户或资金范围代码。',
+  settlement: '填写签约配置中清算账单的清算范围或文件类型代码。',
+}
 const selectedStatement = computed<PaymentStatement | undefined>(() => {
   if (!useStatement.value || !merchantRef.value.trim() || !statementDate.value || !statementScope.value.trim()) return
   return {
@@ -84,6 +96,19 @@ const warehouseInput = ref<HTMLSelectElement>()
 const product = shallowRef<Item>()
 const clearProduct = ref(false)
 const warehouses = shallowRef<Item[]>([])
+const checkingWarehouses = ref(false)
+const warehouseDirectoryError = ref(false)
+const chosenWarehouse = computed(() => !!warehouse.value && warehouse.value !== allWarehouses)
+const warehouseUnavailable = computed(() => chosenWarehouse.value
+  && !checkingWarehouses.value && !warehouses.value.some(item => item.id === warehouse.value))
+const retryWarehouses = computed(() => retryQuery.value?.input.context.warehouse_ids ?? [])
+const retryProductIds = computed(() => retryQuery.value?.input.context.sku_ids ?? [])
+const retryWarehouseUnavailable = computed(() => !warehouse.value && !checkingWarehouses.value
+  && retryWarehouses.value.some(id => !warehouses.value.some(item => item.id === id)))
+const retryProductUnavailable = computed(() => !product.value && !clearProduct.value && !checkingRetryProducts.value
+  && retryProductIds.value.length !== retryProducts.value.length)
+const retryScopePending = computed(() => (retryWarehouses.value.length > 0 && checkingWarehouses.value)
+  || (retryProductIds.value.length > 0 && checkingRetryProducts.value))
 const evidence = shallowRef<{ run: string, item: Evidence, page?: EvidencePage }>()
 let evidenceTrigger: HTMLButtonElement | undefined
 const evidenceError = ref('')
@@ -91,6 +116,8 @@ const readingEvidence = ref(false)
 let lifetime = new AbortController()
 let dialogue = new AbortController()
 let evidenceRequest = new AbortController()
+let warehouseRequest = new AbortController()
+let retryProductRequest = new AbortController()
 let historyVersion = 0
 let oldestLoadedTurn: number | undefined
 interface RunProgress {
@@ -106,6 +133,8 @@ const pausedProgress = reactive(new Map<string, RunProgress>())
 const cancellations = reactive(new Map<string, 'pending' | 'cancelled'>())
 const pendingSubmission = shallowRef<AgentSubmission>()
 const canSend = computed(() => !!draft.value.trim() && !busy.value && !submissionWaiting.value
+  && !(chosenWarehouse.value && checkingWarehouses.value) && !warehouseUnavailable.value
+  && !retryScopePending.value && !retryWarehouseUnavailable.value && !retryProductUnavailable.value
   && (!useStatement.value || !!selectedStatement.value))
 const busy = computed(() => sending.value || opening.value || creating.value)
 const currentClarification = computed(() => {
@@ -127,20 +156,24 @@ const conditionSourceNames: Record<ConditionSource, string> = {
 const statusText = { queued: '正在排队', running: '正在核对', completed: '已完成', clarification: '需要确认', failed: '查询失败', cancelled: '已停止' }
 const detailLabels: Record<string, string> = {
   doc_no: '单据编号', doc_kind: '单据类型', posted_at: '过账时间', warehouse_id: '仓库',
-  base_unit: '单位', delta_qty: '数量变化', delta_value_minor: '货值变化（分）',
+  base_unit: '单位', delta_qty: '数量变化', delta_value_minor: '货值变化（元）',
   internal_no: '批次编号', loss_reason_code: '报损原因', quality: '库存状态',
   doc_line_id: '单据行引用', original_line_id: '原单行引用',
   item_id: '往来行', posting_id: '过账凭证', line_id: '源单行', allocation_id: '核销记录',
+  partner_name: '往来单位', partner_id: '往来单位编号', original_item_id: '原往来行',
   settlement_id: '付款凭证', reverses_allocation_id: '原核销记录', entry_type: '凭证类型',
-  original_minor: '原额（分）', applied_minor: '已核销（分）', unapplied_minor: '未核销（分）',
-  amount_minor: '金额（分）', source: '资金来源', direction: '方向', status: '状态',
+  original_minor: '原额（元）', applied_minor: '已核销（元）', unapplied_minor: '未核销（元）',
+  amount_minor: '金额（元）', source: '资金来源', direction: '方向', status: '状态',
   debit: '借方依据', credit: '贷方依据',
 }
 const financeValues: Record<string, string> = {
   bank: '银行', cash: '现金', payment: '渠道', reversal: '冲销',
   forward: '核销', reverse: '反核销', out: '付款', in: '收款',
   receipt: '收货应付', purchase_return: '退货贷项', posted: '已入账', reversed: '已冲销',
+  shipment: '销售应收', sales_return: '销售退货贷项', debit: '借方', credit: '贷方',
 }
+const stockQualities: Record<string, string> = { pending: '待检', qualified: '合格', quarantined: '隔离' }
+const moneyFields = new Set(['delta_value_minor', 'original_minor', 'applied_minor', 'unapplied_minor', 'amount_minor'])
 const evidenceNames: Record<string, string> = {
   inventory_period_summary: '库存统计快照', inventory_evidence_page: '报损单明细',
   inventory_loss_ranking: '批次排行依据', lot_trace: '批次追溯', order_fulfillment: '订单履约',
@@ -173,25 +206,61 @@ function factLabel(label: string, id: string, entries: Evidence[]): string {
   return source ? `${source} · ${label}` : label
 }
 
-const detailFields = computed(() => Object.keys(detailLabels).filter(field =>
-  evidence.value?.page?.items.some(row => row[field] !== undefined && row[field] !== null)))
+const evidenceMetrics = ['delta_qty', 'delta_value_minor', 'original_minor', 'applied_minor', 'unapplied_minor', 'amount_minor']
+const evidenceReferences = new Set(['doc_line_id', 'original_line_id', 'item_id', 'posting_id', 'line_id', 'allocation_id',
+  'partner_id', 'original_item_id',
+  'settlement_id', 'reverses_allocation_id', 'debit', 'credit'])
+const evidenceCards = computed(() => (evidence.value?.page?.items ?? []).flatMap((row, index) => {
+  const available = Object.keys(detailLabels).filter(key => row[key] !== undefined && row[key] !== null && row[key] !== '')
+  const href = rowRecord(row)
+  if (!available.length && !href) return []
+  const titleKey = ['doc_no', 'doc_kind', 'entry_type'].find(key => available.includes(key))
+  const title = titleKey ? cell(titleKey, row[titleKey])
+    : row.allocation_id ? '核销记录' : row.settlement_id ? '收付款凭证' : row.item_id ? '往来明细' : '证据明细'
+  const fields = available.filter(key => key !== titleKey && !(key === 'base_unit' && available.includes('delta_qty')))
+  const format = (key: string) => ({ key, label: detailLabels[key], value: cell(key, row[key]) })
+  const metrics = evidenceMetrics.filter(key => fields.includes(key)).map((key) => {
+    const metric = format(key)
+    if (key !== 'delta_qty') return metric
+    const amount = /^-?\d+(?:\.\d+)?$/.test(metric.value) ? quantity(metric.value) : metric.value
+    return { ...metric, value: typeof row.base_unit === 'string' && row.base_unit ? `${amount} ${row.base_unit}` : amount }
+  })
+  return [{
+    index, title, href, metrics,
+    fields: fields.filter(key => !evidenceMetrics.includes(key) && !evidenceReferences.has(key)).map(format),
+    references: fields.filter(key => evidenceReferences.has(key)).map(format),
+  }]
+}))
 const evidenceTitle = computed(() => {
-  const item = evidence.value?.item
-  if (!item) return ''
+  const current = evidence.value
+  if (!current) return ''
+  const { item, run } = current
   if (item.tool === 'inventory_evidence_page') return '报损单明细'
   if (item.display_label) return `${item.display_label} · 明细`
+  if (item.source === 'finance-server' && item.tool && Object.hasOwn(evidenceNames, item.tool)) {
+    const entries = turns.value.find(turn => turn.run_id === run)?.answer?.evidence ?? []
+    return `${evidenceLabel(item, entries)} · 明细`
+  }
   return `${sourceNames[item.source] ?? item.source}${item.source === 'finance-server' ? '证据明细' : '快照明细'}`
 })
 const warehouseNames = computed(() => new Map(warehouses.value.map(item => [item.id, item.name])))
+function evidenceWarehouseScope(item: Evidence): string {
+  const names = item.warehouse_ids?.map(id =>
+    item.warehouse_labels?.find(label => label.id === id)?.name || warehouseNames.value.get(id) || id) || []
+  const prefix = item.group_by === 'warehouse' ? '仓库分项'
+    : item.warehouse_scope === 'enterprise' ? '企业全仓'
+      : names.length === 1 ? '仓库' : '可见仓合计'
+  return `${prefix} ${names.join('、')}`
+}
 
 function interval(window: Window): string {
-  const start = displayTime(window.start_inclusive, window.timezone, true)
-  const end = displayTime(window.end_exclusive, window.timezone, true)
-  return `${start} 至 ${end}（截止不含，${window.timezone}）`
+  const start = displayTime(window.start_inclusive, window.timezone, true, false)
+  const end = displayTime(window.end_exclusive, window.timezone, true, false)
+  return `${start} 至 ${end}（截止不含）`
 }
 
 function cutoffLabel(cutoff: NonNullable<Evidence['cutoff']>): string {
-  return `${displayTime(cutoff.end_exclusive, cutoff.timezone, true)}（截止不含，${cutoff.timezone}）`
+  return `${displayTime(cutoff.end_exclusive, cutoff.timezone, true, false)}（截止不含）`
 }
 
 function cell(key: string, value: unknown): string {
@@ -200,17 +269,21 @@ function cell(key: string, value: unknown): string {
     if (side.id) return `${side.kind === 'settlement' ? '资金凭证' : '往来行'} ${side.id}`
   }
   if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return '—'
-  if (key === 'posted_at' && typeof value === 'string') {
-    const page = evidence.value?.page
-    return displayTimestamp(value, page?.window?.timezone ?? page?.cutoff?.timezone, true)
-  }
+  if (key === 'posted_at' && typeof value === 'string') return displayLocalTime(value, true)
   if (key === 'warehouse_id' && typeof value === 'string') return warehouseNames.value.get(value) || value
-  if (key === 'doc_kind') {
-    if (value === 'loss') return '报损'
-    if (value === 'reversal' && evidence.value?.item.tool === 'inventory_evidence_page') return '报损冲销'
+  if (moneyFields.has(key)) {
+    return yuan(typeof value === 'string' || typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : undefined)
   }
-  if (evidence.value?.item.source === 'finance-server' && typeof value === 'string' && Object.hasOwn(financeValues, value)) {
-    return financeValues[value]
+  if (typeof value === 'string') {
+    if (key === 'doc_kind') {
+      if (value === 'reversal' && evidence.value?.item.tool === 'inventory_evidence_page') return '报损冲销'
+      if (Object.hasOwn(stockDocuments, value)) return stockDocuments[value]
+    }
+    if (key === 'quality' && Object.hasOwn(stockQualities, value)) return stockQualities[value]
+    if (evidence.value?.item.source === 'finance-server') {
+      if (key === 'direction' && (value === 'debit' || value === 'credit')) return value === 'debit' ? '借方' : '贷方'
+      if (Object.hasOwn(financeValues, value)) return financeValues[value]
+    }
   }
   return String(value)
 }
@@ -225,6 +298,7 @@ function updateConversationUrl(id: string, mode: 'push' | 'replace' = 'replace')
 
 function resetDialogue(): void {
   resumeFrom.value = undefined
+  clearRetryQuery()
   selection.value = undefined
   startNewTask.value = false
   clearFilters()
@@ -317,8 +391,8 @@ watch(turns, (current, previous) => {
   const running = new Set(previous.filter(turn => active(turn.status)).map(turn => turn.run_id))
   const finished = current.filter(turn => !active(turn.status) && running.has(turn.run_id))
   if (finished.length) announcement.value = finished.map(turn => {
-    const text = turn.status === 'failed' ? runError(turn.error_code) : turn.answer?.text
-    return `第 ${turn.turn_seq} 轮${statusText[turn.status]}。${text ?? ''}`
+    const detail = turn.status === 'failed' ? runError(turn.error_code) : '可在对话中查看结果。'
+    return `第 ${turn.turn_seq} 轮${statusText[turn.status]}。${detail}`
   }).join('\n')
 })
 
@@ -336,7 +410,10 @@ async function loadTurns({ append = false, keepEvidence = false }: {
   const version = ++historyVersion
   const oldest = append ? undefined : oldestLoadedTurn
   let cursor = append ? messageCursor.value : ''
-  if (!append && !keepEvidence) closeEvidence()
+  if (!append) {
+    announcement.value = ''
+    if (!keepEvidence) closeEvidence()
+  }
   historyLoading.value = append ? 'append' : 'refresh'
   historyError.value = ''
   try {
@@ -450,11 +527,15 @@ function typedReplyTo(text: string): string | undefined {
 
 function submissionBody(text: string): string {
   const choice = !startsTask.value && selection.value?.text === text ? selection.value : undefined
-  const source = startsTask.value ? undefined : resumeFrom.value?.run
-  const reply = source || startsTask.value ? undefined : choice?.run ?? typedReplyTo(text)
+  const recovered = retryQuery.value?.input
+  const sameQuestion = retryQuery.value?.text === text
+  const source = startsTask.value ? undefined : resumeFrom.value?.run ?? (sameQuestion ? recovered?.resume_from_run_id ?? undefined : undefined)
+  const originalReply = sameQuestion ? recovered?.reply_to_run_id ?? undefined : undefined
+  const reply = source || startsTask.value ? undefined : originalReply ?? choice?.run ?? typedReplyTo(text)
   const historyReply = reply && currentClarification.value?.run_id === reply
     && currentClarification.value?.answer?.history_choices?.length
-  const context = { ...(includeContext.value && !source && !historyReply ? props.context : undefined), ...choice?.context }
+  const current = includeContext.value && !source && !historyReply ? props.context : undefined
+  const context = { ...(recovered?.context ?? current), ...choice?.context }
   if (warehouse.value === allWarehouses) {
     delete context.warehouse_ids
     context.clear_warehouse_filter = true
@@ -471,6 +552,7 @@ function submissionBody(text: string): string {
     delete context.clear_sku_filter
     context.sku_ids = [product.value.id]
   }
+  if (recovered && allowStatements) delete context.payment_statement
   if (selectedStatement.value) context.payment_statement = selectedStatement.value
   return JSON.stringify({
     text,
@@ -761,6 +843,21 @@ async function details(run: string, item: Evidence, append = false): Promise<voi
   finally { if (!signal.aborted) readingEvidence.value = false }
 }
 
+async function moreEvidence(event: MouseEvent): Promise<void> {
+  const current = evidence.value
+  if (!current?.page?.next_cursor || readingEvidence.value) return
+  const trigger = event.currentTarget
+  const hadFocus = document.activeElement === trigger
+  const firstNewRow = current.page.items.length
+  await details(current.run, current.item, true)
+  if (!hadFocus || evidence.value?.run !== current.run || evidence.value.item.evidence_id !== current.item.evidence_id) return
+  if (document.activeElement !== trigger && document.activeElement !== document.body) return
+  const card = Array.from(evidenceList.value?.querySelectorAll<HTMLElement>('[data-evidence-index]') ?? [])
+    .find(element => Number(element.dataset.evidenceIndex) >= firstNewRow)
+  if (card) card.focus()
+  else if (trigger instanceof HTMLButtonElement && !trigger.isConnected) evidenceHeading.value?.focus()
+}
+
 async function record(run: string, item: Evidence): Promise<void> {
   const signal = dialogue.signal
   try {
@@ -809,6 +906,7 @@ function rowRecord(row: Record<string, unknown>): string | undefined {
 function suggest(text: string, run?: string, context?: Context): void {
   startNewTask.value = false
   resumeFrom.value = undefined
+  clearRetryQuery()
   if (context?.warehouse_ids?.length) warehouse.value = ''
   if (context?.sku_ids?.length) {
     product.value = undefined
@@ -828,6 +926,7 @@ function toggleNewTask(): void {
 
 function clearTaskContext(): void {
   resumeFrom.value = undefined
+  clearRetryQuery()
   selection.value = undefined
   includeContext.value = false
   clearFilters()
@@ -848,9 +947,53 @@ watch(startsTaskByText, (starts) => {
   if (starts && !startNewTask.value) clearTaskContext()
 }, { flush: 'sync' })
 
+function clearRetryQuery(): void {
+  retryProductRequest.abort()
+  retryQuery.value = undefined
+  retryProducts.value = []
+  checkingRetryProducts.value = false
+}
+
 function retryTurn(turn: Turn): void {
+  if (!turn.failed_input || busy.value) return
+  clearFilters()
   suggest(turn.text)
+  includeContext.value = false
   startNewTask.value = turn.start_new_task ?? false
+  const context = turn.failed_input.context
+  retryQuery.value = { input: turn.failed_input, text: turn.text, turn: turn.turn_seq }
+  if (context.clear_warehouse_filter) warehouse.value = allWarehouses
+  else if (retryWarehouses.value.length === 1) warehouse.value = retryWarehouses.value[0]
+  clearProduct.value = !!context.clear_sku_filter
+  if (context.payment_statement && allowStatements) {
+    const statement = context.payment_statement
+    useStatement.value = true
+    merchantRef.value = statement.merchant_ref
+    statementDate.value = statement.statement_date
+    statementKind.value = statement.report_kind
+    statementScope.value = statement.report_scope
+  }
+  showFilters.value = true
+  void refreshWarehouses()
+  void refreshRetryProducts()
+}
+
+async function refreshRetryProducts(): Promise<void> {
+  retryProductRequest.abort()
+  retryProductRequest = new AbortController()
+  const signal = AbortSignal.any([lifetime.signal, retryProductRequest.signal])
+  const ids = retryProductIds.value
+  const read = props.catalogue
+  retryProducts.value = []
+  checkingRetryProducts.value = !!read && ids.length > 0
+  if (!read || !ids.length) return
+  try {
+    const items = await Promise.allSettled(ids.map(id => read<Item>(`skus/${id}`, signal)))
+    if (!signal.aborted) retryProducts.value = items.flatMap((item, index) => item.status === 'fulfilled' && item.value.id === ids[index] ? [item.value] : [])
+  }
+  finally {
+    if (!signal.aborted) checkingRetryProducts.value = false
+  }
 }
 
 function canResumeTurn(turn: Turn): boolean {
@@ -863,6 +1006,7 @@ function resumeTurn(turn: Turn, question?: string): void {
   startNewTask.value = false
   const hadChoice = selection.value?.text === draft.value
   selection.value = undefined
+  clearRetryQuery()
   resumeFrom.value = { run: turn.run_id, turn: turn.turn_seq }
   clearFilters()
   if (question || hadChoice || hadNewTask || !draft.value.trim()) draft.value = question ?? '沿用这一轮查询'
@@ -870,14 +1014,34 @@ function resumeTurn(turn: Turn, question?: string): void {
 }
 
 async function refreshWarehouses(): Promise<void> {
+  warehouseRequest.abort()
+  warehouseRequest = new AbortController()
+  const signal = AbortSignal.any([lifetime.signal, warehouseRequest.signal])
   const read = props.catalogue
-  if (!read) return
-  const signal = lifetime.signal
+  warehouseDirectoryError.value = false
+  if (!read) {
+    warehouses.value = []
+    checkingWarehouses.value = false
+    return
+  }
+  checkingWarehouses.value = true
   try {
     const items = await allPages<Item>((path, query) => read(path, signal, query), 'warehouses')
     if (!signal.aborted) warehouses.value = items
   }
-  catch { /* The Agent checks warehouse permissions again when sending the query. */ }
+  catch {
+    if (!signal.aborted) {
+      warehouses.value = []
+      warehouseDirectoryError.value = true
+    }
+  }
+  finally {
+    if (!signal.aborted) checkingWarehouses.value = false
+  }
+}
+
+async function refreshDialogue(): Promise<void> {
+  await Promise.all([loadTurns(), refreshWarehouses(), refreshRetryProducts()])
 }
 
 function chooseWarehouse(run: string): void {
@@ -892,7 +1056,7 @@ function chooseWarehouse(run: string): void {
 async function foreground(): Promise<void> {
   if (!document.hidden && props.api) {
     syncSubmissionWait()
-    await Promise.all([list(), loadTurns()])
+    await Promise.all([list(), refreshDialogue()])
   }
 }
 
@@ -907,6 +1071,12 @@ function syncSubmissionWait(): void {
 
 watch(() => props.api?.submissionRetryAt, syncSubmissionWait, { immediate: true })
 watch(() => props.context, () => { includeContext.value = true })
+watch(() => props.catalogue, () => {
+  if (props.api) {
+    void refreshWarehouses()
+    void refreshRetryProducts()
+  }
+})
 
 function restoreConversation(preserveDraft: boolean): void {
   const requested = new URLSearchParams(location.search).get('conversation')
@@ -964,7 +1134,8 @@ function showPanel(): void {
   if (props.panelMode === 'modal') dialog.showModal()
   else dialog.show()
   dialog.scrollTop = scrollTop
-  focused?.focus({ preventScroll: true })
+  const focusTarget = focused ?? titleElement.value
+  focusTarget?.focus({ preventScroll: true })
 }
 
 function closePanelFromKey(event: KeyboardEvent): void {
@@ -1030,7 +1201,8 @@ onUnmounted(() => {
           <ul v-else>
             <li v-for="item in conversations" :key="item.conversation_id">
               <button type="button" :disabled="sending || creating" :aria-current="conversation === item.conversation_id ? 'true' : undefined" @click="selectConversation(item.conversation_id)">
-                <span>{{ item.title }}</span><time :datetime="item.last_activity_at">{{ displayTimestamp(item.last_activity_at) }}</time>
+                <span :title="item.title">{{ item.title }}</span>
+                <time :datetime="item.last_activity_at">{{ displayLocalTime(item.last_activity_at) }}</time>
               </button>
             </li>
           </ul>
@@ -1042,7 +1214,7 @@ onUnmounted(() => {
             <button class="agent-mobile-history" type="button" :aria-expanded="showHistory" @click="showHistory = !showHistory">历史对话</button>
             <h2>{{ conversation ? '本次对话' : '新对话' }}</h2>
             <div v-if="conversation" class="agent-actions">
-              <button type="button" class="quiet" :disabled="busy" @click="loadTurns()">刷新</button>
+              <button type="button" class="quiet" :disabled="busy" @click="refreshDialogue()">刷新</button>
               <button type="button" class="quiet" :disabled="busy" @click="remove">删除</button>
             </div>
           </div>
@@ -1062,7 +1234,7 @@ onUnmounted(() => {
           </div>
           <ol v-else class="agent-turns">
             <li v-for="turn in turns" :key="turn.run_id">
-              <div class="agent-question"><p>{{ turn.text }}</p><time :datetime="turn.received_at">{{ displayTimestamp(turn.received_at) }}</time></div>
+              <div class="agent-question"><p>{{ turn.text }}</p><time :datetime="turn.received_at">{{ displayLocalTime(turn.received_at) }}</time></div>
               <div class="agent-reply">
                 <div class="agent-reply-heading">
                   <h3>{{ turn.status === 'clarification' ? '请确认查询条件' : '经营助手' }}</h3>
@@ -1077,7 +1249,7 @@ onUnmounted(() => {
                   </button>
                 </div>
                 <template v-if="turn.answer">
-                  <p class="agent-answer">{{ turn.answer.text }}</p>
+                  <p class="agent-answer">{{ displayReportText(turn.answer.text) }}</p>
                   <p v-if="turn.answer.metric_window" class="subline">{{ interval(turn.answer.metric_window) }}</p>
                   <button v-if="turn.answer.choose_warehouse && catalogue && currentClarification?.run_id === turn.run_id"
                     type="button" :disabled="busy" @click="chooseWarehouse(turn.run_id)">选择仓库</button>
@@ -1108,23 +1280,29 @@ onUnmounted(() => {
                       <span v-if="choice.comparison">对照期 {{ interval(choice.comparison) }}</span>
                     </button>
                   </div>
-                  <ul v-if="turn.answer.facts.length" class="agent-facts" aria-label="核验事实">
-                    <li v-for="(fact, index) in turn.answer.facts" :key="index"><span>{{ factLabel(fact.label, fact.evidence_id, turn.answer.evidence) }}</span><strong>{{ fact.value }}<small v-if="fact.unit"> {{ fact.unit }}</small></strong></li>
-                  </ul>
-                  <details v-if="turn.condition_sources && Object.keys(turn.condition_sources).length" class="agent-conditions">
-                    <summary>查询条件来源</summary>
-                    <dl>
-                      <template v-for="(source, field) in turn.condition_sources" :key="field">
-                        <dt v-if="source">{{ conditionNames[field] }}</dt><dd v-if="source">{{ conditionSourceNames[source] }}</dd>
-                      </template>
-                    </dl>
-                  </details>
                   <div v-if="turn.answer.missing.length" class="agent-gaps">
                     <strong>未覆盖</strong>
                     <ul><li v-for="gap in turn.answer.missing" :key="gap">{{ gap }}</li></ul>
                     <button v-if="currentClarification?.run_id === turn.run_id" type="button" class="quiet"
-                      :disabled="busy" @click="loadTurns()">刷新查询条件</button>
+                      :disabled="busy" @click="refreshDialogue()">刷新查询条件</button>
                   </div>
+                  <details v-if="turn.answer.facts.length || (turn.condition_sources && Object.keys(turn.condition_sources).length)" class="agent-conditions">
+                    <summary>核验明细<span v-if="turn.answer.facts.length"> · {{ turn.answer.facts.length }} 项</span></summary>
+                    <ul v-if="turn.answer.facts.length" class="agent-facts" aria-label="核验事实">
+                      <li v-for="(fact, index) in turn.answer.facts" :key="index">
+                        <span>{{ factLabel(fact.label, fact.evidence_id, turn.answer.evidence) }}</span>
+                        <strong>{{ fact.value }}<small v-if="fact.unit"> {{ fact.unit }}</small></strong>
+                      </li>
+                    </ul>
+                    <template v-if="turn.condition_sources && Object.keys(turn.condition_sources).length">
+                      <h4>查询条件来源</h4>
+                      <dl>
+                        <template v-for="(source, field) in turn.condition_sources" :key="field">
+                          <dt v-if="source">{{ conditionNames[field] }}</dt><dd v-if="source">{{ conditionSourceNames[source] }}</dd>
+                        </template>
+                      </dl>
+                    </template>
+                  </details>
                   <section v-if="turn.answer.evidence.length" class="agent-sources">
                     <h4>数据来源</h4>
                     <section v-for="[source, items] in evidenceBySource(turn.answer.evidence)" :key="source" class="agent-source-group">
@@ -1133,11 +1311,14 @@ onUnmounted(() => {
                         <li v-for="item in items" :key="item.evidence_id">
                           <div class="agent-source-meta">
                             <strong>{{ evidenceLabel(item, turn.answer.evidence) }}</strong>
-                            <p>读取于 <time :datetime="item.read_at">{{ displayTimestamp(item.read_at) }}</time></p>
-                            <p v-if="item.window">{{ item.period_role === 'primary' ? '本期 · ' : item.period_role === 'comparison' ? '对照期 · ' : '' }}{{ interval(item.window) }}</p>
-                            <p v-if="item.cutoff">历史截止 {{ cutoffLabel(item.cutoff) }}</p>
-                            <p v-if="item.warehouse_ids?.length">{{ item.group_by === 'warehouse' ? '仓库分项' : item.warehouse_scope === 'enterprise' ? '企业全仓' : item.warehouse_scope === 'selected_warehouses' ? '可见仓合计' : '仓库范围' }} {{ item.warehouse_ids.map(id => warehouseNames.get(id) || id).join('、') }}</p>
-                            <p v-if="item.source_watermark">数据水位 {{ item.source_watermark }}</p>
+                            <details class="agent-source-read">
+                              <summary>读取范围与时间</summary>
+                              <p>读取于 <time :datetime="item.read_at">{{ displayLocalTime(item.read_at) }}</time></p>
+                              <p v-if="item.window">{{ item.period_role === 'primary' ? '本期 · ' : item.period_role === 'comparison' ? '对照期 · ' : '' }}{{ interval(item.window) }}</p>
+                              <p v-if="item.cutoff">历史截止 {{ cutoffLabel(item.cutoff) }}</p>
+                              <p v-if="item.warehouse_ids?.length">{{ evidenceWarehouseScope(item) }}</p>
+                              <p v-if="item.source_watermark">数据水位 {{ item.source_watermark }}</p>
+                            </details>
                           </div>
                           <div v-if="item.views.length" class="agent-actions">
                             <button v-if="item.views.includes('detail')" type="button" class="text-button" @click="openEvidence(turn.run_id, item, $event)">
@@ -1165,8 +1346,9 @@ onUnmounted(() => {
                 </template>
                 <p v-else-if="turn.status === 'failed'" class="agent-error">
                   {{ runError(turn.error_code) }}
-                  <button v-if="turn.error_code === 'CLARIFICATION_CHANGED'" type="button" class="quiet" @click="loadTurns()">刷新查询条件</button>
-                  <button v-else type="button" class="quiet" @click="retryTurn(turn)">重新提问</button>
+                  <button v-if="turn.error_code === 'CLARIFICATION_CHANGED'" type="button" class="quiet" @click="refreshDialogue()">刷新查询条件</button>
+                  <button v-else-if="turn.failed_input" type="button" class="quiet" :disabled="busy" @click="retryTurn(turn)">重新提问</button>
+                  <span v-else>原查询条件暂不可恢复。请重新选择查询条件后发起新查询。</span>
                 </p>
                 <p v-else-if="turn.status === 'cancelled'">已停止查询。</p>
               </div>
@@ -1182,52 +1364,80 @@ onUnmounted(() => {
             </div>
             <p v-if="evidence.page?.window">{{ interval(evidence.page.window) }}</p>
             <p v-if="evidence.page?.cutoff">历史截止 {{ cutoffLabel(evidence.page.cutoff) }}</p>
-            <p v-if="evidence.page">原证据读取于 <time :datetime="evidence.page.read_at">{{ displayTimestamp(evidence.page.read_at) }}</time></p>
+            <p v-if="evidence.page">原证据读取于 <time :datetime="evidence.page.read_at">{{ displayLocalTime(evidence.page.read_at) }}</time></p>
             <p v-if="evidence.page?.items.some(row => row.simulated === true)" class="agent-gaps">模拟回执，仅供联调。</p>
             <p v-if="evidence.page?.restricted_fields?.includes('cost')">当前权限下成本金额不可见。</p>
             <p v-if="evidence.page?.restricted_fields?.includes('content')">部分明细按当前内容策略隐藏。</p>
             <p v-if="readingEvidence" role="status">正在核对证据…</p>
             <p v-if="evidenceError" class="agent-error" role="alert">{{ evidenceError }} <button type="button" @click="details(evidence.run, evidence.item)">重试读取</button></p>
-            <div v-if="detailFields.length" class="table-scroll" role="region" tabindex="0" aria-label="证据明细，可横向滚动">
-              <table><thead><tr><th v-for="key in detailFields" :key="key" scope="col">{{ detailLabels[key] }}</th>
-                <th v-if="evidence.page?.items.some(rowRecord)" scope="col">原单</th></tr></thead>
-                <tbody><tr v-for="(row, index) in evidence.page?.items" :key="index">
-                  <template v-for="key in detailFields" :key="key">
-                    <th v-if="key === 'doc_no' && row[key]" scope="row">{{ cell(key, row[key]) }}</th>
-                    <td v-else>{{ cell(key, row[key]) }}</td>
-                  </template>
-                  <td v-if="evidence.page?.items.some(rowRecord)"><a v-if="rowRecord(row)" :href="rowRecord(row)">打开当前收货单</a></td></tr></tbody>
-              </table>
-            </div>
+            <ol v-if="evidenceCards.length" ref="evidenceList" class="evidence-cards" aria-label="证据明细">
+              <li v-for="card in evidenceCards" :key="card.index" :data-evidence-index="card.index" class="evidence-card" tabindex="-1">
+                <h3>{{ card.title }}</h3>
+                <dl v-if="card.metrics.length" class="evidence-card-metrics">
+                  <div v-for="metric in card.metrics" :key="metric.key"><dt>{{ metric.label }}</dt><dd>{{ metric.value }}</dd></div>
+                </dl>
+                <dl v-if="card.fields.length" class="evidence-card-fields">
+                  <div v-for="field in card.fields" :key="field.key"><dt>{{ field.label }}</dt><dd>{{ field.value }}</dd></div>
+                </dl>
+                <details v-if="card.references.length" class="agent-source-read">
+                  <summary>单据引用</summary>
+                  <dl class="evidence-card-fields">
+                    <div v-for="field in card.references" :key="field.key"><dt>{{ field.label }}</dt><dd class="code">{{ field.value }}</dd></div>
+                  </dl>
+                </details>
+                <a v-if="card.href" :href="card.href" class="evidence-card-link">打开当前收货单</a>
+              </li>
+            </ol>
             <p v-else-if="evidence.page && !readingEvidence">当前没有可显示的明细行。</p>
-            <button v-if="evidence.page?.next_cursor" type="button" :disabled="readingEvidence" @click="details(evidence.run, evidence.item, true)">更多明细</button>
+            <button v-if="evidence.page?.next_cursor" type="button" :disabled="readingEvidence" @click="moreEvidence">更多明细</button>
           </section>
 
           <form class="agent-composer" @submit.prevent="send()">
             <div v-if="startsTask" class="agent-context"><span>本次另起查询</span></div>
-            <div v-if="resumeFrom" class="agent-context">
+            <div v-if="retryQuery" class="agent-context">
+              <span>重问第 {{ retryQuery.turn }} 轮，沿用原查询条件{{ retryQuery.input.context.reference ? '和单据引用' : '' }}</span>
+              <button type="button" class="quiet" @click="clearTaskContext">清除原查询条件</button>
+            </div>
+            <p v-if="retryScopePending" role="status" class="notice">正在核对原查询的仓库和商品权限。</p>
+            <p v-if="retryWarehouseUnavailable || retryProductUnavailable" role="status" class="notice">
+              <template v-if="!catalogue">请先授权进销存以核对原查询范围。</template>
+              <template v-else>
+                <span v-if="retryWarehouseUnavailable">原查询包含当前不可用的仓库，请改选仓库。 </span>
+                <span v-if="retryProductUnavailable">原商品当前无法核对，请刷新查询条件或重新选择商品。</span>
+              </template>
+            </p>
+            <div v-if="!retryQuery && resumeFrom" class="agent-context">
               <span>沿用第 {{ resumeFrom.turn }} 轮查询</span>
               <button type="button" class="quiet" @click="resumeFrom = undefined">移除历史查询</button>
             </div>
-            <div v-else-if="contextLabel && includeContext" class="agent-context"><span>本次引用 {{ contextLabel }}</span><button type="button" class="quiet" @click="includeContext = false">移除引用</button></div>
-            <button v-else-if="contextLabel" type="button" class="quiet" @click="includeContext = true">恢复引用 {{ contextLabel }}</button>
+            <div v-else-if="!retryQuery && contextLabel && includeContext" class="agent-context"><span>本次引用 {{ contextLabel }}</span><button type="button" class="quiet" @click="includeContext = false">移除引用</button></div>
+            <button v-else-if="!retryQuery && contextLabel" type="button" class="quiet agent-reference-action" @click="includeContext = true">恢复引用 {{ contextLabel }}</button>
+            <p v-if="warehouseUnavailable" :id="warehouseNoticeId" role="status" class="notice">
+              {{ warehouseDirectoryError ? '无法核对原仓库权限。请刷新后重试或改选仓库。' : '原选仓库当前不可用。请选择有权限的仓库，其他查询条件会保留。' }}
+            </p>
             <div v-if="showFilters && (catalogue || allowStatements)" class="agent-filters">
               <template v-if="catalogue">
-                <label>仓库
-                  <select ref="warehouseInput" v-model="warehouse" :disabled="busy">
-                    <option value="">{{ startsTask ? '使用个人偏好' : resumeFrom ? '沿用历史查询' : '沿用会话或个人偏好' }}</option>
+                <label class="agent-warehouse-filter">仓库
+                  <select ref="warehouseInput" v-model="warehouse" :disabled="busy || checkingWarehouses"
+                    :aria-describedby="warehouseUnavailable ? warehouseNoticeId : undefined">
+                    <option value="">{{ retryWarehouses.length ? '沿用原选仓库' : startsTask ? '使用个人偏好' : resumeFrom ? '沿用历史查询' : '沿用会话或个人偏好' }}</option>
+                    <option v-if="warehouseUnavailable" :value="warehouse" disabled>原仓库不可用</option>
                     <option :value="allWarehouses">全部可见仓库</option>
                     <option v-for="item in warehouses" :key="item.id" :value="item.id">{{ item.name }}</option>
                   </select>
                 </label>
-                <CatalogueSelect v-model="product" label="商品" resource="skus" :read="catalogue" :locked="busy || clearProduct" optional />
+                <CatalogueSelect v-model="product" :label="retryProductIds.length ? '更换商品' : '商品'" resource="skus" :read="catalogue" :locked="busy || clearProduct" optional />
+                <p v-if="retryProducts.length && !product && !clearProduct" class="agent-muted">沿用商品：{{ retryProducts.map(item => item.name).join('、') }}</p>
                 <label class="agent-statement-toggle"><input v-model="clearProduct" type="checkbox" :disabled="busy"> 取消商品筛选（全部商品）</label>
               </template>
               <fieldset v-if="allowStatements" class="agent-statement">
                 <legend>渠道账单</legend>
                 <label class="agent-statement-toggle"><input v-model="useStatement" type="checkbox" :disabled="busy"> 随本次问题提交账单条件</label>
                 <div v-if="useStatement" class="agent-statement-fields">
-                  <label>商户引用 <input v-model="merchantRef" maxlength="256" autocomplete="off" required></label>
+                  <div class="agent-statement-field">
+                    <label>商户引用 <input v-model="merchantRef" :aria-describedby="merchantHintId" maxlength="256" autocomplete="off" required></label>
+                    <p :id="merchantHintId">向本企业的支付对账管理员索取已授权的商户引用，并按对账任务记录原样填写。</p>
+                  </div>
                   <label>账单日 <input v-model="statementDate" type="date" required></label>
                   <label>账单类型
                     <select v-model="statementKind">
@@ -1236,17 +1446,22 @@ onUnmounted(() => {
                       <option value="settlement">清算</option>
                     </select>
                   </label>
-                  <label>账单范围 <input v-model="statementScope" maxlength="256" autocomplete="off" required></label>
+                  <div class="agent-statement-field">
+                    <label>账单范围 <input v-model="statementScope" :aria-describedby="statementScopeHintId" maxlength="256" autocomplete="off" required></label>
+                    <p :id="statementScopeHintId" role="status">{{ statementScopeHints[statementKind] }} 签约配置无细分时填 <code>default</code>。</p>
+                  </div>
                 </div>
               </fieldset>
             </div>
             <label :for="composer" class="visually-hidden">输入经营问题</label>
-            <textarea :id="composer" ref="draftInput" v-model="draft" placeholder="输入经营问题…" maxlength="2000" rows="2"
+            <textarea :id="composer" ref="draftInput" v-model="draft" placeholder="输入经营问题…" maxlength="2000" rows="4"
               :aria-describedby="submissionProblem || submissionWaiting ? submissionMessage : undefined"
               @keydown.meta.enter.prevent="send()" @keydown.ctrl.enter.prevent="send()" />
             <div class="agent-composer-footer">
-              <button v-if="catalogue || allowStatements" type="button" class="quiet" :aria-expanded="showFilters" @click="showFilters = !showFilters">查询条件{{ warehouse || product || clearProduct || selectedStatement ? ' · 已选择' : '' }}</button>
-              <button v-if="turns.length && !startsTaskByText" type="button" class="quiet" :disabled="busy" :aria-pressed="startNewTask" @click="toggleNewTask">另起查询</button>
+              <div class="agent-query-actions">
+                <button v-if="catalogue || allowStatements" type="button" class="quiet" :aria-expanded="showFilters" @click="showFilters = !showFilters">查询条件{{ warehouse || product || clearProduct || selectedStatement ? ' · 已选择' : '' }}</button>
+                <button v-if="turns.length && !startsTaskByText" type="button" class="quiet" :disabled="busy" :aria-pressed="startNewTask" @click="toggleNewTask">另起查询</button>
+              </div>
               <button type="submit" class="agent-primary" :disabled="!canSend">{{ sending ? '正在发送…' : '发送问题' }} <span aria-hidden="true">↑</span></button>
             </div>
           </form>
@@ -1265,9 +1480,16 @@ onUnmounted(() => {
 .agent-time-choices { display: grid; gap: 8px; margin-top: 10px; }
 .agent-time-choices button { display: grid; gap: 4px; padding: 10px 14px; text-align: left; overflow-wrap: anywhere; justify-items: start; }
 .agent-time-choices span { color: var(--agent-muted); font-size: 12px; font-weight: 400; }
-.agent-conditions { margin: 14px 0; border: 1px solid var(--rule); border-radius: 8px; padding: 4px 14px 10px; font-size: 13px; background: var(--surface); }
-.agent-conditions summary { cursor: pointer; font-weight: 500; color: var(--ink-soft); padding-block: 8px; }
-.agent-conditions dl { display: grid; grid-template-columns: minmax(5rem, max-content) 1fr; gap: 6px 14px; margin: 8px 0 4px; padding-top: 8px; border-top: 1px solid var(--rule); }
+.agent-conditions { margin: 8px 0 0; max-inline-size: 52rem; font-size: 13px; }
+.agent-conditions summary, .agent-source-read summary {
+  width: fit-content;
+  padding: 8px 4px;
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 500;
+}
+.agent-conditions h4 { margin: 8px 0 0; font-size: inherit; }
+.agent-conditions dl { display: grid; grid-template-columns: minmax(5rem, max-content) 1fr; gap: 5px 14px; margin: 6px 0 8px; }
 .agent-conditions dd { margin: 0; color: var(--agent-muted); }
 .agent-layout { display: grid; align-items: start; grid-template-columns: minmax(180px, 228px) minmax(0, 1fr); gap: clamp(16px, 2.8vw, 32px); }
 .agent-directory {
@@ -1299,7 +1521,15 @@ onUnmounted(() => {
   border-radius: 8px;
   font-weight: 400;
 }
-.agent-directory li button span { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.agent-directory li button span {
+  width: 100%;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-weight: 500;
+}
 .agent-directory li button:hover:not(:disabled):not([aria-current]) { background: var(--surface-hover); }
 .agent-directory li button[aria-current] {
   background: var(--surface);
@@ -1355,6 +1585,7 @@ onUnmounted(() => {
 }
 .agent-question time { display: block; margin-top: 4px; text-align: right; }
 .agent-question p, .agent-answer { white-space: pre-wrap; }
+.agent-answer { max-inline-size: 76ch; line-height: 1.75; }
 .agent-reply { padding: 14px 0 4px; overflow-wrap: anywhere; }
 .agent-reply-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }
 .agent-reply-heading h3, .agent-sources h4 { font-size: 14px; font-weight: 600; color: var(--ink-soft); }
@@ -1370,16 +1601,13 @@ onUnmounted(() => {
   font-weight: 500;
 }
 .agent-facts {
-  margin: 14px 0;
-  background: var(--agent-tint);
-  border: 1px solid var(--rule);
-  border-radius: 10px;
-  padding: 4px 16px;
+  margin: 0 0 8px;
+  padding: 4px 12px;
+  border-inline-start: 2px solid var(--rule);
 }
-.agent-facts li { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; padding: 10px 0; }
-.agent-facts li + li { border-top: 1px solid var(--rule); }
+.agent-facts li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; padding: 4px 0; }
 .agent-facts li span { color: var(--quiet); }
-.agent-facts strong { text-align: end; font-weight: 600; }
+.agent-facts strong { font-weight: 600; }
 .agent-facts small { font-weight: 400; color: var(--quiet); }
 .agent-gaps, .agent-error {
   color: var(--warn-ink);
@@ -1391,45 +1619,63 @@ onUnmounted(() => {
   font-size: 13px;
 }
 .agent-gaps ul { padding-inline-start: 18px; margin: 6px 0 2px; }
-.agent-sources { max-inline-size: 52rem; margin-top: 16px; }
+.agent-sources { max-inline-size: 52rem; margin: 8px 0 12px; }
 .agent-source-group {
-  margin-block-start: 10px;
-  border: 1px solid var(--rule);
-  border-radius: 8px;
-  overflow: hidden;
-  background: var(--surface);
+  margin-block-start: 4px;
+  padding-block-start: 6px;
+  border-block-start: 1px solid var(--rule);
 }
 .agent-source-group h5 {
   margin: 0;
-  padding: 6px 12px;
-  background: var(--agent-tint);
-  border-bottom: 1px solid var(--rule);
   font-size: 12px;
   font-weight: 600;
   color: var(--quiet);
 }
-.agent-source-items { list-style: none; margin: 0; padding: 0 12px; }
-.agent-source-items li { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 4px 12px; padding-block: 10px; }
+.agent-source-items { list-style: none; margin: 0; padding: 0; }
+.agent-source-items li { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 0 12px; padding-block: 4px; }
 .agent-source-items li + li { border-block-start: 1px solid var(--rule); }
-.agent-source-meta { flex: 1 1 18rem; min-width: 0; }
+.agent-source-meta { flex: 1 1 12rem; min-width: 0; }
+.agent-source-read summary { font-size: 12px; }
 .agent-source-meta time { font-size: inherit; }
 .agent-source-items .text-button { max-width: 100%; text-align: start; }
 .agent-source-meta p, .agent-evidence p { color: var(--agent-muted); font-size: 13px; }
 .agent-settings { margin-bottom: 20px; }
 .agent-evidence {
   margin-block: 18px 20px;
-  background: var(--agent-tint);
-  border: 1px solid var(--rule);
-  border-radius: 10px;
-  padding: 16px;
+  padding-block-start: 16px;
+  border-block-start: 1px solid var(--rule);
   overflow-wrap: anywhere;
 }
-.agent-evidence .table-scroll {
-  margin-top: 12px;
+.evidence-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  max-width: 56rem;
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+}
+.evidence-card {
+  min-width: 0;
+  padding: 14px;
   border: 1px solid var(--rule);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--surface);
 }
+.evidence-card h3 { font-size: 15px; line-height: 1.4; }
+.evidence-card-metrics, .evidence-card-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 118px), 1fr));
+  gap: 8px 14px;
+  margin: 10px 0 0;
+}
+.evidence-card-metrics { padding: 8px 10px; border-radius: 6px; background: var(--agent-tint); }
+.evidence-card dt { color: var(--quiet); font-size: 12px; }
+.evidence-card dd { margin: 0; }
+.evidence-card-metrics dd { font-size: 16px; font-weight: 600; }
+.evidence-card-fields dd { font-size: 13px; }
+.evidence-card details[open] .evidence-card-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); }
+.evidence-card-link { color: var(--accent); font-size: 13px; font-weight: 500; text-underline-offset: 3px; }
 .agent-composer {
   background: var(--surface);
   border: 1px solid var(--control);
@@ -1449,35 +1695,51 @@ onUnmounted(() => {
   width: 100%;
   resize: vertical;
   border: 0;
-  min-height: 62px;
-  padding: 6px 4px;
+  min-height: 112px;
+  padding: 8px 4px;
+  line-height: 1.6;
   color: var(--ink);
   outline: none;
 }
 .agent-composer-footer {
   flex-wrap: wrap;
-  justify-content: flex-end;
   gap: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--rule);
 }
-.agent-composer-footer .quiet { margin-right: auto; }
-.agent-context, .agent-filters { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px; padding: 6px 4px 10px; }
+.agent-query-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.agent-composer-footer .agent-primary { margin-inline-start: auto; }
+.agent-context, .agent-filters { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; padding: 4px 4px 8px; }
 .agent-context { align-items: center; color: var(--agent-accent); font-size: 13px; font-weight: 500; }
 .agent-filters {
-  margin-bottom: 8px;
-  padding: 12px;
+  margin-bottom: 4px;
+  padding: 8px 10px;
   border-radius: 8px;
   background: var(--agent-tint);
   border: 1px solid var(--rule);
 }
-.agent-filters label { display: grid; gap: 5px; font-size: 12px; color: var(--quiet); font-weight: 500; }
+.agent-filters label { display: grid; gap: 3px; font-size: 12px; color: var(--quiet); font-weight: 500; }
+.agent-warehouse-filter { flex: 0 1 148px; min-width: min(100%, 132px); }
+.agent-filters .agent-muted { flex-basis: 100%; }
 .agent-statement { flex-basis: 100%; min-width: 0; margin: 0; border: 0; border-top: 1px solid var(--rule); padding: 10px 0 0; }
 .agent-statement legend { font-weight: 600; font-size: 13px; color: var(--ink-soft); }
 .agent-filters .agent-statement-toggle { display: flex; align-items: center; margin-bottom: 8px; font-size: 13px; color: var(--ink-soft); }
-.agent-statement-fields { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr)); }
+.agent-statement-fields { display: grid; align-items: start; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr)); }
+.agent-statement-field p { margin-top: 3px; font-size: 12px; color: var(--quiet); overflow-wrap: anywhere; }
 
-.agent-filters :deep(.catalogue-select) { min-width: 0; max-width: 100%; flex-basis: 100%; }
+.agent-filters :deep(.catalogue-select) {
+  flex: 1 1 300px;
+  min-width: 0;
+  max-width: 100%;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 134px), 1fr));
+  gap: 6px 8px;
+}
+.agent-filters :deep(.catalogue-field) { gap: 3px; }
+.agent-filters :deep(.search) { gap: 4px; }
+.agent-filters :is(input, select), .agent-filters :deep(:is(input, select)) { padding-inline: 8px; }
+@media (pointer: fine) {
+  .agent-context, .agent-reference-action, .agent-filters, .agent-query-actions, .agent-conditions, .agent-source-read { --control-size: 36px; }
+}
 .agent-panel { margin: 0; min-width: 0; max-width: none; padding: 20px; border: 0; background: var(--surface); overflow: auto; overscroll-behavior: contain; }
 .agent-panel-side {
   position: sticky;
@@ -1499,6 +1761,9 @@ onUnmounted(() => {
   .agent-directory { position: static; margin-bottom: 14px; }
   .agent-directory:not(.agent-directory-open) { display: none; }
   .agent-mobile-history { display: inline-flex; }
+}
+@media (max-width: 640px) {
+  .agent-composer textarea { font-size: 16px; }
 }
 @media (max-width: 400px) {
   .agent-panel-modal { padding: 14px; }

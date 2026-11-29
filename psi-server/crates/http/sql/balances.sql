@@ -1,5 +1,5 @@
 SELECT b.id, jsonb_strip_nulls(jsonb_build_object(
-    'bucket_id',b.id,'warehouse_id',b.warehouse_id,'sku_id',b.sku_id,'sku_name',s.name,'base_unit',s.base_unit,
+    'bucket_id',b.id,'warehouse_id',b.warehouse_id,'sku_id',b.sku_id,'sku_code',s.code,'sku_name',s.name,'base_unit',s.base_unit,
     'tracking_mode',b.tracking_mode,'quality',b.quality,'on_hand',b.on_hand::text,'reserved',b.reserved::text,
     'available_qty',(CASE WHEN w.enabled AND w.kind='saleable' AND s.enabled AND b.quality='qualified'
         AND lot.recall_status='clear' AND NOT state.frozen AND (NOT s.expiry_required OR

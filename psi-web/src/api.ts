@@ -3,7 +3,7 @@ import type { Credential, Domain, Page } from './types'
 import { servicePaths } from './config'
 
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly code?: string, readonly retryAfterMs?: number) {
+  constructor(readonly status: number, readonly code?: string, readonly retryAfterMs?: number, readonly details?: unknown, readonly requestId?: string) {
     super(`HTTP ${status}`)
   }
 }
@@ -61,7 +61,8 @@ export async function request<T>(
   })
   if (!response.ok) {
     const body = await response.json().catch(() => null)
-    throw new ApiError(response.status, body?.code)
+    const requestId = response.headers.get('x-request-id') ?? (typeof body?.request_id === 'string' ? body.request_id : undefined)
+    throw new ApiError(response.status, body?.code, undefined, body?.details, requestId)
   }
   return response.json()
 }

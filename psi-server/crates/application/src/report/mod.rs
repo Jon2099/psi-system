@@ -527,6 +527,17 @@ async fn build(
         .bind(org).bind(&wh).fetch_one(&mut *tx).await?;
     let mut params = json!({"basis":input.basis,"start":input.start,"end":input.end,"timezone":input.timezone,
         "warehouse_ids":wh,"sku_ids":input.sku_ids,"coverage":if all {"enterprise"}else{"selected_warehouses"},"cost_at_creation":cost});
+    if agent_loss_basis {
+        let names: Vec<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object('id',id,'name',name) FROM warehouse
+            WHERE org_id=$1 AND id=ANY($2) ORDER BY id",
+        )
+        .bind(org)
+        .bind(&wh)
+        .fetch_all(&mut *tx)
+        .await?;
+        params["warehouse_labels"] = json!(names);
+    }
     match &request {
         Input::Inventory(i) => {
             let transit = i.include_transit.unwrap_or(implicit);

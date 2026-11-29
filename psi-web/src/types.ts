@@ -35,6 +35,7 @@ export interface Bucket {
   bucket_id: string
   warehouse_id: string
   sku_id: string
+  sku_code?: string
   sku_name: string
   base_unit: string
   tracking_mode: 'quantity' | 'lot' | 'serial'
@@ -49,6 +50,7 @@ export interface Bucket {
   serial_no?: string
   recall_status?: 'clear' | 'blocked'
   expires_on?: string
+  date_verified_at?: string
   remaining_days?: number
   value_minor?: string
 }
@@ -56,6 +58,7 @@ export interface Bucket {
 export interface Trace {
   items: Record<string, string>[]
   next_cursor: string | null
+  lot?: { supplier_lot_no?: string, produced_on?: string, expires_on?: string, date_verified_at?: string }
 }
 
 export interface Credential {

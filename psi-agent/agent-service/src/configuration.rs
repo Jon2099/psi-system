@@ -109,6 +109,15 @@ impl Feed {
         }
     }
 
+    pub fn model_catalog_source(&self) -> Option<String> {
+        let remote = self.remote.as_ref()?;
+        let data_id = self.models_data_id.as_ref()?;
+        Some(crate::auth::fingerprint(format!(
+            "{}:{data_id}",
+            remote.api
+        )))
+    }
+
     pub fn model_updates(&self) -> impl Stream<Item = Result<Arc<str>>> + '_ {
         stream! {
             let (Some(remote), Some(data_id)) = (&self.remote, &self.models_data_id) else {

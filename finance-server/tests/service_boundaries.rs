@@ -157,6 +157,7 @@ async fn grpc_and_mcp_use_workload_identity_and_live_permissions() -> anyhow::Re
         account: Some(pki.channel(account_address, &finance_leaf)?),
         psi: None,
         cursor_key: [37; 32],
+        organization_names: Default::default(),
     };
     let worker = tokio::spawn(run_worker(app.clone()));
     let grpc_address = port();

@@ -634,6 +634,7 @@ mod tests {
             period_role: None,
             warehouses: vec![],
             warehouse_scope: None,
+            warehouse_labels: Vec::new(),
             target: None,
             consistency: None,
             has_more_finance_rows: None,

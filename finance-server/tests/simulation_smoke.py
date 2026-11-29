@@ -342,8 +342,10 @@ def verify(s, rng):
     mismatch = s.request("/reconciliation/bank-matches", dict(match, signed_minor="1"),
                          actor="reviewer", key=bad_key, expected=409)
     assert mismatch["code"] == "BANK_MATCH_NOT_BALANCED"
-    assert s.request("/reconciliation/bank-matches", dict(match, signed_minor="1"),
-                     actor="reviewer", key=bad_key, expected=409) == mismatch
+    replay = s.request("/reconciliation/bank-matches", dict(match, signed_minor="1"),
+                       actor="reviewer", key=bad_key, expected=409)
+    assert mismatch.pop("request_id") != replay.pop("request_id")
+    assert replay == mismatch
     mismatch_id = mismatch["details"]["difference_id"]
     assert s.request(f"/reconciliation/differences/{mismatch_id}", actor="reviewer")["status"] == "open"
     matched = s.request("/reconciliation/bank-matches", match, actor="reviewer", expected=201)

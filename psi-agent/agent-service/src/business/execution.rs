@@ -123,13 +123,41 @@ impl<'a> Results<'a> {
     }
 
     pub fn finish(mut self) -> (Vec<Fact>, Vec<Evidence>, Vec<String>) {
+        let mut summary_position = 0;
         if self.purchase_query {
             if let Some(conclusions) = crate::purchase::conclusion(&self.purchase_observations) {
+                summary_position = 1;
                 self.facts.splice(0..0, conclusions.facts);
                 self.missing.extend(conclusions.gap.map(str::to_owned));
             } else {
                 self.missing
                     .push("核对整张采购单的实付、退货抵扣和有效核销后才能确认结清。".into());
+            }
+        }
+        if self
+            .plan
+            .calls
+            .iter()
+            .any(|call| call.tool == Tool::AccountSelfStatus)
+            && self
+                .plan
+                .calls
+                .iter()
+                .any(|call| call.tool == Tool::OrderFulfillment)
+        {
+            for tool in [Tool::AccountSelfStatus, Tool::OrderFulfillment] {
+                let Some(position) = self.facts.iter().position(|fact| {
+                    self.evidence
+                        .iter()
+                        .any(|source| source.id == fact.evidence_id && source.call.tool == tool)
+                }) else {
+                    continue;
+                };
+                if position >= summary_position {
+                    let fact = self.facts.remove(position);
+                    self.facts.insert(summary_position, fact);
+                    summary_position += 1;
+                }
             }
         }
         (self.facts, self.evidence, self.missing)
@@ -192,8 +220,8 @@ fn linked_calls(
         }
         Tool::FinanceOpenItems if intent == Some(Intent::Funds) => {
             for row in collection("items") {
-                if row["entry_type"] == "receipt"
-                    && row["direction"] == "credit"
+                if ((row["entry_type"] == "receipt" && row["direction"] == "credit")
+                    || (row["entry_type"] == "purchase_return" && row["direction"] == "debit"))
                     && let Some(id) = uuid(&row["item_id"])
                 {
                     let mut args = json!({"item_id":id,"limit":25});

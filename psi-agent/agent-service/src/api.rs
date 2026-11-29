@@ -24,11 +24,21 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
 const LOCAL_STREAM_LIMIT: usize = 96;
+
+enum EvidenceVisibility {
+    Full { cost: bool },
+    InstructionLedger(Vec<business::Fact>),
+}
 
 #[derive(Clone, Debug)]
 pub enum Error {
@@ -535,8 +545,76 @@ struct Conversation {
     created_at: DateTime<Utc>,
     last_activity_at: DateTime<Utc>,
     active_run_id: Option<Uuid>,
+    #[serde(skip)]
+    first_run_id: Option<Uuid>,
+    #[serde(skip)]
+    first_question: Option<String>,
+    #[serde(skip)]
+    first_context: Option<Value>,
     #[sqlx(skip)]
     title: String,
+}
+
+const DEFAULT_CONVERSATION_TITLE: &str = "经营查询";
+
+impl Conversation {
+    fn visible_title(&self, content: &ContentReview) -> Option<String> {
+        let content = content.for_run(self.first_run_id?);
+        let question = self.first_question.as_deref()?;
+        check_message_input(&content, question, &self.first_context).ok()?;
+        let title = conversation_title(question)?;
+        content.check(&title).ok()?;
+        Some(title)
+    }
+}
+
+fn conversation_title(question: &str) -> Option<String> {
+    const LIMIT: usize = 36;
+    let question = question.trim();
+    let question = [
+        "能不能帮我",
+        "可以帮我",
+        "麻烦帮我",
+        "能帮我",
+        "请帮我",
+        "请问",
+        "帮我",
+    ]
+    .iter()
+    .find_map(|prefix| question.strip_prefix(*prefix))
+    .unwrap_or(question)
+    .trim_start_matches(|c: char| c.is_whitespace() || "，、,:：".contains(c));
+    let sentence = question
+        .split(['。', '？', '?', '！', '!', '\n', '\r'])
+        .find(|part| !part.trim().is_empty())?;
+    let summary = sentence.split_whitespace().collect::<Vec<_>>().join(" ");
+    if summary.chars().count() <= LIMIT {
+        return Some(summary);
+    }
+    let short: String = summary.chars().take(LIMIT - 1).collect();
+    Some(format!("{}…", short.trim_end()))
+}
+
+#[cfg(test)]
+mod conversation_title_tests {
+    use super::conversation_title;
+
+    #[test]
+    fn uses_a_short_first_question_without_its_greeting_or_follow_up() {
+        assert_eq!(
+            conversation_title("请问，今天实物库存是多少？也请核对货值"),
+            Some("今天实物库存是多少".into())
+        );
+        assert_eq!(
+            conversation_title("  核对  上月库存\n和上上月对比"),
+            Some("核对 上月库存".into())
+        );
+        assert_eq!(conversation_title("请问？"), None);
+        assert_eq!(
+            conversation_title(&"存".repeat(37)),
+            Some(format!("{}…", "存".repeat(35)))
+        );
+    }
 }
 
 async fn directory(
@@ -564,9 +642,12 @@ async fn directory(
     let mut items = sqlx::query_as::<_, Conversation>(
         "select c.id as conversation_id,c.created_at,
          case when c.last_activity_at<=$4 then c.last_activity_at else coalesce(a.received_at,c.created_at) end as last_activity_at,
-         r.id as active_run_id from agent_conversation c
+         r.id as active_run_id,first_prompt.id as first_run_id,
+         case when jsonb_typeof(first_prompt.input->'text')='string' then first_prompt.input->>'text' end as first_question,
+         first_prompt.input->'context' as first_context from agent_conversation c
          left join lateral (select received_at from agent_run where conversation_id=c.id and received_at<=$4 order by turn_seq desc limit 1) a on true
          left join lateral (select id from agent_run where conversation_id=c.id and status in ('queued','running') order by turn_seq limit 1) r on true
+         left join lateral (select id,input from agent_run where conversation_id=c.id and received_at<=$4 order by turn_seq limit 1) first_prompt on true
          where c.org_id=$1 and c.issuer=$2 and c.subject=$3 and c.deleted_at is null and c.created_at<=$4
          and ($5::timestamptz is null or (case when c.last_activity_at<=$4 then c.last_activity_at else coalesce(a.received_at,c.created_at) end,c.id)<($5,$6))
          order by last_activity_at desc,c.id desc limit $7")
@@ -574,8 +655,20 @@ async fn directory(
         .fetch_all(&app.db).await?;
     let has_next = items.len() as i64 > take;
     items.truncate(take as usize);
+    let content = app.policy.review(user.org, None, "directory_titles").ok();
     for item in &mut items {
-        item.title = "经营查询".into();
+        item.title = content
+            .as_ref()
+            .and_then(|review| item.visible_title(review))
+            .unwrap_or_else(|| DEFAULT_CONVERSATION_TITLE.into());
+    }
+    if content
+        .as_ref()
+        .is_some_and(|review| app.policy.ensure_current(review).is_err())
+    {
+        for item in &mut items {
+            item.title = DEFAULT_CONVERSATION_TITLE.into();
+        }
     }
     let next = items.last().filter(|_| has_next).map(|last| {
         app.cursor(
@@ -718,6 +811,7 @@ struct RunRow {
     contract_version: i16,
     input_text: Option<String>,
     input_context: Option<Value>,
+    failed_input: Option<Value>,
     start_new_task: bool,
     condition_sources: Option<sqlx::types::Json<business::conditions::ConditionSources>>,
     answer: Option<sqlx::types::Json<Answer>>,
@@ -726,11 +820,26 @@ struct RunRow {
 const RUN_COLUMNS: &str = "r.id as run_id,r.conversation_id,r.message_id,r.turn_seq,r.received_at,r.status,r.error_code,
     r.contract_version,case when jsonb_typeof(r.input->'text')='string' then r.input->>'text' end as input_text,
     r.input->'context' as input_context, coalesce(r.input->'start_new_task'='true'::jsonb,false) as start_new_task,
+    case when r.status='failed' then jsonb_build_object(
+        'context', coalesce(r.input->'context','{}'::jsonb),
+        'reply_to_run_id', r.input->'reply_to_run_id', 'resume_from_run_id', r.input->'resume_from_run_id'
+    ) end as failed_input,
     case when r.contract_version=any($1) then r.answer end as answer,
     case when r.contract_version=any($1) and jsonb_typeof(r.plan->'condition_sources')='object'
         then r.plan->'condition_sources' end as condition_sources";
 
+#[derive(Deserialize, Serialize)]
+struct FailedInput {
+    context: business::Filters,
+    reply_to_run_id: Option<Uuid>,
+    resume_from_run_id: Option<Uuid>,
+}
+
 impl RunRow {
+    fn parsed_failed_input(&self) -> Option<FailedInput> {
+        serde_json::from_value(self.failed_input.clone()?).ok()
+    }
+
     fn condition_sources(
         &self,
         visible: Option<&Answer>,
@@ -742,9 +851,21 @@ impl RunRow {
     }
 
     fn check_input(&self, content: &ContentReview) -> Result<(), Error> {
-        content.check(self.input_text.as_deref().ok_or(Error::Hidden)?)?;
-        content.value(&self.input_context)
+        check_message_input(
+            content,
+            self.input_text.as_deref().ok_or(Error::Hidden)?,
+            &self.input_context,
+        )
     }
+}
+
+fn check_message_input(
+    content: &ContentReview,
+    text: &str,
+    context: &Option<Value>,
+) -> Result<(), Error> {
+    content.check(text)?;
+    content.value(context)
 }
 
 async fn owned_run(app: &App, user: &Principal, id: Uuid) -> Result<RunRow, Error> {
@@ -778,18 +899,28 @@ async fn run(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, Error> {
     let row = owned_run(&app, &user, id).await?;
-    let (answer, policy_version) = if row.answer.is_some() {
-        let content = app.policy.review(user.org, Some(id), "run_detail")?;
-        let answer = app.visible_answer(&user, &row, &content).await?;
-        app.policy.ensure_current(&content)?;
-        (answer, Some(content.version()))
-    } else {
-        (app.unavailable_answer(&row), None)
-    };
+    let (answer, failed_input, policy_version) =
+        if row.answer.is_some() || row.failed_input.is_some() {
+            let content = app.policy.review(user.org, Some(id), "run_detail")?;
+            let answer = app.visible_answer(&user, &row, &content).await?;
+            let failed_input = if row.failed_input.is_some() && row.input_text.is_some() {
+                match row.check_input(&content) {
+                    Ok(()) => row.parsed_failed_input(),
+                    Err(Error::Blocked) => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            app.policy.ensure_current(&content)?;
+            (answer, failed_input, Some(content.version()))
+        } else {
+            (app.unavailable_answer(&row), None, None)
+        };
     Ok(Json(
         json!({"run_id":id,"conversation_id":row.conversation_id,"status":row.status,
         "received_at":row.received_at,"error_code":row.error_code,"answer":answer,"policy_version":policy_version,
-        "start_new_task":row.start_new_task,"condition_sources":row.condition_sources(answer.as_ref())}),
+        "start_new_task":row.start_new_task,"failed_input":failed_input,"condition_sources":row.condition_sources(answer.as_ref())}),
     ))
 }
 
@@ -833,18 +964,18 @@ async fn messages(
     let mut items = Vec::new();
     for row in rows.iter().take(limit as usize) {
         let content = content.for_run(row.run_id);
-        let text = match row.input_text.as_deref() {
+        let (text, failed_input) = match row.input_text.as_deref() {
             Some(text) => match row.check_input(&content) {
-                Ok(()) => text,
-                Err(Error::Blocked) => "此消息不可显示。",
+                Ok(()) => (text, row.parsed_failed_input()),
+                Err(Error::Blocked) => ("此消息不可显示。", None),
                 Err(error) => return Err(error),
             },
-            None => "原消息暂不可显示。",
+            None => ("原消息暂不可显示。", None),
         };
         let answer = app.visible_answer(&user, row, &content).await?;
         items.push(json!({"message_id":row.message_id,"run_id":row.run_id,"turn_seq":row.turn_seq,"received_at":row.received_at,
             "text":text,"status":row.status,"error_code":row.error_code,"answer":answer,"policy_version":content.version(),
-            "start_new_task":row.start_new_task,"condition_sources":row.condition_sources(answer.as_ref())}));
+            "start_new_task":row.start_new_task,"failed_input":failed_input,"condition_sources":row.condition_sources(answer.as_ref())}));
     }
     let next = if rows.len() as i64 > limit {
         rows.get(limit as usize - 1)
@@ -997,6 +1128,7 @@ impl App {
         let answer =
             content.completed(answer.facts.clone(), &mut evidence, answer.missing.clone())?;
         let mut visible = Vec::new();
+        let mut verified_full = BTreeSet::new();
         let mut facts = Vec::new();
         let mut missing = answer.missing.clone();
         let mut cursors = BTreeMap::new();
@@ -1005,7 +1137,7 @@ impl App {
                 .recheck_evidence(user, run, item, &evidence, content, &mut cursors)
                 .await
             {
-                Ok((_, cost)) => {
+                Ok((_, EvidenceVisibility::Full { cost })) => {
                     if !cost
                         && answer
                             .facts
@@ -1021,7 +1153,30 @@ impl App {
                             .filter(|fact| fact.evidence_id == item.id && (cost || !fact.cost))
                             .cloned(),
                     );
+                    verified_full.insert(item.id);
                     visible.push(item.clone());
+                }
+                Ok((_, EvidenceVisibility::InstructionLedger(current))) => {
+                    let before = facts.len();
+                    facts.extend(
+                        answer
+                            .facts
+                            .iter()
+                            .filter(|fact| {
+                                fact.evidence_id == item.id
+                                    && business::is_instruction_ledger_fact(fact)
+                                    && current.iter().any(|observed| {
+                                        fact.label == observed.label
+                                            && fact.value == observed.value
+                                            && fact.unit == observed.unit
+                                    })
+                            })
+                            .cloned(),
+                    );
+                    if facts.len() > before {
+                        visible.push(item.clone());
+                    }
+                    missing.push(business::FINANCE_INSTRUCTION_CHANNEL_RESTRICTED.into());
                 }
                 Err(error @ (Error::Unauthorized | Error::Blocked)) => return Err(error),
                 Err(error) => missing.push(business::source_gap(item.call.tool, &error)),
@@ -1029,9 +1184,12 @@ impl App {
         }
         self.recheck(user).await?;
         owned_run(self, user, run).await?;
-        let access: std::collections::BTreeSet<_> = visible.iter().map(|item| item.id).collect();
         let before = facts.len();
-        facts.retain(|fact| fact.dependencies.iter().all(|id| access.contains(id)));
+        facts.retain(|fact| {
+            fact.dependencies
+                .iter()
+                .all(|id| verified_full.contains(id))
+        });
         if facts.len() != before {
             missing.push("原结论所需的部分来源目前无法核实。".into());
         }
@@ -1047,13 +1205,28 @@ impl App {
         entries: &[Evidence],
         content: &ContentReview,
         cursors: &mut BTreeMap<Uuid, String>,
-    ) -> Result<(Value, bool), Error> {
+    ) -> Result<(Value, EvidenceVisibility), Error> {
         let verify = async |page: &Evidence, tool, args: Value| {
             content.value(&args)?;
             let data = self.review(user, run, page.id, tool, args).await?;
             content.masked_value(&data)?;
-            let cost = page.current_cost(&data, user.org)?;
-            Ok((data, cost))
+            let visibility = match page.current_cost(&data, user.org) {
+                Ok(cost) => EvidenceVisibility::Full { cost },
+                Err(Error::Hidden) if page.call.tool == Tool::FinanceInstructionStatus => {
+                    let payload = data.get("data").unwrap_or(&data);
+                    if payload["channel"]["coverage"] != "partial"
+                        || payload["channel"]["missing"] != "restricted"
+                    {
+                        return Err(Error::Hidden);
+                    }
+                    let (_, mut facts, _) =
+                        business::check_result(&page.call, &data, None, user.org, None)?;
+                    facts.retain(business::is_instruction_ledger_fact);
+                    EvidenceVisibility::InstructionLedger(facts)
+                }
+                Err(error) => return Err(error),
+            };
+            Ok((data, visibility))
         };
         let call = item.review_call();
         let mut predecessors = Vec::new();
@@ -1525,7 +1698,12 @@ async fn evidence(
                             .into_iter()
                             .flatten()
                             .filter(|(key, _)| {
-                                fields.contains(&key.as_str())
+                                let open_item_identity = item.call.tool == Tool::FinanceOpenItems
+                                    && matches!(
+                                        key.as_str(),
+                                        "partner_id" | "partner_name" | "doc_no"
+                                    );
+                                (fields.contains(&key.as_str()) || open_item_identity)
                                     && (!simulated
                                         || !matches!(
                                             key.as_str(),

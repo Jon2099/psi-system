@@ -104,6 +104,7 @@ pub(super) struct Filter {
     warehouse_id: Option<Uuid>,
     source_id: Option<Uuid>,
     doc_no: Option<String>,
+    posting_id: Option<Uuid>,
     limit: Option<i64>,
     cursor: Option<String>,
 }
@@ -123,7 +124,7 @@ impl Filter {
         range: (Option<Uuid>, Option<Uuid>),
         limit: i64,
     ) -> Result<Vec<Row>, Error> {
-        Ok(sqlx::query_as(match kind {
+        let query = sqlx::query_as(match kind {
             Kind::Transfer => include_str!("../sql/transfers.sql"),
             Kind::Count => include_str!("../sql/counts.sql"),
             Kind::Loss => include_str!("../sql/losses.sql"),
@@ -140,9 +141,13 @@ impl Filter {
         .bind(range.1)
         .bind(limit)
         .bind(&self.doc_no)
-        .bind(kind.name())
-        .fetch_all(db)
-        .await?)
+        .bind(kind.name());
+        let query = if matches!(kind, Kind::Receipt) {
+            query.bind(self.posting_id)
+        } else {
+            query
+        };
+        Ok(query.fetch_all(db).await?)
     }
 }
 pub(super) async fn list(
@@ -154,7 +159,8 @@ pub(super) async fn list(
 ) -> Result<Json<Value>, Error> {
     let org = super::selected_org(&headers, &user)?;
     let mut filter = query.map_err(|_| Error::Invalid)?.0;
-    if (matches!(kind, Kind::Loss | Kind::Count | Kind::Transfer) && filter.source_id.is_some())
+    if (!matches!(kind, Kind::Receipt) && filter.posting_id.is_some())
+        || (matches!(kind, Kind::Loss | Kind::Count | Kind::Transfer) && filter.source_id.is_some())
         || filter.status.as_deref().is_some_and(|s| {
             !(matches!(s, "draft" | "posted" | "cancelled")
                 || matches!(kind, Kind::Loss | Kind::Count)
@@ -166,21 +172,24 @@ pub(super) async fn list(
     {
         return Err(Error::Invalid);
     }
-    let binding = serde_json::json!([
-        match kind {
+    let mut binding = vec![
+        serde_json::json!(match kind {
             Kind::Transfer => "transfers",
             Kind::Count => "counts",
             Kind::Loss => "losses",
             Kind::Receipt => "receipts",
             Kind::Shipment => "shipments",
             Kind::Return(kind) => kind.name(),
-        },
-        filter.status,
-        filter.warehouse_id,
-        filter.source_id,
-        filter.doc_no
-    ])
-    .to_string();
+        }),
+        serde_json::json!(filter.status),
+        serde_json::json!(filter.warehouse_id),
+        serde_json::json!(filter.source_id),
+        serde_json::json!(filter.doc_no),
+    ];
+    if let Some(posting_id) = filter.posting_id {
+        binding.push(serde_json::json!(posting_id));
+    }
+    let binding = serde_json::Value::Array(binding).to_string();
     let (limit, after, scope) = super::page_start(
         &app,
         &user,
@@ -253,6 +262,20 @@ pub(super) async fn detail(
             .fetch_all(&mut *tx)
             .await?;
         summary["approval_history"] = Value::Array(history);
+    }
+    if matches!(kind, Kind::Receipt) && summary["coverage"] == "full" {
+        let history = super::purchase::processing_history(
+            &mut tx,
+            org,
+            id,
+            member,
+            "stock_doc",
+            &["receipt.create", "receipt.post"],
+        )
+        .await?;
+        if !history.is_empty() {
+            summary["processing_history"] = Value::Array(history);
+        }
     }
     tx.commit().await?;
     summary["id"] = id.to_string().into();

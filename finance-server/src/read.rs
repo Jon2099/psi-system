@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub type Params = BTreeMap<String, String>;
@@ -195,7 +198,13 @@ pub async fn organizations(
     let items = rows
         .into_iter()
         .take(limit as usize)
-        .map(|(org, id)| json!({"org_id":org,"member_id":id}))
+        .map(|(org, id)| {
+            let mut entry = json!({"org_id":org,"member_id":id});
+            if let Some(name) = app.organization_names.get(&org) {
+                entry["name"] = json!(name);
+            }
+            entry
+        })
         .collect::<Vec<_>>();
     Ok(json!({"items":items,"next_cursor":next,"read_at":Utc::now()}))
 }
@@ -565,6 +574,9 @@ pub async fn resource(
         last = Some(id);
         items.push(data);
     }
+    if matches!(resource, Resource::Open) && cutoff.is_none() {
+        enrich_posting_partners(app, actor.org, &mut items).await;
+    }
     let mut response = if detail {
         missing(items.pop())?
     } else {
@@ -582,6 +594,55 @@ pub async fn resource(
         }
     }
     Ok(response)
+}
+
+async fn enrich_posting_partners(app: &App, org: Uuid, items: &mut [Value]) {
+    let Some(channel) = &app.psi else {
+        return;
+    };
+    let posting_ids: BTreeSet<_> = items
+        .iter()
+        .filter_map(|item| item["posting_id"].as_str())
+        .collect();
+    if posting_ids.is_empty() {
+        return;
+    }
+    let mut client =
+        crate::psi::trade_reconciliation_service_client::TradeReconciliationServiceClient::new(
+            channel.clone(),
+        );
+    let request = crate::psi::ResolvePostingPartnersRequest {
+        org_id: org.to_string(),
+        posting_ids: posting_ids.into_iter().map(str::to_owned).collect(),
+    };
+    let Ok(Ok(response)) = tokio::time::timeout(
+        Duration::from_millis(750),
+        client.resolve_posting_partners(request),
+    )
+    .await
+    else {
+        return;
+    };
+    let partners: BTreeMap<_, _> = response
+        .into_inner()
+        .items
+        .into_iter()
+        .map(|item| {
+            (
+                (item.posting_id, item.partner_id),
+                (item.partner_name, item.doc_no),
+            )
+        })
+        .collect();
+    for item in items {
+        if let (Some(posting), Some(partner)) =
+            (item["posting_id"].as_str(), item["partner_id"].as_str())
+            && let Some((name, doc_no)) = partners.get(&(posting.to_owned(), partner.to_owned()))
+        {
+            item["partner_name"] = json!(name);
+            item["doc_no"] = json!(doc_no);
+        }
+    }
 }
 
 /// Capture both read models from one PostgreSQL statement snapshot.
@@ -645,6 +706,27 @@ pub async fn bank_match(conn: &mut PgConnection, actor: &Actor, id: Uuid) -> Res
         FROM bank_match_line l WHERE l.org_id=f.org_id AND l.bank_flow_id=f.id))
         FROM bank_flow f WHERE f.org_id=$1 AND f.id=$2 AND f.purpose='channel_batch'")
         .bind(actor.org).bind(id).fetch_optional(conn).await?)
+}
+
+pub async fn request_audit(
+    conn: &mut PgConnection,
+    actor: &Actor,
+    id: Uuid,
+    params: Params,
+) -> Result<Value> {
+    actor.require(&["admin"])?;
+    if !params.is_empty() {
+        return Err(Error::bad("INVALID_FILTER"));
+    }
+    missing(sqlx::query_scalar("SELECT jsonb_build_object(
+          'request_id',a.id,'org_id',a.org_id,'actor_member_id',a.actor_member_id,
+          'account_subject',m.subject,'account_issuer',m.issuer,'action',a.action,
+          'subject_id',a.subject_id,'http_status',a.details->'http_status',
+          'outcome',coalesce(a.details->>'outcome','OK'),'occurred_at',a.occurred_at)
+        FROM finance_audit a LEFT JOIN finance_member m ON (m.org_id,m.id)=(a.org_id,a.actor_member_id)
+        WHERE a.id=$1 AND a.org_id=$2 AND a.details ? 'http_status'
+          AND a.action IN ('instruction.read','member.create','member.roles','member.status')")
+        .bind(id).bind(actor.org).fetch_optional(conn).await?)
 }
 
 pub async fn member_audit(

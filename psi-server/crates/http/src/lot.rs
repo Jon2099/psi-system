@@ -9,9 +9,77 @@ use psi_application::{
     trace_export::{LOT_SQL, ROWS_SQL, TraceRow},
 };
 use psi_grpc::User;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Filter {
+    sku_id: Uuid,
+    q: Option<String>,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+#[derive(sqlx::FromRow, serde::Serialize)]
+struct Batch {
+    id: Uuid,
+    code: String,
+    name: String,
+}
+
+pub(super) async fn list(
+    State(app): State<App>,
+    Extension(user): Extension<Arc<User>>,
+    headers: HeaderMap,
+    query: Result<axum::extract::Query<Filter>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Value>, Error> {
+    let org = super::selected_org(&headers, &user)?;
+    let filter = query.map_err(|_| Error::Invalid)?.0;
+    let key = filter.q.as_deref().unwrap_or_default().trim();
+    if key.chars().count() > 128 {
+        return Err(Error::Invalid);
+    }
+    let binding = json!(["receipt.lots", filter.sku_id, key]).to_string();
+    let (limit, after, scope) = super::page_start(
+        &app,
+        &user,
+        &binding,
+        Some(org),
+        super::Page {
+            limit: filter.limit,
+            cursor: filter.cursor,
+        },
+    )?;
+    let (mut tx, member) =
+        super::purchase::reader(&app, &user, org, &["warehouse_operator"]).await?;
+    let batches = sqlx::query_as::<_, Batch>(
+        "SELECT l.id, l.internal_no AS code, s.name
+        FROM lot l JOIN sku s ON (s.org_id,s.id)=(l.org_id,l.sku_id)
+        WHERE l.org_id=$1 AND l.sku_id=$3 AND l.tracking_mode='lot'
+          AND ($4='' OR strpos(lower(l.internal_no), lower($4)) > 0 OR l.id::text=lower($4))
+          AND ($5::uuid IS NULL OR l.id > $5)
+          AND EXISTS (
+            SELECT FROM lot_business_warehouse w
+            JOIN warehouse_grant g ON (g.org_id,g.warehouse_id)=(w.org_id,w.warehouse_id)
+            WHERE w.org_id=l.org_id AND w.lot_id=l.id AND g.member_id=$2
+          )
+        ORDER BY l.id LIMIT $6",
+    )
+    .bind(org)
+    .bind(member)
+    .bind(filter.sku_id)
+    .bind(key)
+    .bind(after)
+    .bind(limit + 1)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(super::page_response(&app, batches, limit, scope, |batch| {
+        batch.id
+    }))
+}
 
 pub(super) async fn verify_dates(
     State(app): State<App>,

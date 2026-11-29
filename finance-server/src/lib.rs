@@ -45,6 +45,7 @@ pub struct App {
     pub account: Option<Channel>,
     pub psi: Option<Channel>,
     pub cursor_key: [u8; 32],
+    pub organization_names: std::sync::Arc<std::collections::BTreeMap<uuid::Uuid, String>>,
 }
 
 pub async fn migrate(db: &PgPool, simulation: bool) -> anyhow::Result<()> {
@@ -143,8 +144,20 @@ pub(crate) async fn audit(
     subject: Option<Uuid>,
     details: Value,
 ) -> Result<()> {
+    audit_with_id(conn, org, Uuid::now_v7(), actor, action, subject, details).await
+}
+
+pub(crate) async fn audit_with_id(
+    conn: &mut PgConnection,
+    org: Uuid,
+    id: Uuid,
+    actor: Option<Uuid>,
+    action: &str,
+    subject: Option<Uuid>,
+    details: Value,
+) -> Result<()> {
     sqlx::query("INSERT INTO finance_audit (org_id,id,actor_member_id,action,subject_id,details) VALUES ($1,$2,$3,$4,$5,$6)")
-        .bind(org).bind(Uuid::now_v7()).bind(actor).bind(action).bind(subject).bind(details)
+        .bind(org).bind(id).bind(actor).bind(action).bind(subject).bind(details)
         .execute(conn).await?;
     Ok(())
 }

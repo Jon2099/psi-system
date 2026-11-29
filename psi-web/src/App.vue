@@ -8,7 +8,7 @@ import { AgentApi, agentError } from './agent-api'
 import { AgentKeyUnavailable } from './agent-keys'
 import { businessReceiptStorage, claimBusinessReceipt, clearBusinessReceipts } from './business-receipts'
 import { businessRenewalLead } from './business-refresh'
-import { AuthorizationWindowError, authorizeAdditional, authorizeAgent, forgetSession, handleCallback, handleLogoutCallback, logoutGeneration, logoutGenerationKey, recordLogout, rememberedDomain, rememberSession, signIn, signOut } from './auth'
+import { AuthorizationWindowError, authorizeAdditional, authorizeAgent, beginLogout, forgetSession, handleCallback, handleLogoutCallback, hasPendingLogout, logoutGeneration, logoutGenerationKey, recordLogout, rememberedDomain, rememberSession, signIn, signOut } from './auth'
 import { agentPath, agentPreferencesPath, serviceNames, servicePaths } from './config'
 import { acceptLocation, clearScopedFilters, isWorkbenchPath, locationChanged, navigate, restoreAcceptedLocation } from './navigation'
 import AgentView from './AgentView.vue'
@@ -38,7 +38,9 @@ const updateAgentLayout = (event: MediaQueryListEvent) => { wideAgent.value = ev
 const dialogMethods = window.HTMLDialogElement?.prototype
 const nativeAgentDialog = typeof dialogMethods?.showModal === 'function'
   && typeof dialogMethods.show === 'function' && typeof dialogMethods.close === 'function'
-const agentPanelMode = computed(() => {
+const agentOverPurchase = computed(() => !!agentPanel.value?.trigger.closest('.purchase-dialog[open]'))
+const agentPanelMode = computed<'side' | 'modal' | 'inline' | 'page'>(() => {
+  if (agentOverPurchase.value) return 'inline'
   if (nativeAgentDialog) return wideAgent.value ? 'side' : 'modal'
   return wideAgent.value ? 'inline' : 'page'
 })
@@ -58,6 +60,7 @@ function canLeave(): boolean {
 }
 const notice = ref('')
 const pending = ref(false)
+const logoutState = ref<'redirecting' | 'retry'>()
 const initialized = ref(false)
 const signedIn = computed(() => Object.keys(credentials.value).length > 0 || !!agentCredential.value)
 const accountLabel = computed(() => {
@@ -91,7 +94,12 @@ const organizations = computed<Workspace[]>(() => {
   return [...list.values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
 })
 const workspace = computed(() => organizations.value.find(item => item.id === orgId.value))
-const purchaseAccess = ref(false)
+const psiAccess = shallowRef<Access>()
+const psiAccessPending = ref(false)
+const psiAccessError = ref('')
+const psiAccessRefresh = ref(0)
+const inventoryAccess = computed(() => !!psiAccess.value?.capabilities.includes('inventory.read'))
+const purchaseAccess = computed(() => !!psiAccess.value?.capabilities.includes('purchase.read'))
 const financePaymentAccess = ref(false)
 const canOpenPurchasePayment = computed(() => financePaymentAccess.value && workspace.value?.domains.includes('psi'))
 const financeAccessRefresh = ref(0)
@@ -159,8 +167,8 @@ function selectOrg(id: string): void {
   updateUrl()
 }
 
-function chooseDomain(value: Domain, purchase = false, order = ''): void {
-  if (!missingPage.value && !agentPage.value && domain.value === value && purchasing.value === purchase && payoutOrder.value === order) return
+function chooseDomain(value: Domain, purchase = false, order = '', source?: URL): void {
+  if (!source && !missingPage.value && !agentPage.value && domain.value === value && purchasing.value === purchase && payoutOrder.value === order) return
   if (!canLeave()) return
   scope.abort()
   scope = new AbortController()
@@ -170,7 +178,12 @@ function chooseDomain(value: Domain, purchase = false, order = ''): void {
   domain.value = value
   purchasing.value = purchase
   payoutOrder.value = order
-  updateUrl(true, 'push')
+  if (source) navigate(source, 'push')
+  else updateUrl(true, 'push')
+}
+
+function openStockSource(href: string | undefined): void {
+  if (href) chooseDomain('psi', true, '', new URL(href, location.origin))
 }
 
 function dropAgentCredential(): Promise<void> {
@@ -290,15 +303,20 @@ function scheduleExpiry(): void {
   }, Math.max(0, next - Date.now()))
 }
 
-function dropDomain(source: Domain, explanation: string): void {
+function dropDomain(source: Domain, explanation: string, rejectedMutation = false): void {
+  const draft = source === 'psi' ? purchasePage.value?.draftStatus(rejectedMutation) : financePage.value?.draftStatus()
   const current = { ...credentials.value }
   delete current[source]
   credentials.value = current
   directories.value = { ...directories.value, [source]: undefined }
-  const draft = source === 'psi' ? purchasePage.value?.draftStatus() : financePage.value?.draftStatus()
+  if (source === 'finance' && domain.value === 'finance' && payoutOrder.value) {
+    payoutOrder.value = ''
+    updateUrl(false)
+  }
   const outcome = draft === 'pending'
     ? '提交结果待确认。重新授权后，请先核对原单据或银行流水。'
-    : draft === 'editing' ? '未保存的录入已清除，重新授权后需要重新填写。' : ''
+    : draft === 'rejected' ? '本次提交已被拒绝，未保存新的变更。请重新登录后再办理。'
+      : draft === 'editing' ? '未保存的录入已清除，重新授权后需要重新填写。' : ''
   failure.value = { ...failure.value, [source]: explanation }
   if (outcome) notice.value = outcome
 }
@@ -330,20 +348,30 @@ async function read<T>(source: Domain, org: string | undefined, path: string, si
   }
   catch (error) {
     if (error instanceof ApiError && error.status === 401 && credentials.value[source] === credential) {
-      dropDomain(source, message(error))
+      dropDomain(source, message(error), !!mutation)
     }
     throw error
   }
 }
 
-watch([() => workspace.value?.domains.includes('psi') ? orgId.value : '', domain, purchasing], ([org], _, onCleanup) => {
-  purchaseAccess.value = false
+watch([() => workspace.value?.domains.includes('psi') ? orgId.value : '',
+  () => credentials.value.psi, domain, purchasing, navigationRevision, psiAccessRefresh], ([org], _, onCleanup) => {
+  if (psiAccess.value?.org_id !== org) psiAccess.value = undefined
+  psiAccessPending.value = !!org
+  psiAccessError.value = ''
   if (!org) return
   const request = new AbortController()
   onCleanup(() => request.abort())
   void read<Access>('psi', org, 'me/access', request.signal).then(access => {
-    if (!request.signal.aborted) purchaseAccess.value = access.capabilities.includes('purchase.read')
-  }).catch(() => {})
+    if (!request.signal.aborted) psiAccess.value = access
+  }).catch(error => {
+    if (!request.signal.aborted) {
+      psiAccess.value = undefined
+      psiAccessError.value = message(error)
+    }
+  }).finally(() => {
+    if (!request.signal.aborted) psiAccessPending.value = false
+  })
 })
 
 watch([orgId, () => credentials.value.finance, () => workspace.value?.domains.includes('finance'), financeAccessRefresh],
@@ -393,11 +421,14 @@ async function loadDirectory(source: Domain): Promise<void> {
     const items = await allPages<Organization>((path, query) => read(source, undefined, path, signal, query), 'me/organizations')
     signal.throwIfAborted()
     directories.value = { ...directories.value, [source]: items }
-    if (!orgId.value && organizations.value.length) {
-      orgId.value = organizations.value[0].id
-      if (!organizations.value[0].domains.includes(domain.value)) domain.value = organizations.value[0].domains[0]
-      updateUrl(false)
-    }
+    if (orgId.value) return
+    const initial = source === 'finance'
+      ? organizations.value.find(item => item.id === items[0]?.org_id)
+      : organizations.value[0]
+    if (!initial) return
+    orgId.value = initial.id
+    if (!initial.domains.includes(domain.value)) domain.value = initial.domains[0]
+    updateUrl(false)
   }
   catch (error) {
     if (!signal.aborted) failure.value = { ...failure.value, [source]: message(error) }
@@ -405,6 +436,10 @@ async function loadDirectory(source: Domain): Promise<void> {
   finally {
     if (!signal.aborted) loadingDomains.value = loadingDomains.value.filter(item => item !== source)
   }
+}
+
+async function refreshDirectories(): Promise<void> {
+  await Promise.all(availableDomains.filter(source => credentials.value[source]).map(loadDirectory))
 }
 
 async function login(source: Domain): Promise<void> {
@@ -457,16 +492,19 @@ function clearSession(): Promise<void> {
 }
 
 async function logout(): Promise<void> {
-  if (!canLeave()) return
+  if (logoutState.value === 'redirecting' || !canLeave()) return
+  logoutState.value = 'redirecting'
+  notice.value = ''
   const discarded = clearSession()
   seenLogout = recordLogout()
   broadcast?.postMessage('logout')
   try {
+    const state = beginLogout()
     await discarded
-    await signOut()
+    await signOut(state)
   }
   catch {
-    notice.value = '工作台已清除会话。账号中心退出待确认，请重试。'
+    logoutState.value = 'retry'
   }
 }
 
@@ -518,6 +556,10 @@ onMounted(async () => {
       notice.value = '已退出账号中心。'
       return
     }
+    if (hasPendingLogout()) {
+      logoutState.value = 'retry'
+      return
+    }
     const result = await handleCallback()
     active.throwIfAborted()
     acceptLocation()
@@ -546,7 +588,8 @@ onMounted(async () => {
   catch {
     if (!active.aborted) {
       forgetSession()
-      notice.value = '登录或退出确认未完成，请重新登录。'
+      if (hasPendingLogout()) logoutState.value = 'retry'
+      else notice.value = '登录或退出确认未完成，请重新登录。'
     }
   }
   finally {
@@ -574,6 +617,21 @@ function scopedReader(source: Domain) {
   })
 }
 const readInventory = scopedReader('psi')
+const agentPanelProps = computed(() => {
+  if (!agentPanel.value || !workspace.value) return
+  return {
+    api: agentApi.value,
+    panelMode: agentPanelMode.value,
+    organization: workspace.value.name,
+    orgId: orgId.value,
+    pending: agentPending.value,
+    authorizationNotice: agentNotice.value,
+    catalogue: workspace.value.domains.includes('psi') ? readInventory.value : undefined,
+    context: agentPanel.value.context,
+    contextLabel: agentPanel.value.label,
+    canOpenPurchasePayment: canOpenPurchasePayment.value,
+  }
+})
 const readFinance = scopedReader('finance')
 function scopedWriter(source: Domain) {
   return computed(() => {
@@ -618,7 +676,9 @@ const writeFinance = scopedWriter('finance')
           <label for="organization">当前企业</label>
           <select id="organization" aria-label="当前企业" :value="orgId" @change="selectOrg(($event.target as HTMLSelectElement).value)">
             <option value="" disabled>请选择企业</option>
-            <option v-for="org in organizations" :key="org.id" :value="org.id">{{ org.name }}</option>
+            <option v-for="org in organizations" :key="org.id" :value="org.id">
+              {{ org.name === org.id ? `未登记名称的企业 ${org.id}` : org.name }}（{{ org.domains.map(source => serviceNames[source]).join('、') || '经营对话' }}）
+            </option>
           </select>
         </div>
         <span class="topbar-divider" aria-hidden="true" />
@@ -635,7 +695,7 @@ const writeFinance = scopedWriter('finance')
     </header>
     <aside class="sidebar" aria-label="模块">
       <nav v-if="signedIn" aria-label="业务模块">
-        <button v-if="workspace?.domains.includes('psi')" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && !purchasing ? 'page' : undefined" @click="chooseDomain('psi')">
+        <button v-if="inventoryAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && !purchasing ? 'page' : undefined" @click="chooseDomain('psi')">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5M12 22V12" /></svg>
           <span>库存余额</span>
         </button>
@@ -671,26 +731,34 @@ const writeFinance = scopedWriter('finance')
           <svg class="welcome-icon" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5M12 22V12" /></svg>
         </div>
         <h1>{{ availableDomains.includes('psi') ? '进销存工作台' : '财务工作台' }}</h1>
-        <p>{{ initialized ? '登录后访问所属企业的库存、采购与财务业务。' : '正在检查登录会话…' }}</p>
-        <p v-if="notice" role="status" class="notice welcome-notice">
+        <p v-if="logoutState === 'redirecting'" role="status" class="loading-bar">
+          <span class="spinner" aria-hidden="true" />正在转到账号中心确认退出…
+        </p>
+        <p v-else-if="logoutState === 'retry'" role="status" class="notice welcome-notice">
+          工作台已退出。账号中心退出仍需确认。
+        </p>
+        <p v-else>{{ initialized ? '登录后访问所属企业的库存、采购与财务业务。' : '正在检查登录会话…' }}</p>
+        <p v-if="notice && !logoutState" role="status" class="notice welcome-notice">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 8v5M12 16h.01" /></svg>
           <span>{{ notice }}</span>
         </p>
-        <div v-if="initialized" class="actions welcome-actions">
+        <div v-if="logoutState === 'retry'" class="actions welcome-actions">
+          <button type="button" class="primary welcome-cta welcome-cta-wide" @click="logout">重试统一退出</button>
+        </div>
+        <div v-else-if="initialized && !logoutState" class="actions welcome-actions">
           <button v-for="(item, index) in availableDomains" :key="item" type="button" :disabled="pending"
             class="welcome-cta" :class="{ primary: index === 0 }" @click="login(item)">
             <svg v-if="item === 'psi'" class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5M12 22V12" /></svg>
             <svg v-else class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M2 10h20" /></svg>
             <span>登录{{ serviceNames[item] }}</span>
           </button>
-          <button v-if="notice.includes('退出待确认')" type="button" class="welcome-cta welcome-cta-wide" @click="logout">重试统一退出</button>
         </div>
-        <p v-else class="loading-bar"><span class="spinner" aria-hidden="true" />请稍候</p>
+        <p v-else-if="!initialized && !logoutState" class="loading-bar"><span class="spinner" aria-hidden="true" />请稍候</p>
         <p class="welcome-foot">经由统一账号中心认证 · 仅读取当前授权企业</p>
       </div>
       <template v-else>
         <p v-if="loadingDomains.length" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在加载所属企业…</p>
-        <div class="work-area" :class="{ 'work-area-with-agent': agentPanel && workspace && wideAgent }">
+        <div class="work-area" :class="{ 'work-area-with-agent': agentPanel && workspace && wideAgent && !agentOverPurchase }">
           <div v-show="!agentPanel || !workspace || agentPanelMode !== 'page'" class="work-area-content">
             <div v-if="agentPage && !agentPath" class="welcome">
               <h1>经营对话不可用</h1>
@@ -702,22 +770,42 @@ const writeFinance = scopedWriter('finance')
               :catalogue="workspace.domains.includes('psi') ? readInventory : undefined" :can-open-purchase-payment="canOpenPurchasePayment"
               @authorize="allowAgent" @open-purchase-payment="openPurchasePayment"
               @show-preferences="openAgentPage('preferences')" @show-conversation="openAgentPage()" />
-            <PurchaseReceipts v-else-if="workspace?.domains.includes('psi') && domain === 'psi' && purchasing"
-              :key="`${orgId}:${navigationRevision}`" ref="purchasePage" :read="readInventory" :write="writePurchase" :agent-enabled="!!agentPath" @ask="openAgentPanel" />
-            <InventoryView v-else-if="workspace?.domains.includes('psi') && domain === 'psi'" :key="`${orgId}:${navigationRevision}`" :read="readInventory"
-              :agent-enabled="!!agentPath" @ask="openAgentPanel" />
+            <PurchaseReceipts v-else-if="purchaseAccess && domain === 'psi' && purchasing"
+              :key="`${orgId}:${navigationRevision}`" ref="purchasePage" :read="readInventory" :write="writePurchase"
+              :organization-name="workspace?.name" :agent-enabled="!!agentPath" :assistant-open="agentOverPurchase"
+              @ask="openAgentPanel" @close-assistant="closeAgentPanel">
+              <template #assistant>
+                <AgentView v-if="agentOverPurchase && agentPanelProps" :key="orgId" v-bind="agentPanelProps"
+                  @authorize="allowAgent" @close="closeAgentPanel" @open-purchase-payment="openPurchasePayment" />
+              </template>
+            </PurchaseReceipts>
+            <InventoryView v-else-if="inventoryAccess && domain === 'psi' && !purchasing" :key="`${orgId}:${navigationRevision}`" :read="readInventory"
+              :agent-enabled="!!agentPath" @ask="openAgentPanel" @open-source="openStockSource" />
+            <div v-else-if="workspace?.domains.includes('psi') && domain === 'psi'" class="welcome">
+              <h1>进销存权限</h1>
+              <p v-if="psiAccessPending" role="status">正在核对当前企业的进销存权限…</p>
+              <p v-else-if="psiAccessError" role="status">{{ psiAccessError }}</p>
+              <p v-else-if="inventoryAccess || purchaseAccess">当前岗位无法打开此模块。请从业务模块选择可用入口。</p>
+              <p v-else>当前账号没有可在工作台使用的进销存模块。请联系企业管理员核对岗位与权限。</p>
+              <button v-if="!psiAccessPending" type="button" @click="psiAccessRefresh++">刷新进销存权限</button>
+            </div>
             <FinanceAccess ref="financePage" v-else-if="workspace?.domains.includes('finance') && domain === 'finance'" :key="`${orgId}:${navigationRevision}`" :read="readFinance"
               :write="writeFinance" :payout-order="payoutOrder" :read-order="workspace.domains.includes('psi') ? readInventory : undefined"
-              :agent-enabled="!!agentPath" @ask="openAgentPanel" />
+              :agent-enabled="!!agentPath" @ask="openAgentPanel" @open-source="openStockSource" />
+            <div v-else-if="workspace && availableDomains.includes(domain) && !credentials[domain]" class="welcome">
+              <h1>{{ failure[domain] ? '请重新授权' : '请授权' }}{{ serviceNames[domain] }}</h1>
+              <p>当前企业为{{ workspace.name }}。授权后可继续访问{{ serviceNames[domain] }}。</p>
+              <button type="button" :disabled="pending" @click="login(domain)">{{ failure[domain] ? '重新授权' : '授权' }}{{ serviceNames[domain] }}</button>
+            </div>
             <div v-else-if="!loadingDomains.length" class="welcome">
-              <h1>{{ organizations.length ? '选择企业' : '所属企业' }}</h1>
-              <p>{{ organizations.length ? '请从当前账号已授权的企业中选择。' : '当前已授权的业务域未返回可用企业。' }}</p>
+              <h1>{{ organizations.length ? '选择企业' : '尚无可用企业' }}</h1>
+              <p v-if="organizations.length">请从当前账号已授权的企业中选择。</p>
+              <p v-else>请联系企业管理员开通企业访问权限。开通后，刷新所属企业即可继续。</p>
+              <button v-if="!organizations.length" type="button" @click="refreshDirectories">刷新所属企业</button>
             </div>
           </div>
-          <AgentView v-if="agentPanel && workspace" :key="orgId" :api="agentApi" :panel-mode="agentPanelMode"
-            :organization="workspace.name" :org-id="orgId" :pending="agentPending" :authorization-notice="agentNotice"
-            :catalogue="workspace.domains.includes('psi') ? readInventory : undefined" :context="agentPanel.context" :context-label="agentPanel.label"
-            :can-open-purchase-payment="canOpenPurchasePayment" @authorize="allowAgent" @close="closeAgentPanel" @open-purchase-payment="openPurchasePayment" />
+          <AgentView v-if="!agentOverPurchase && agentPanelProps" :key="orgId" v-bind="agentPanelProps"
+            @authorize="allowAgent" @close="closeAgentPanel" @open-purchase-payment="openPurchasePayment" />
         </div>
       </template>
     </main>

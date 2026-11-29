@@ -394,11 +394,20 @@ async function redeemAgent(
   return credential
 }
 
-export async function signOut(): Promise<void> {
-  const server = await discovery()
-  const url = new URL(server.end_session_endpoint!)
+export function beginLogout(): string {
   const state = oauth.generateRandomState()
   sessionStorage.setItem(logoutKey, state)
+  return state
+}
+
+export function hasPendingLogout(): boolean {
+  try { return !!sessionStorage.getItem(logoutKey) }
+  catch { return false }
+}
+
+export async function signOut(state: string): Promise<void> {
+  const server = await discovery()
+  const url = new URL(server.end_session_endpoint!)
   url.search = new URLSearchParams({
     client_id: oidcClientId,
     post_logout_redirect_uri: logoutUrl.href,
@@ -412,10 +421,10 @@ export function handleLogoutCallback(): boolean {
   if (url.pathname !== logoutPath) return false
   history.replaceState(null, '', '/')
   const expected = sessionStorage.getItem(logoutKey)
-  sessionStorage.removeItem(logoutKey)
   forgetSession()
   if (!expected || url.searchParams.get('state') !== expected) {
     throw new Error('无法确认统一退出结果，请重新登录后再试')
   }
+  sessionStorage.removeItem(logoutKey)
   return true
 }

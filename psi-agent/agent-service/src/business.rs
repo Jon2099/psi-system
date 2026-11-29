@@ -122,7 +122,7 @@ impl Tool {
                 "order_fulfillment",
                 "psi.order.read",
                 &["order_kind", "order_id"],
-                &["as_of"],
+                &["as_of", "include_sales_documents"],
             ),
             Self::PurchaseOrderCandidates => (
                 "purchase_order_candidates",
@@ -154,7 +154,7 @@ impl Tool {
                 "finance_instruction_status",
                 "finance.instructions.read",
                 &["instruction_id"],
-                &[],
+                &["include_refund_balance"],
             ),
             Self::FinanceSettlementEvidence => (
                 "finance_settlement_evidence",
@@ -276,7 +276,7 @@ impl Tool {
             (field.into(), match field {
                 "warehouse_ids" | "sku_ids" => json!({"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","format":"uuid"}}),
                 "limit" => json!({"type":"integer","minimum":1,"maximum":200}),
-                "include_target_ref" | "outstanding" => json!({"type":"boolean"}),
+                "include_target_ref" | "include_refund_balance" | "include_sales_documents" | "outstanding" => json!({"type":"boolean"}),
                 "row_kind" => json!({"type":"string","enum":["net_loss"]}),
                 "group_by" => json!({"type":"string","enum":["warehouse"]}),
                 "doc_no" => json!({"type":"string","minLength":1,"maxLength":100}),
@@ -298,7 +298,10 @@ impl Tool {
                             (1..=200).contains(&items.len()) && items.iter().all(uuid)
                         }),
                         "limit" => value.as_u64().is_some_and(|n| (1..=200).contains(&n)),
-                        "include_target_ref" | "outstanding" => value.is_boolean(),
+                        "include_target_ref"
+                        | "include_refund_balance"
+                        | "include_sales_documents"
+                        | "outstanding" => value.is_boolean(),
                         "start" | "end" | "as_of" => timestamp(value).is_some(),
                         "timezone" => value.as_str().is_some_and(|s| s.parse::<Tz>().is_ok()),
                         "rank_by" => matches!(value.as_str(), Some("cost" | "quantity")),
@@ -1445,7 +1448,7 @@ static NAMED_FILTER: LazyLock<Regex> = LazyLock::new(|| {
 
 static SPOKEN_INVENTORY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"^(?:请)?\s*(?:帮我|给我)?\s*(?:查询|查看|查一下|看一下|查查|看看|看下|查|看)?\s*",
+        r"^(?:请)?\s*(?:帮我|给我)?\s*(?:改看|改查|查询|查看|查一下|看一下|查查|看看|看下|查|看)?\s*",
         r"(?P<scope>[^，,。；;！!？?\n]{0,160}?)(?:期末库存|净报损|库存|在库|报损|损耗)",
         r"(?:\s*(?:和|与|及)\s*(?:期末库存|净报损|库存|报损|损耗))?",
         r"\s*(?:是?多少(?:件)?|情况|有多少(?:件)?|呢|怎么样|排行)?[。！!？?]?$"
@@ -1493,6 +1496,7 @@ fn product_name<'a>(scope: &'a str, period: Option<&str>) -> Option<&'a str> {
         "比较",
         "再往前",
         "改查",
+        "改看",
         "汇总",
         "请问",
         "商品",
@@ -1550,6 +1554,51 @@ static PURCHASE_DOC_NO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"采购(?:订单|单)(?:号)?\s*[：:#]?\s*(?:[「“"]([^」”"\n]+)[」”"]|([A-Za-z0-9][A-Za-z0-9_.-]*))"#).unwrap()
 });
 
+static OWN_ACCOUNT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:我(?:的|本人|自己)?|本人)(?:的|目前|现在|当前|\s){0,8}(?:登录)?(?:账号|账户)")
+        .unwrap()
+});
+
+fn asks_stock_availability(text: &str) -> bool {
+    ["可配量", "可配库存", "可用库存", "可供调动"]
+        .iter()
+        .any(|term| text.contains(term))
+        || (text.contains("库存") || text.contains("预留") || text.contains("在库"))
+            && ["可用量", "可配", "可用"]
+                .iter()
+                .any(|term| text.contains(term))
+}
+
+fn names_purchase(text: &str) -> bool {
+    ["采购单", "采购订单", "采购款"]
+        .iter()
+        .any(|term| text.contains(term))
+}
+
+fn purchase_money_question(text: &str) -> bool {
+    names_purchase(text)
+        && [
+            "应付",
+            "返款",
+            "付款",
+            "付清",
+            "付了",
+            "实付",
+            "已付款",
+            "付过",
+            "结清",
+        ]
+        .iter()
+        .any(|term| text.contains(term))
+}
+
+fn purchase_and_own_account(text: &str) -> bool {
+    names_purchase(text)
+        && OWN_ACCOUNT.is_match(text)
+        && !text.contains("他人")
+        && (purchase_money_question(text) || text.contains("收货"))
+}
+
 fn input_ids(text: &str) -> BTreeSet<Uuid> {
     UUID.find_iter(text)
         .filter_map(|id| Uuid::parse_str(id.as_str()).ok())
@@ -1560,7 +1609,7 @@ pub fn classify(text: &str) -> Option<Intent> {
     use Intent::*;
     let text = NAMED_FILTER.replace_all(text, " ");
     let has = |words: &[&str]| words.iter().any(|term| text.contains(term));
-    let stock = has(&["库存", "在库", "期末"]);
+    let stock = has(&["库存", "在库", "期末"]) || asks_stock_availability(&text);
     let loss = has(&["损耗", "报损"]);
     Some(if stock && loss {
         InventoryAndLoss
@@ -1568,10 +1617,18 @@ pub fn classify(text: &str) -> Option<Intent> {
         Loss
     } else if stock {
         Inventory
+    } else if purchase_and_own_account(&text) {
+        if purchase_money_question(&text) {
+            Funds
+        } else {
+            Purchase
+        }
     } else if has(&["成员", "岗位", "权限"]) {
         Member
     } else if has(&["账号", "账户状态"]) {
         Account
+    } else if purchase_money_question(&text) {
+        Funds
     } else if has(&["应付", "采购欠款"]) && !has(&["付清", "付了", "实付"]) {
         Payables
     } else if has(&["应收", "客户欠款"]) && !has(&["收齐", "实收"]) {
@@ -1611,6 +1668,7 @@ pub fn is_followup(text: &str) -> bool {
         "按已选范围继续",
         "只看",
         "改查",
+        "改看",
         "截至",
         "刚才",
         "哪批",
@@ -1790,7 +1848,40 @@ pub fn plan(
     use Intent::*;
     let input_text = input.text.trim();
     let prior = prior.filter(|_| !input.start_new_task);
-    let classified = classify(input_text);
+    let ids = input_ids(input_text);
+    let previous_sales_order = prior
+        .filter(|previous| previous.intent == Some(Sales))
+        .and_then(|previous| {
+            previous.calls.iter().find(|call| {
+                call.tool == Tool::OrderFulfillment && call.args["order_kind"] == "sales"
+            })
+        })
+        .and_then(|call| call.args["order_id"].as_str())
+        .and_then(|id| Uuid::parse_str(id).ok());
+    let sales_documents_requested = ["退货", "退回", "退款", "哪次发货", "哪笔发货"]
+        .iter()
+        .any(|term| input_text.contains(term));
+    let follows_sales = sales_documents_requested
+        && previous_sales_order.is_some()
+        && input.context.reference.is_none()
+        && ids.is_empty()
+        && !["采购", "供应商", "退供"]
+            .iter()
+            .any(|term| input_text.contains(term));
+    let explicit_sales = input
+        .context
+        .reference
+        .as_ref()
+        .is_some_and(|reference| reference.kind == ReferenceKind::SalesOrder)
+        || !ids.is_empty()
+            && ["销售单", "SO-", "so-"]
+                .iter()
+                .any(|term| input_text.contains(term));
+    let classified = if sales_documents_requested && (follows_sales || explicit_sales) {
+        Some(Sales)
+    } else {
+        classify(input_text)
+    };
     let new_topic = classified.is_none()
         && input.context.reference.is_none()
         && input.resume_from_run_id.is_none()
@@ -1798,7 +1889,8 @@ pub fn plan(
     let pending_metric = prior.filter(|_| continues_inventory_metric(input_text, prior));
     let followup = prior.filter(|_| {
         !new_topic
-            && (pending_metric.is_some()
+            && (follows_sales
+                || pending_metric.is_some()
                 || is_followup(input_text)
                 || input.context.reference.is_some()
                 || input.context.clears_scope()
@@ -1829,6 +1921,12 @@ pub fn plan(
     let mut filters = input.context.clone();
     if let Some(prior) = inherited {
         filters.inherit(&prior.filters);
+    }
+    if follows_sales && filters.reference.is_none() {
+        filters.reference = previous_sales_order.map(|id| Reference {
+            kind: ReferenceKind::SalesOrder,
+            id,
+        });
     }
     let mut plan = Plan::empty(intent, filters);
     plan.uses_previous = inherited.is_some() || pending_metric.is_some();
@@ -1959,6 +2057,10 @@ pub fn plan(
     };
     if intent.inventory() {
         let question = NAMED_FILTER.replace_all(input_text, " ");
+        if asks_stock_availability(&question) {
+            plan.clarification("当前对话来源无法核实可配量。请打开「库存余额」，选择对应仓库和商品，查看「可配」列。");
+            return plan;
+        }
         let mut previous = inherited.and_then(|p| p.window.as_ref());
         let previous_comparison = inherited.and_then(|p| p.comparison.as_ref());
         let picked = inherited.is_some_and(|p| p.pending_comparison_shift)
@@ -2083,7 +2185,6 @@ pub fn plan(
         }
         return plan;
     }
-    let ids = input_ids(input_text);
     let candidate = plan.filters.reference.clone();
     let raw_id = (ids.len() == 1).then(|| *ids.first().unwrap());
     let reference = |kind| {
@@ -2110,10 +2211,23 @@ pub fn plan(
                 ("sales", ReferenceKind::SalesOrder)
             };
             match reference(kind) {
-                Some(id) => plan.call(
-                    Tool::OrderFulfillment,
-                    json!({"order_kind":name,"order_id":id}),
-                ),
+                Some(id) => {
+                    let mut args = json!({"order_kind":name,"order_id":id});
+                    if intent == Sales && sales_documents_requested {
+                        args["include_sales_documents"] = json!(true);
+                        if input_text.contains("退款") {
+                            plan.missing.push(
+                                "销售退货记录可定位原发货。核实实际退款还需要对应的财务退款凭证。"
+                                    .into(),
+                            );
+                        }
+                    }
+                    if intent == Sales && plan.filters.reference.is_none() {
+                        plan.filters.reference = Some(Reference { kind, id });
+                        plan.mark(Condition::Reference, Source::Message);
+                    }
+                    plan.call(Tool::OrderFulfillment, args);
+                }
                 None => plan.clarification("请从业务页面带入订单，或提供明确的订单 ID。"),
             }
         }
@@ -2130,8 +2244,24 @@ pub fn plan(
                     }
                 }
             } else if !ids.is_empty() {
-                plan.clarification("请说明该 ID 对应的往来单位或过账记录。");
-                return plan;
+                let matched = match (
+                    raw_id,
+                    input_text.contains("往来单位"),
+                    input_text.contains("过账记录") || input_text.contains("过账号"),
+                ) {
+                    (Some(id), true, false) => Some((ReferenceKind::Partner, "partner_id", id)),
+                    (Some(id), false, true) => Some((ReferenceKind::Posting, "posting_id", id)),
+                    _ => None,
+                };
+                let Some((kind, field, id)) = matched else {
+                    plan.clarification(
+                        "请在编号前注明「往来单位」或「过账记录」，以便核对正确对象。",
+                    );
+                    return plan;
+                };
+                args[field] = json!(id);
+                plan.filters.reference = Some(Reference { kind, id });
+                plan.mark(Condition::Reference, Source::Message);
             }
             if let Err(reason) =
                 calendar.bind_finance_cutoff(input_text, zone, &mut plan, inherited, &mut args)
@@ -2168,6 +2298,15 @@ pub fn plan(
                     .any(|word| input_text.contains(word))
                 {
                     plan.clarification("渠道暂只能核对当前可退额度，请确认是否改查当前状态。");
+                } else if let Some(Reference {
+                    kind: ReferenceKind::Instruction,
+                    id,
+                }) = candidate.as_ref()
+                {
+                    plan.call(
+                        Tool::FinanceInstructionStatus,
+                        json!({"instruction_id":id,"include_refund_balance":true}),
+                    );
                 } else if let Some(id) = reference(ReferenceKind::ChannelPayment) {
                     plan.call(
                         Tool::PaymentRefundSummary,
@@ -2240,6 +2379,15 @@ pub fn plan(
         }
         Inventory | Loss | InventoryAndLoss => unreachable!(),
     }
+    if matches!(intent, Purchase | Funds)
+        && purchase_and_own_account(input_text)
+        && plan
+            .calls
+            .iter()
+            .any(|call| call.tool == Tool::OrderFulfillment)
+    {
+        plan.call(Tool::AccountSelfStatus, json!({}));
+    }
     if raw_id.is_some()
         && plan.filters.reference.is_none()
         && plan.calls.iter().any(|call| {
@@ -2302,6 +2450,12 @@ pub struct EvidenceCutoff {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WarehouseLabel {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Evidence {
     pub id: Uuid,
     pub call: Call,
@@ -2316,6 +2470,8 @@ pub struct Evidence {
     pub warehouses: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warehouse_scope: Option<WarehouseScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warehouse_labels: Vec<WarehouseLabel>,
     pub consistency: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_more_finance_rows: Option<bool>,
@@ -2460,6 +2616,9 @@ impl Evidence {
         if let Some(group) = self.call.args.get("group_by") {
             descriptor["group_by"] = group.clone();
         }
+        if !self.warehouse_labels.is_empty() {
+            descriptor["warehouse_labels"] = json!(self.warehouse_labels);
+        }
         descriptor
     }
 }
@@ -2590,15 +2749,18 @@ pub enum BusinessAction {
     PurchasePayment { order_id: Uuid },
 }
 
-pub fn is_purchase_payment_request(text: &str) -> bool {
-    let text: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+fn request_verb(text: &str) -> &str {
     let text = text.trim_end_matches(['。', '？', '?', '！', '!']);
-    let request = ["请帮我", "帮我", "麻烦", "请"]
+    ["请帮我", "帮我", "麻烦", "请"]
         .iter()
         .find_map(|prefix| text.strip_prefix(prefix))
-        .unwrap_or(text);
+        .unwrap_or(text)
+}
+
+pub fn is_purchase_payment_request(text: &str) -> bool {
+    let text: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
     matches!(
-        request,
+        request_verb(&text),
         "给供应商付款"
             | "给这家供应商付款"
             | "给供应商转账"
@@ -2607,6 +2769,22 @@ pub fn is_purchase_payment_request(text: &str) -> bool {
             | "支付本单采购款"
             | "申请采购付款"
             | "发起采购付款"
+    )
+}
+
+pub fn is_receipt_posting_request(text: &str) -> bool {
+    let text: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    matches!(
+        request_verb(&text),
+        "把这批货过账"
+            | "将这批货过账"
+            | "给这批货过账"
+            | "把这张收货单过账"
+            | "将这张收货单过账"
+            | "给这张收货单过账"
+            | "过账这张收货单"
+            | "办理收货过账"
+            | "收货过账"
     )
 }
 
@@ -2639,6 +2817,12 @@ impl Answer {
         } else {
             Self::clarification("请从采购页面带入要办理的采购单。".into())
         }
+    }
+
+    pub fn receipt_posting() -> Self {
+        Self::clarification(
+            "经营对话只读，这次没有保存或过账。请回到采购收货页面，先保存收货草稿，再从采购原单打开收货单，核对实收数量、仓库和批次后点击「收货过账」。已有草稿时，可直接从原单打开草稿核对。".into(),
+        )
     }
     pub fn render(facts: Vec<Fact>, evidence: &[Evidence], mut missing: Vec<String>) -> Self {
         const REPORT_TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f %:z";
@@ -2682,6 +2866,20 @@ impl Answer {
                     text.push_str("按仓库列示，使用实际过账时间。\n");
                 } else if scopes.all(|scope| scope == WarehouseScope::Enterprise) {
                     text.push_str("按过账时间统计企业全仓。\n");
+                } else if let Some(warehouse) = evidence
+                    .iter()
+                    .find(|item| {
+                        item.call.args["warehouse_ids"]
+                            .as_array()
+                            .is_some_and(|ids| ids.len() == 1)
+                            && item.warehouse_labels.len() == 1
+                    })
+                    .and_then(|item| item.warehouse_labels.first())
+                {
+                    text.push_str(&format!(
+                        "仓库范围：{}，按实际过账时间统计。\n",
+                        warehouse.name
+                    ));
                 } else {
                     text.push_str("按可见仓合计，使用实际过账时间。\n");
                 }
@@ -2788,6 +2986,16 @@ fn rows(value: &Value) -> &[Value] {
 
 pub const FINANCE_INSTRUCTION_CHANNEL_GAP: &str =
     "渠道执行状态未核实；账面状态和指令金额不能证明实际收付。";
+pub const FINANCE_INSTRUCTION_CHANNEL_RESTRICTED: &str = "当前权限无法读取这张指令的渠道信息。";
+
+pub fn is_instruction_ledger_fact(fact: &Fact) -> bool {
+    matches!(
+        fact.label.as_str(),
+        "财务资金指令状态" | "指令金额" | "账面已核销"
+    ) && !fact.cost
+        && fact.dependencies.is_empty()
+}
+
 const INVENTORY_COST_GAP: &str = "库存成本和报损金额在当前权限下不可见。";
 
 pub fn check_result(
@@ -2842,6 +3050,7 @@ pub fn check_result(
     };
     let mut window_for_evidence = None;
     let mut warehouse_scope = None;
+    let mut warehouse_labels = Vec::new();
     let mut target = None;
     let payload = if data.get("data").is_some() {
         &data["data"]
@@ -2893,6 +3102,17 @@ pub fn check_result(
             }
             window_for_evidence = Some(window.clone());
             warehouse_scope = Some(scope);
+            if let Ok(labels) = serde_json::from_value::<Vec<WarehouseLabel>>(
+                data["scope"]["warehouse_labels"].clone(),
+            ) && labels.len() == warehouses.len()
+                && labels.iter().map(|label| label.id).collect::<BTreeSet<_>>()
+                    == warehouses.iter().copied().collect()
+                && labels.iter().all(|label| {
+                    !label.name.trim().is_empty() && !label.name.chars().any(char::is_control)
+                })
+            {
+                warehouse_labels = labels;
+            }
             if !cost {
                 missing.push(INVENTORY_COST_GAP.into());
             }
@@ -3091,22 +3311,59 @@ pub fn check_result(
                 let unit = row["base_unit"].as_str().ok_or(Error::Unavailable)?;
                 add(
                     format!("{line} 行 · {}", if purchase { "已收货" } else { "已发货" }),
-                    &row["fulfilled_qty"],
+                    &inventory_quantity(&row["fulfilled_qty"])?,
                     Some(unit),
                     false,
                 );
                 add(
                     format!("{line} 行 · 待履约"),
-                    &row["remaining_qty"],
+                    &inventory_quantity(&row["remaining_qty"])?,
                     Some(unit),
                     false,
                 );
                 add(
                     format!("{line} 行 · 已退回"),
-                    &row["returned_qty"],
+                    &inventory_quantity(&row["returned_qty"])?,
                     Some(unit),
                     false,
                 );
+                if !purchase && call.args["include_sales_documents"] == true {
+                    let documents = row["sales_documents"]
+                        .as_array()
+                        .ok_or(Error::Unavailable)?;
+                    for document in documents.iter().take(25) {
+                        let number = scalar(&document["doc_no"]).ok_or(Error::Unavailable)?;
+                        let quantity = inventory_quantity(&document["quantity"])?;
+                        match document["kind"].as_str() {
+                            Some("sales_return") => {
+                                add(
+                                    format!("退货单 {number} · 本次退回"),
+                                    &quantity,
+                                    Some(unit),
+                                    false,
+                                );
+                                add(
+                                    format!("退货单 {number} · 原发货单"),
+                                    &document["original_shipment_no"],
+                                    None,
+                                    false,
+                                );
+                            }
+                            Some("shipment") => {
+                                add(
+                                    format!("发货单 {number} · 实发"),
+                                    &quantity,
+                                    Some(unit),
+                                    false,
+                                );
+                            }
+                            _ => return Err(Error::Unavailable),
+                        }
+                    }
+                    if documents.len() > 25 {
+                        missing.push(format!("{line} 行仅展示前 25 项发货和退货明细。"));
+                    }
+                }
             }
             if cutoff.is_none() && rows(&data["rows"]).len() > 100 {
                 missing.push("仅展示前 100 行可见履约记录。".into());
@@ -3150,6 +3407,43 @@ pub fn check_result(
                 }
                 let index = index + 1;
                 let currency = row["currency"].as_str().filter(|v| *v == "CNY");
+                if call.tool == Tool::FinanceDifferences {
+                    let status = match row["status"].as_str() {
+                        Some("open") => "待处理",
+                        Some("resolved") => "已处理",
+                        _ => "待核对",
+                    };
+                    let reason = match row["reason_code"].as_str() {
+                        Some("BANK_MATCH_NOT_BALANCED") => "银行匹配金额不平",
+                        Some("DUPLICATE_PAYMENT") => "疑似重复付款",
+                        Some("ALLOCATION_REVIEW_REQUIRED") => "核销需复核",
+                        Some("AMOUNT_MISMATCH") => "金额不一致",
+                        _ => "差异原因待核对",
+                    };
+                    add(format!("差异 {index} · 状态"), &json!(status), None, false);
+                    add(format!("差异 {index} · 原因"), &json!(reason), None, false);
+                    if currency.is_some() {
+                        add(
+                            format!("差异 {index} · 预期金额"),
+                            &amount(&row["expected_minor"]),
+                            Some("元"),
+                            false,
+                        );
+                        add(
+                            format!("差异 {index} · 实际金额"),
+                            &amount(&row["actual_minor"]),
+                            Some("元"),
+                            false,
+                        );
+                    }
+                    add(
+                        format!("差异 {index} · 差异编号"),
+                        &row["difference_id"],
+                        None,
+                        false,
+                    );
+                    continue;
+                }
                 if currency.is_some() {
                     add(
                         format!("记录 {index} · 未核销"),
@@ -3300,19 +3594,66 @@ pub fn check_result(
                     false,
                 );
             }
-            if payload["channel"]["simulated"] == true {
+            let channel = &payload["channel"];
+            let refund_requested = call.args["include_refund_balance"] == true;
+            if channel["simulated"] == true {
                 add("渠道证据".into(), &json!("模拟回执，仅供联调"), None, false);
-            } else if payload["channel"]["coverage"] == "complete"
-                && payload["channel"]["simulated"] == false
-            {
+            } else if channel["coverage"] == "complete" && channel["simulated"] == false {
                 add(
                     "渠道执行状态".into(),
-                    &local_status(&payload["channel"]["status"]),
+                    &local_status(&channel["status"]),
                     None,
                     false,
                 );
-            } else {
+            } else if !refund_requested {
                 missing.push(FINANCE_INSTRUCTION_CHANNEL_GAP.into());
+            }
+            if refund_requested {
+                let balance = &channel["refund_balance"];
+                if channel["coverage"] == "complete"
+                    && channel["simulated"].is_boolean()
+                    && balance["currency"] == "CNY"
+                {
+                    balance["payment_id"]
+                        .as_str()
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                        .ok_or(Error::Unavailable)?;
+                    let paid = refund_minor(&balance["paid_minor"])?;
+                    let refunded = refund_minor(&balance["refunded_minor"])?;
+                    let held = refund_minor(&balance["refund_held_minor"])?;
+                    let refundable = refund_minor(&balance["refundable_minor"])?;
+                    if paid.checked_sub(refunded).and_then(|v| v.checked_sub(held))
+                        != Some(refundable)
+                    {
+                        return Err(Error::Unavailable);
+                    }
+                    for (label, minor) in [
+                        ("累计已退", refunded),
+                        ("退款在途占用", held),
+                        ("当前可退款余额", refundable),
+                    ] {
+                        add(
+                            label.into(),
+                            &json!(format_yuan(minor.into())),
+                            Some("元"),
+                            false,
+                        );
+                    }
+                } else {
+                    let reason = match channel["missing"].as_str() {
+                        Some("restricted") => {
+                            "当前权限无法读取原收款的渠道可退余额，已保留账面指令信息。"
+                        }
+                        Some("not_yet_observed") => {
+                            "渠道尚未记录原收款的可退余额，已保留账面指令信息。"
+                        }
+                        Some("source_unavailable") => {
+                            "原收款的渠道余额来源暂不可用，已保留账面指令信息。"
+                        }
+                        _ => "此指令暂无可核实的渠道可退余额，已保留账面指令信息。",
+                    };
+                    missing.push(reason.into());
+                }
             }
         }
         Tool::AccountSelfStatus | Tool::AccountSubjectStatus => {
@@ -3624,6 +3965,7 @@ pub fn check_result(
         period_role: None,
         warehouses,
         warehouse_scope,
+        warehouse_labels,
         target,
         consistency,
         has_more_finance_rows: call
@@ -4002,6 +4344,78 @@ mod tests {
     }
 
     #[test]
+    fn verifies_purchase_and_own_account_regardless_of_question_order() {
+        let id = Uuid::new_v4();
+        let context = Filters {
+            reference: Some(Reference {
+                kind: ReferenceKind::PurchaseOrder,
+                id,
+            }),
+            ..Default::default()
+        };
+        for text in [
+            "请分别核对这张采购单已收货多少、采购款是否已付清，以及我本人的账号目前是否有效。",
+            "请先确认我本人的账号目前是否有效。再分别核对这张采购单已经收货多少、采购款是否已经付清。",
+        ] {
+            let plan = window_plan(text, None, context.clone());
+            assert!(plan.clarification.is_none());
+            assert_eq!(plan.intent, Some(Intent::Funds));
+            assert_eq!(plan.calls[0].tool, Tool::OrderFulfillment);
+            assert_eq!(plan.calls[0].args["order_id"], json!(id));
+            assert_eq!(plan.calls[1].tool, Tool::AccountSelfStatus);
+        }
+        let plan = window_plan(
+            "这张采购单的应付和付款状态如何？退供的供应商返款是否到账？",
+            None,
+            context,
+        );
+        assert_eq!(plan.calls[0].tool, Tool::OrderFulfillment);
+    }
+
+    #[test]
+    fn available_stock_questions_do_not_return_physical_stock_as_available() {
+        for text in [
+            "现在可用库存是多少？请扣除已预留、待检、隔离和召回冻结的数量。",
+            "一号仓现在可配库存是多少？",
+            "这批茶饮还有多少可供调动吗？",
+        ] {
+            let plan = window_plan(text, None, Filters::default());
+            assert!(plan.calls.is_empty());
+            assert!(plan.clarification.unwrap().contains("查看「可配」列"));
+        }
+        let physical = window_plan("今天实物库存是多少？", None, Filters::default());
+        assert_ne!(
+            physical.clarification.as_deref(),
+            Some(
+                "当前对话来源无法核实可配量。请打开「库存余额」，选择对应仓库和商品，查看「可配」列。"
+            )
+        );
+    }
+
+    #[test]
+    fn changing_only_the_period_keeps_the_previous_verified_stock_scope() {
+        let warehouse = Uuid::new_v4();
+        let sku = Uuid::new_v4();
+        let previous = window_plan(
+            "上周库存是多少？",
+            None,
+            Filters {
+                warehouse_ids: vec![warehouse],
+                sku_ids: vec![sku],
+                ..Default::default()
+            },
+        );
+        let changed = window_plan("改看本月库存", Some(&previous), Filters::default());
+        assert!(changed.lookup.is_none() && changed.clarification.is_none());
+        assert_eq!(changed.calls[0].args["warehouse_ids"], json!([warehouse]));
+        assert_eq!(changed.calls[0].args["sku_ids"], json!([sku]));
+        assert_ne!(
+            changed.calls[0].args["start"],
+            previous.calls[0].args["start"]
+        );
+    }
+
+    #[test]
     fn provenance_records_the_selected_source_even_for_equal_values() {
         let warehouse = Uuid::new_v4();
         let product = Uuid::new_v4();
@@ -4363,6 +4777,21 @@ mod tests {
             json!({"kind":"purchase_payment","order_id":order})
         );
         assert!(Answer::purchase_payment(None).action.is_none());
+    }
+
+    #[test]
+    fn receipt_posting_commands_offer_guidance_without_confusing_status_queries() {
+        for text in ["把这批货过账", "麻烦 将这张收货单过账！", "请办理收货过账"]
+        {
+            assert!(is_receipt_posting_request(text), "{text}");
+        }
+        for text in ["这批货已过账吗？", "收货怎么过账？", "先不要收货过账"] {
+            assert!(!is_receipt_posting_request(text), "{text}");
+        }
+        let answer = Answer::receipt_posting();
+        assert!(answer.text.contains("没有保存或过账"));
+        assert!(answer.text.contains("先保存收货草稿"));
+        assert!(answer.evidence.is_empty() && answer.action.is_none());
     }
 
     #[test]
@@ -4912,6 +5341,164 @@ mod tests {
     }
 
     #[test]
+    fn sale_return_followups_keep_the_order_and_use_the_original_shipment() {
+        let order = Uuid::new_v4();
+        let first = window_plan(
+            &format!("查询销售单 SO-{order} 的履约。"),
+            None,
+            Filters::default(),
+        );
+        let followup = window_plan("退货对应哪次发货？", Some(&first), Filters::default());
+        assert_eq!(followup.intent, Some(Intent::Sales));
+        let call = &followup.calls[0];
+        assert_eq!(
+            call.args,
+            json!({"order_kind":"sales","order_id":order,"include_sales_documents":true})
+        );
+        let refund = window_plan("这笔退款了吗？", Some(&followup), Filters::default());
+        assert_eq!(refund.intent, Some(Intent::Sales));
+        assert_eq!(refund.calls[0].args, call.args);
+        assert!(
+            refund
+                .missing
+                .iter()
+                .any(|item| item.contains("财务退款凭证"))
+        );
+
+        let data = json!({
+            "source":"psi-server","read_at":"2026-11-29T02:00:00Z","coverage":"complete",
+            "order_kind":"sales","order_id":order,"rows":[{
+                "line_no":1,"base_unit":"件","fulfilled_qty":"8","remaining_qty":"0","returned_qty":"1",
+                "sales_documents":[
+                    {"kind":"shipment","quantity":"5","doc_no":"SH-original"},
+                    {"kind":"sales_return","quantity":"1","doc_no":"SR-return","original_shipment_no":"SH-original"},
+                ],
+            }]
+        });
+        let (_, facts, _) = check_result(call, &data, None, Uuid::new_v4(), None).unwrap();
+        assert!(facts.iter().any(|fact| {
+            fact.label == "退货单 SR-return · 原发货单" && fact.value == "SH-original"
+        }));
+    }
+
+    #[test]
+    fn finance_partner_id_binds_only_when_its_type_is_unambiguous() {
+        let partner = Uuid::new_v4();
+        let selected = window_plan(
+            &format!("查询往来单位 {partner} 的应收账款。"),
+            None,
+            Filters::default(),
+        );
+        assert_eq!(selected.calls[0].tool, Tool::FinanceOpenItems);
+        assert_eq!(selected.calls[0].args["partner_id"], json!(partner));
+        assert_eq!(selected.calls[0].args["book"], "customer");
+        let ambiguous = window_plan(
+            &format!("查询 {partner} 的应收账款。"),
+            None,
+            Filters::default(),
+        );
+        assert!(ambiguous.calls.is_empty() && ambiguous.clarification.is_some());
+    }
+
+    #[test]
+    fn refund_question_keeps_the_finance_instruction_and_its_current_scope() {
+        let instruction = Uuid::new_v4();
+        let org = Uuid::new_v4();
+        let selected = window_plan(
+            "这张资金指令的当前可退款余额是多少？",
+            None,
+            Filters {
+                reference: Some(Reference {
+                    kind: ReferenceKind::Instruction,
+                    id: instruction,
+                }),
+                ..Filters::default()
+            },
+        );
+        let [call] = selected.calls.as_slice() else {
+            panic!("expected the original instruction")
+        };
+        assert_eq!(call.tool, Tool::FinanceInstructionStatus);
+        assert_eq!(
+            call.args,
+            json!({"instruction_id":instruction,"include_refund_balance":true})
+        );
+        assert!(selected.clarification.is_none());
+
+        let mut response = json!({
+            "source":"finance-server","read_at":"2026-11-29T02:00:00Z","coverage":"complete",
+            "id":instruction,"kind":"collection","status":"succeeded","currency":"CNY",
+            "amount_minor":"40582","applied_minor":"40582",
+            "channel":{"coverage":"partial","missing":"restricted"},
+        });
+        let check = |data: &Value| check_result(call, data, None, org, None);
+        let (_, facts, gaps) = check(&response).unwrap();
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact.label == "指令金额" && fact.value == "405.82")
+        );
+        assert!(!facts.iter().any(|fact| fact.label.contains("可退款")));
+        assert!(gaps[0].contains("当前权限无法读取"));
+
+        response["channel"] = json!({
+            "coverage":"complete","simulated":true,"refund_balance":{
+                "payment_id":instruction,"currency":"CNY","paid_minor":"40582","refunded_minor":"22372",
+                "refund_held_minor":"0","refundable_minor":"18210",
+            }
+        });
+        let (_, facts, gaps) = check(&response).unwrap();
+        assert!(gaps.is_empty());
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact.label == "当前可退款余额" && fact.value == "182.10")
+        );
+        assert!(facts.iter().any(|fact| fact.value == "模拟回执，仅供联调"));
+        response["channel"]["refund_balance"]["refundable_minor"] = json!("18211");
+        assert!(check(&response).is_err());
+    }
+
+    #[test]
+    fn finance_difference_uses_business_labels_and_both_verified_amounts() {
+        let difference = Uuid::new_v4();
+        let call = Call {
+            tool: Tool::FinanceDifferences,
+            args: json!({"limit":25}),
+        };
+        let data = json!({
+            "source":"finance-server",
+            "coverage":"complete",
+            "read_at":"2026-11-29T02:00:00Z",
+            "items":[{
+                "difference_id":difference,
+                "status":"open",
+                "reason_code":"BANK_MATCH_NOT_BALANCED",
+                "currency":"CNY",
+                "expected_minor":"1",
+                "actual_minor":"40528"
+            }],
+            "next_cursor":null
+        });
+        let (_, facts, gaps) = check_result(&call, &data, None, Uuid::new_v4(), None).unwrap();
+        let value = |label: &str| {
+            facts
+                .iter()
+                .find(|fact| fact.label == label)
+                .map(|fact| fact.value.as_str())
+        };
+        assert!(gaps.is_empty());
+        assert_eq!(value("差异 1 · 状态"), Some("待处理"));
+        assert_eq!(value("差异 1 · 原因"), Some("银行匹配金额不平"));
+        assert_eq!(value("差异 1 · 预期金额"), Some("0.01"));
+        assert_eq!(value("差异 1 · 实际金额"), Some("405.28"));
+        assert_eq!(
+            value("差异 1 · 差异编号"),
+            Some(difference.to_string().as_str())
+        );
+    }
+
+    #[test]
     fn refund_balance_reconciles_confirmed_rows_and_pending_holds() {
         let payment = Uuid::new_v4();
         let org = Uuid::new_v4();
@@ -5196,6 +5783,7 @@ mod tests {
             period_role: None,
             warehouses: vec![],
             warehouse_scope: None,
+            warehouse_labels: Vec::new(),
             consistency: None,
             has_more_finance_rows: None,
             target: None,

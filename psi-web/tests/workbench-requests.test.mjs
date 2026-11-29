@@ -15,21 +15,32 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-function setup(filename, props) {
+function setup(filename, props, path = '/warehouse/inventory') {
   const { descriptor } = parse(readFileSync(new URL('../src/' + filename, import.meta.url), 'utf8'), { filename })
   const { outputText } = ts.transpileModule(compileScript(descriptor, { id: filename }).content, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
   const modules = {
-    vue: { ...vue, onMounted() {}, onUnmounted() {} },
+    vue: { ...vue, onMounted() {}, onUnmounted() {}, useId: () => crypto.randomUUID() },
     './api': { allPages: async (read, path) => (await read(path)).items, ApiError: class extends Error {}, message: String },
     './format': { yuan: String },
     './idempotency': { newIdempotencyKey: () => crypto.randomUUID() },
     './navigation': { navigate() {} },
+    './PurchasePayment.vue': {},
+    './FinanceRequestAudit.vue': {},
+    './DocumentProcessingHistory.vue': {},
+    './TransitTransfers.vue': {},
+    './ReceiptDraft.vue': {},
+    './receiving': {},
+    './agent-api': {},
+    './agent-events': {},
+    './config': { agentScopes: '', servicePaths: {} },
+    './AgentPreferences.vue': {},
+    './CatalogueSelect.vue': {},
   }
   const exports = {}
   const browser = { confirm: () => true, addEventListener() {}, removeEventListener() {} }
-  const location = new URL('https://workbench.invalid/warehouse/inventory')
+  const location = new URL(path, 'https://workbench.invalid')
   new Function('exports', 'require', 'window', 'location', outputText)(exports, name => modules[name], browser, location)
   return exports.default.setup(props, { expose() {}, emit() {} })
 }
@@ -46,6 +57,174 @@ it('discards a late stock search after the filters are cleared', async () => {
   await lookup
   assert.equal(page.keyword.value, '')
   assert.deepEqual(page.catalogue.value, [])
+})
+
+it('invalidates an old stock search as soon as the keyword changes', async () => {
+  const priorSearch = deferred()
+  const product = { id, name: '已选商品', code: 'SKU-B' }
+  let priorSignal
+  const page = setup('InventoryView.vue', { read: async (_path, signal, query) => {
+    if (query.q === 'SKU-A') {
+      priorSignal = signal
+      return priorSearch.promise
+    }
+    return { items: [product] }
+  } })
+  page.selectedProduct.value = product
+  page.sku.value = id
+  page.keyword.value = 'SKU-A'
+  const first = page.searchProducts()
+  page.keyword.value = 'SKU-B'
+  assert.equal(priorSignal.aborted, true)
+  priorSearch.resolve({ items: [{ id: 'different', code: 'SKU-A' }] })
+  await first
+  assert.deepEqual(page.catalogue.value, [])
+  assert.equal(page.selectedProduct.value, product)
+  await page.searchProducts()
+  assert.deepEqual(page.catalogue.value, [product])
+})
+
+it('resolves the selected SKU on a deep link even when the balance is empty', async () => {
+  const product = { id, code: 'SKU-B', name: '测试商品' }
+  const page = setup('InventoryView.vue', { read: async path => {
+    if (path === 'warehouses') return { items: [{ id, name: '授权仓' }] }
+    if (path === 'me/access') return { field_access: { cost: false } }
+    if (path === 'skus/' + id) return product
+    return { items: [] }
+  } }, `/warehouse/inventory?sku=${id}`)
+  await page.refreshScope()
+  await nextRequest()
+  assert.equal(page.selectedProduct.value, product)
+  assert.deepEqual(page.result.value.items, [])
+})
+
+it('distinguishes no assigned warehouse from an authorized warehouse with no stock', async () => {
+  let granted = false
+  let balanceReads = 0
+  const page = setup('InventoryView.vue', { read: async path => {
+    if (path === 'warehouses') return { items: granted ? [{ id, name: '授权仓' }] : [] }
+    if (path === 'me/access') return { field_access: { cost: false } }
+    assert.equal(path, 'inventory/balances')
+    balanceReads++
+    return { items: [] }
+  } })
+  await page.refreshScope()
+  assert.equal(page.noWarehouses.value, true)
+  assert.equal(balanceReads, 0)
+  granted = true
+  await page.refreshScope()
+  assert.equal(page.noWarehouses.value, false)
+  assert.equal(balanceReads, 1)
+  assert.deepEqual(page.result.value.items, [])
+})
+
+it('blocks a withdrawn warehouse and keeps the SKU when an authorized warehouse is selected', async () => {
+  const available = '10000000-0000-4000-8000-000000000002'
+  const directory = deferred()
+  const balances = []
+  let updated = false
+  const page = setup('InventoryView.vue', { read: async (path, _signal, query) => {
+    if (path === 'warehouses') return updated ? directory.promise : { items: [{ id, name: '旧仓' }] }
+    if (path === 'me/access') return { field_access: { cost: false } }
+    if (path === 'skus/' + id) return { id, code: 'SKU-B', name: '测试商品' }
+    assert.equal(path, 'inventory/balances')
+    balances.push(query)
+    return { items: [] }
+  } }, `/warehouse/inventory?warehouse=${id}&sku=${id}`)
+  await page.refreshScope()
+  updated = true
+  const refreshed = page.refreshScope()
+  assert.equal(page.checkingWarehouses.value, true)
+  assert.equal(page.names.value.has(id), false)
+  assert.equal(page.result.value, undefined)
+  directory.resolve({ items: [{ id: available, name: '可用仓' }] })
+  await refreshed
+  assert.equal(page.warehouseUnavailable.value, true)
+  assert.equal(balances.length, 1)
+  page.warehouse.value = available
+  await page.filter()
+  assert.equal(page.warehouseUnavailable.value, false)
+  assert.equal(balances[1].warehouse_id, available)
+  assert.equal(balances[1].sku_id, id)
+})
+
+it('clears existing finance details and discards a late success after permission is denied', async () => {
+  const item = { instruction_id: id, status: 'succeeded', amount_minor: '2200' }
+  const lateDetails = deferred()
+  let access = true
+  let detailReads = 0
+  let lateSignal
+  const page = setup('FinanceAccess.vue', { read: async (path, signal) => {
+    if (path === 'me/access') {
+      if (!access) throw new Error('permission denied')
+      return { capabilities: ['instruction.read'] }
+    }
+    assert.equal(path, 'fund-instructions/' + id)
+    if (++detailReads === 2) {
+      lateSignal = signal
+      return lateDetails.promise
+    }
+    return item
+  } }, `/finance?instruction=${id}`)
+  await nextRequest()
+  assert.equal(page.instruction.value, item)
+  access = false
+  const denied = page.load()
+  assert.equal(page.instruction.value, undefined)
+  await denied
+  assert.match(page.error.value, /permission denied/)
+
+  access = true
+  const reauthorized = page.load()
+  await nextRequest()
+  access = false
+  await page.load()
+  assert.equal(lateSignal.aborted, true)
+  lateDetails.resolve(item)
+  await reauthorized
+  assert.equal(page.instruction.value, undefined)
+  assert.equal(detailReads, 2)
+
+  access = true
+  await page.load()
+  assert.equal(page.instruction.value, item)
+})
+
+it('shows a finance result awaiting confirmation as pending', async () => {
+  const page = setup('FinanceAccess.vue', { read: async path => path === 'me/access'
+    ? { capabilities: ['instruction.read', 'instruction.read'] }
+    : { instruction_id: id, status: 'unknown', amount_minor: '725' },
+  }, `/finance?instruction=${id}`)
+  await nextRequest()
+  assert.equal(page.instructionStates[page.instruction.value.status], '待核实')
+  assert.equal(page.instructionTone.value, 'pending')
+  assert.deepEqual(page.capabilities.value, ['instruction.read'])
+})
+
+it('clears the loaded finance record and cancels a pending read when its number is edited', async () => {
+  const item = { instruction_id: id, status: 'succeeded', amount_minor: '4161' }
+  const lateDetails = deferred()
+  let detailReads = 0
+  let lateSignal
+  const page = setup('FinanceAccess.vue', { read: async (path, signal) => {
+    if (path === 'me/access') return { capabilities: ['instruction.read'] }
+    if (++detailReads === 1) return item
+    lateSignal = signal
+    return lateDetails.promise
+  } }, `/finance?instruction=${id}`)
+  await nextRequest()
+  assert.equal(page.instruction.value, item)
+  page.instructionId.value = id.slice(0, -1) + '2'
+  assert.equal(page.instruction.value, undefined)
+
+  const read = page.loadInstruction()
+  assert.equal(page.readingInstruction.value, true)
+  page.instructionId.value = id.slice(0, -1) + '3'
+  assert.equal(lateSignal.aborted, true)
+  lateDetails.resolve(item)
+  await read
+  assert.equal(page.instruction.value, undefined)
+  assert.equal(page.readingInstruction.value, false)
 })
 
 function payment(write) {
@@ -116,5 +295,112 @@ it('lets a sent payment finish and retries an uncertain write with the same key 
   assert.equal(writes[1].key, writes[0].key)
   assert.equal(writes[1].body, writes[0].body)
   assert.equal(page.receipt.value.settlement_id, id)
+  assert.equal(page.receipt.value.order.doc_no, 'PO-test')
+  assert.equal(page.receipt.value.amount, '100')
+  assert.equal(page.orderLink.value, `/purchasing/receipts?order=${id}`)
   assert.equal(page.draftStatus(), undefined)
+})
+
+it('distinguishes rejected, uncertain and unsent receipt commands', async () => {
+  const first = deferred()
+  const writes = []
+  const page = setup('PurchaseReceipts.vue', { write: (...args) => {
+    writes.push(args.slice(0, 3))
+    return first.promise
+  } })
+  page.firstLine.value = 'draft-line'
+  page.offline.value = true
+  page.makeCommand('draft', 'receipts', { business_date: '2026-11-29', lines: [] })
+  assert.equal(writes.length, 0)
+  assert.equal(page.draftStatus(), 'editing')
+  assert.match(page.submissionError.value, /网络已断开，收货草稿未提交/)
+
+  page.offline.value = false
+  page.makeCommand('draft', 'receipts', { business_date: '2026-11-29', lines: [] })
+  assert.equal(writes.length, 1)
+  assert.equal(page.draftStatus(), 'pending')
+  assert.equal(page.draftStatus(true), 'rejected')
+  first.reject(new TypeError('connection dropped'))
+  await nextRequest()
+  assert.equal(page.draftStatus(true), 'pending')
+
+  page.offline.value = true
+  await page.send(true)
+  assert.equal(writes.length, 1)
+  assert.match(page.submissionError.value, /本次重试未发送/)
+  page.offline.value = false
+  await page.send(true)
+  assert.deepEqual(writes[0], writes[1])
+})
+
+it('ignores a delayed purchase order after its details are closed', async () => {
+  const details = deferred()
+  let signal
+  const page = setup('PurchaseReceipts.vue', { read: (_path, active) => {
+    signal = active
+    return details.promise
+  } }, '/purchasing/receipts')
+  const opening = page.selectOrder(id)
+  assert.equal(page.detailOpen.value, true)
+  assert.equal(page.loadingDetail.value, true)
+  page.closeDetail()
+  assert.equal(signal.aborted, true)
+  details.resolve({ id, doc_no: 'PO-delayed' })
+  await opening
+  assert.equal(page.detailOpen.value, false)
+  assert.equal(page.loadingDetail.value, false)
+  assert.equal(page.order.value, undefined)
+})
+
+it('cancels a receipt number search when the number is edited', async () => {
+  const previous = deferred()
+  const reads = []
+  const page = setup('PurchaseReceipts.vue', { read: (path, signal, query) => {
+    reads.push({ path, signal, query })
+    if (query?.doc_no) return previous.promise
+    return Promise.resolve({ items: [] })
+  } }, '/purchasing/receipts')
+  page.access.value = { capabilities: ['purchase.read', 'receipt.read'] }
+  page.receiptNumber.value = 'rc-' + id
+  const first = page.lookupReceipt({ submitter: null })
+  page.receiptNumber.value = id
+  page.changeReceiptNumber()
+  assert.equal(reads[0].signal.aborted, true)
+  assert.equal(page.receiptLookupPending.value, false)
+  await page.lookupReceipt({ submitter: null })
+  previous.resolve({ items: [{ id }] })
+  await first
+  assert.deepEqual(reads.map(read => [read.path, read.query]), [
+    ['receipts', { doc_no: 'RC-' + id, limit: '1' }],
+    ['receipts', { posting_id: id, limit: '1' }],
+  ])
+  assert.equal(page.detailOpen.value, false)
+  assert.match(page.receiptLookupError.value, /没有找到可查看的收货单/)
+})
+
+it('restores a failed query and blocks sending after the original product becomes unavailable', async () => {
+  const sku = '10000000-0000-4000-8000-000000000002'
+  const other = '10000000-0000-4000-8000-000000000003'
+  let productVisible = true
+  const page = setup('AgentView.vue', { catalogue: async (path) => {
+    if (path === 'warehouses') return { items: [{ id, name: '原仓库' }] }
+    if (path === `skus/${sku}` && productVisible) return { id: sku, name: '原商品' }
+    throw new Error('商品不可见')
+  } }, '/agent')
+  const original = { context: { warehouse_ids: [id], sku_ids: [sku] }, resume_from_run_id: other }
+  page.retryTurn({ text: '继续查询', turn_seq: 2, failed_input: original })
+  assert.equal(page.canSend.value, false)
+  await nextRequest()
+  assert.equal(page.canSend.value, true)
+  assert.deepEqual(JSON.parse(page.submissionBody('继续查询')), {
+    text: '继续查询', context: original.context, resume_from_run_id: other,
+  })
+
+  productVisible = false
+  await page.refreshRetryProducts()
+  assert.equal(page.retryProductUnavailable.value, true)
+  assert.equal(page.canSend.value, false)
+  page.product.value = { id: other, name: '明确重选的商品' }
+  assert.equal(page.canSend.value, true)
+  assert.deepEqual(JSON.parse(page.submissionBody('继续查询')).context, { warehouse_ids: [id], sku_ids: [other] })
 })

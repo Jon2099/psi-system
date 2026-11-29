@@ -5,26 +5,42 @@ SELECT o.id, o.doc_no, o.status, o.version, o.partner_id, o.partner_name, o.busi
        visible.complete, visible.active,false AS can_allocate,
        EXISTS (SELECT FROM member_role WHERE org_id = o.org_id AND member_id = $2 AND role_code = 'purchaser') AS can_edit,
        COALESCE((
-           SELECT jsonb_agg(ref ORDER BY ref->>'id')
+           SELECT jsonb_agg(ref ORDER BY doc_id)
            FROM (
-               SELECT DISTINCT jsonb_strip_nulls(jsonb_build_object(
-                   'kind', 'receipt', 'id', l.doc_id, 'posting_id', p.id
+               SELECT d.id AS doc_id, jsonb_strip_nulls(jsonb_build_object(
+                   'kind', d.kind, 'id', d.id, 'posting_id', p.id,
+                   'doc_no', CASE WHEN $8::uuid IS NOT NULL THEN d.doc_no END,
+                   'status', CASE WHEN $8::uuid IS NOT NULL THEN d.status END,
+                   'business_date', CASE WHEN $8::uuid IS NOT NULL THEN d.business_date END,
+                   'quantities', CASE WHEN $8::uuid IS NOT NULL THEN jsonb_agg(jsonb_build_object(
+                       'warehouse_id', lines.warehouse_id, 'sku_description', lines.sku_description,
+                       'base_unit', lines.base_unit, 'quantity', lines.quantity::text
+                   ) ORDER BY lines.warehouse_id,lines.sku_description,lines.sku_id) END
                )) AS ref
-               FROM purchase_order_line ol
-               JOIN receipt_source rs ON (rs.org_id, rs.purchase_line_id) = (ol.org_id, ol.id)
-               JOIN stock_doc_line l ON (l.org_id, l.id) = (rs.org_id, rs.doc_line_id)
-               JOIN warehouse_grant g ON (g.org_id, g.warehouse_id) = (l.org_id, l.warehouse_id)
-               LEFT JOIN posting p ON (p.org_id, p.doc_id) = (l.org_id, l.doc_id)
-               WHERE ol.org_id = o.org_id AND ol.order_id = o.id AND g.member_id = $2
-               UNION
-               SELECT jsonb_strip_nulls(jsonb_build_object('kind',d.kind,'id',d.id,'posting_id',p.id))
-               FROM purchase_order_line ol JOIN trade_line orig ON (orig.org_id,orig.purchase_line_id)=(ol.org_id,ol.id)
-               JOIN return_source ret ON (ret.org_id,ret.original_line_id)=(orig.org_id,orig.doc_line_id)
-               JOIN stock_doc_line l ON (l.org_id,l.id)=(ret.org_id,ret.doc_line_id)
-               JOIN stock_doc d ON (d.org_id,d.id)=(l.org_id,l.doc_id)
-               JOIN warehouse_grant g ON (g.org_id,g.warehouse_id)=(ret.org_id,ret.warehouse_id) AND g.member_id=$2
+               FROM (
+                   SELECT l.doc_id, l.warehouse_id, l.sku_id, l.sku_description,
+                          s.base_unit, sum(l.base_qty) AS quantity
+                   FROM (
+                       SELECT rs.doc_line_id, NULL::uuid AS warehouse_id
+                       FROM purchase_order_line ol
+                       JOIN receipt_source rs ON (rs.org_id,rs.purchase_line_id)=(ol.org_id,ol.id)
+                       WHERE ol.org_id=o.org_id AND ol.order_id=o.id
+                       UNION ALL
+                       SELECT ret.doc_line_id, ret.warehouse_id
+                       FROM purchase_order_line ol
+                       JOIN trade_line orig ON (orig.org_id,orig.purchase_line_id)=(ol.org_id,ol.id)
+                       JOIN return_source ret ON (ret.org_id,ret.original_line_id)=(orig.org_id,orig.doc_line_id)
+                       WHERE ol.org_id=o.org_id AND ol.order_id=o.id
+                   ) related
+                   JOIN stock_doc_line l ON l.org_id=o.org_id AND l.id=related.doc_line_id
+                     AND (related.warehouse_id IS NULL OR related.warehouse_id=l.warehouse_id)
+                   JOIN warehouse_grant g ON (g.org_id,g.warehouse_id)=(l.org_id,l.warehouse_id) AND g.member_id=$2
+                   JOIN sku s ON (s.org_id,s.id)=(l.org_id,l.sku_id)
+                   GROUP BY l.doc_id,l.warehouse_id,l.sku_id,l.sku_description,s.base_unit
+               ) lines
+               JOIN stock_doc d ON d.org_id=o.org_id AND d.id=lines.doc_id
                LEFT JOIN posting p ON (p.org_id,p.doc_id)=(d.org_id,d.id)
-               WHERE ol.org_id=o.org_id AND ol.order_id=o.id
+               GROUP BY d.id,d.kind,d.doc_no,d.status,d.business_date,p.id
            ) refs
        ), '[]') AS source_refs
 FROM purchase_order o

@@ -1,5 +1,5 @@
 use crate::{
-    App, audit,
+    App, audit, audit_with_id,
     auth::{self, Actor, Identity, ROLES, advisory},
     directory,
     error::{Error, Result, check_version, nonempty, parse},
@@ -96,7 +96,12 @@ pub async fn verify_create(app: &App, actor: &Actor, body: &Value) -> Result<()>
     Ok(())
 }
 
-pub async fn create(conn: &mut PgConnection, actor: &Actor, body: Value) -> Result<Value> {
+pub async fn create(
+    conn: &mut PgConnection,
+    actor: &Actor,
+    body: Value,
+    request_id: Uuid,
+) -> Result<Value> {
     let req: Create = parse(body)?;
     let roles = role_set(req.roles)?;
     let id = Uuid::now_v7();
@@ -107,16 +112,19 @@ pub async fn create(conn: &mut PgConnection, actor: &Actor, body: Value) -> Resu
     }
     replace_roles(conn, actor.org, id, &roles).await?;
     let after = member(conn, actor.org, id).await?;
-    audit(
+    audit_with_id(
         conn,
         actor.org,
+        request_id,
         Some(actor.id),
         "member.create",
         Some(id),
-        json!({"reason":req.reason.trim(),"before":null,"after":after.snapshot()}),
+        json!({"correlation_id":request_id,"http_status":201,"reason":req.reason.trim(),"before":null,"after":after.snapshot()}),
     )
     .await?;
-    Ok(after.value())
+    let mut response = after.value();
+    response["correlation_id"] = json!(request_id);
+    Ok(response)
 }
 
 async fn replace_roles(
@@ -145,6 +153,7 @@ pub async fn update(
     id: Uuid,
     action: &str,
     body: Value,
+    request_id: Uuid,
 ) -> Result<Value> {
     sqlx::query("SELECT id FROM finance_member WHERE org_id=$1 AND id=$2 FOR UPDATE")
         .bind(actor.org)
@@ -202,16 +211,19 @@ pub async fn update(
         .execute(&mut *conn)
         .await?;
     let current = member(conn, actor.org, id).await?;
-    audit(
+    audit_with_id(
         conn,
         actor.org,
+        request_id,
         Some(actor.id),
         action,
         Some(id),
-        json!({"reason":reason,"before":prior.snapshot(),"after":current.snapshot()}),
+        json!({"correlation_id":request_id,"http_status":200,"reason":reason,"before":prior.snapshot(),"after":current.snapshot()}),
     )
     .await?;
-    Ok(current.value())
+    let mut response = current.value();
+    response["correlation_id"] = json!(request_id);
+    Ok(response)
 }
 
 pub async fn command_lock(conn: &mut PgConnection, org: Uuid) -> Result<()> {

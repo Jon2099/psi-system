@@ -48,7 +48,7 @@ pub async fn create(pool: &PgPool, cmd: Command<'_>, input: Create) -> Result<Va
     cmd.authorize_warehouses(&mut tx, member, &mut warehouses, true)
         .await?;
     let doc_no = write_draft(&mut tx, cmd.org, member, id, &input).await?;
-    let reply = json!({"id":id,"doc_no":doc_no,"status":"draft","version":1});
+    let reply = json!({"id":id,"doc_no":doc_no,"status":"draft","version":1,"business_date":input.business_date});
     cmd.finish(&mut tx, member, "receipt.create", id, 201, &reply)
         .await?;
     tx.commit().await?;

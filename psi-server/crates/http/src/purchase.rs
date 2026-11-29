@@ -28,6 +28,7 @@ impl From<purchase::Error> for Error {
             purchase::Error::LotRecalled(line, lot) => Self::LotRecalled(line, lot),
             purchase::Error::LotExpired(line, lot) => Self::LotExpired(line, lot),
             purchase::Error::Frozen => Self::Frozen,
+            purchase::Error::ReceiptFrozen(lines) => Self::ReceiptFrozen(lines),
             purchase::Error::InspectionQtyExceeded => Self::InspectionQtyExceeded,
             purchase::Error::SerialConflict => Self::SerialConflict,
             purchase::Error::Invalid => Self::Semantic,
@@ -328,6 +329,19 @@ pub(super) async fn detail(
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    let processing = if matches!(kind, OrderKind::Purchase) && head.complete {
+        processing_history(
+            &mut tx,
+            org,
+            id,
+            member,
+            "purchase_order",
+            &["purchase.confirm"],
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
     tx.commit().await?;
     let mut value = head.summary(kind);
     let fields = value.as_object_mut().expect("order summary object");
@@ -340,5 +354,33 @@ pub(super) async fn detail(
     fields.insert("due_on".into(), head.due_on.to_string().into());
     fields.insert("currency".into(), "CNY".into());
     fields.insert("lines".into(), Value::Array(lines));
+    if !processing.is_empty() {
+        fields.insert("processing_history".into(), Value::Array(processing));
+    }
     Ok(Json(value))
+}
+
+pub(super) async fn processing_history(
+    db: &mut sqlx::PgConnection,
+    org: Uuid,
+    document: Uuid,
+    viewer: Uuid,
+    resource: &str,
+    actions: &[&str],
+) -> Result<Vec<Value>, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_build_object('id', id, 'action', action, 'actor_member_id', actor_ref,
+            'actor_is_self', actor_ref = $4, 'occurred_at', occurred_at, 'request_id', request_id)
+        FROM audit_event
+        WHERE org_id=$1 AND resource_type=$2 AND resource_id=$3
+          AND action=ANY($5) AND result='succeeded'
+        ORDER BY occurred_at, id",
+    )
+    .bind(org)
+    .bind(resource)
+    .bind(document)
+    .bind(viewer.to_string())
+    .bind(actions)
+    .fetch_all(db)
+    .await?)
 }

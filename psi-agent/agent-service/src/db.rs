@@ -1021,6 +1021,7 @@ mod contract_tests {
             period_role: None,
             warehouses: vec![],
             warehouse_scope: None,
+            warehouse_labels: Vec::new(),
             consistency: None,
             has_more_finance_rows: None,
             target: None,

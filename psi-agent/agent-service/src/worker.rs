@@ -117,8 +117,8 @@ pub async fn serve() -> anyhow::Result<()> {
     let db = crate::pool("AGENT_DATABASE_URL", 12).await?;
     let restored = crate::deletion::check_startup(&db).await?;
     let configuration = crate::configuration::Feed::load()?;
-    let catalog = configuration.model_catalog().await;
-    let models = Models::load(catalog.as_deref())?;
+    let models = Models::load(None)?;
+    models.restore_catalog(&configuration, &db).await?;
     let state = Worker {
         db,
         models: models.clone(),
@@ -151,7 +151,7 @@ pub async fn serve() -> anyhow::Result<()> {
         _ = models.probe() => Ok(()),
         _ = configuration.subscribe() => Ok(()),
         _ = models.watch(&configuration) => Ok(()),
-        _ = models.watch_catalog(&configuration) => Ok(()),
+        _ = models.watch_catalog(&configuration, &state.db) => Ok(()),
         _ = crate::quotas::watch(&configuration, &state.db) => Ok(()),
         _ = crate::calendars::watch(&configuration, &state.db) => Ok(()),
         _ = crate::capacity::observe(&pools, None) => Ok(()),
@@ -336,9 +336,11 @@ impl Worker {
             }
         }
         let credential = self.credential(run, claim).await?;
+        let receipt_posting = business::is_receipt_posting_request(&run.input.text);
         if run.contract_version >= db::PURCHASE_PAYMENT_ENTRY_CONTRACT
-            && run.input.resume_from_run_id.is_none()
-            && business::is_purchase_payment_request(&run.input.text)
+            && (receipt_posting
+                || run.input.resume_from_run_id.is_none()
+                    && business::is_purchase_payment_request(&run.input.text))
         {
             let order = run
                 .input
@@ -350,11 +352,15 @@ impl Worker {
                         && !reference.id.is_nil()
                 })
                 .map(|reference| reference.id);
-            let answer = Answer::purchase_payment(order);
+            let answer = if receipt_posting {
+                Answer::receipt_posting()
+            } else {
+                Answer::purchase_payment(order)
+            };
             let content = self.content(run, "delivery")?;
             content.value(&run.input.0)?;
             content.value(&answer)?;
-            let status = if order.is_some() {
+            let status = if answer.action.is_some() {
                 "completed"
             } else {
                 "clarification"
@@ -612,6 +618,7 @@ impl Worker {
             period_role: None,
             warehouses: vec![],
             warehouse_scope: None,
+            warehouse_labels: Vec::new(),
             consistency: None,
             has_more_finance_rows: None,
             target: None,

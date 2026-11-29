@@ -70,7 +70,7 @@ pub(super) const ALL: &[Definition] = &[
             "warehouse_supervisor",
         ],
         required: &["order_kind", "order_id"],
-        optional: &["as_of"],
+        optional: &["as_of", "include_sales_documents"],
     },
     Definition {
         name: "purchase_order_candidates",
@@ -117,7 +117,7 @@ impl Definition {
                     "kind" => json!({"type":"string","enum":["sku","warehouse"]}),
                     "query" | "doc_no" => json!({"type":"string","minLength":1,"maxLength":100}),
                     "limit" => json!({"type":"integer","minimum":1,"maximum":200}),
-                    "include_target_ref" => json!({"type":"boolean"}),
+                    "include_target_ref" | "include_sales_documents" => json!({"type":"boolean"}),
                     _ => json!({"type":"string"}),
                 };
                 (f.to_owned(), spec)
@@ -341,6 +341,14 @@ impl Definition {
                             .ok_or(Error::Invalid)
                     })
                     .transpose()?;
+                let sales_documents = args
+                    .get("include_sales_documents")
+                    .map(|value| value.as_bool().ok_or(Error::Invalid))
+                    .transpose()?
+                    .unwrap_or(false);
+                if sales_documents && name != "sales" {
+                    return Err(Error::Invalid);
+                }
                 let (mut tx, member) =
                     super::super::purchase::reader(app, user, org, kind.roles()).await?;
                 let data = sqlx::query_scalar(include_str!("../../sql/order_fulfillment.sql"))
@@ -349,6 +357,7 @@ impl Definition {
                     .bind(order)
                     .bind(name)
                     .bind(as_of)
+                    .bind(sales_documents)
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or(Error::Hidden)?;

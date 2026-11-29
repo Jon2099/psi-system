@@ -43,6 +43,7 @@ async fn eligibility_uses_warehouse_calendar_and_current_permissions(db: PgPool)
         .execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let row = balances(&db, true, None).await.pop().unwrap();
+    assert_eq!(row["sku_code"], "A");
     assert_eq!(row["available_qty"], "4.000000");
     assert_eq!(row["remaining_days"], 2);
     assert!(row.get("value_minor").is_none());

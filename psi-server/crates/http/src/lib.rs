@@ -367,6 +367,7 @@ pub fn router_with_metrics(
             post(inspection::transition)
                 .layer(Extension(psi_application::inspection::Action::Post)),
         )
+        .route("/lots", get(lot::list))
         .route("/lots/{id}/verify-dates", post(lot::verify_dates))
         .route(
             "/lots/{id}/trace",
@@ -423,6 +424,7 @@ pub fn router_with_metrics(
 #[derive(Debug, Clone)]
 enum Error {
     Frozen,
+    ReceiptFrozen(Vec<Uuid>),
     Insufficient,
     ReservationMismatch,
     LotRecalled(Uuid, Uuid),
@@ -494,7 +496,9 @@ impl Error {
             ),
             Self::LotRecalled(..) => (StatusCode::CONFLICT, "LOT_RECALLED", "批次已被召回"),
             Self::LotExpired(..) => (StatusCode::CONFLICT, "LOT_EXPIRED", "批次不满足交付效期"),
-            Self::Frozen => (StatusCode::CONFLICT, "COUNT_FROZEN", "盘点期间库存已冻结"),
+            Self::Frozen | Self::ReceiptFrozen(_) => {
+                (StatusCode::CONFLICT, "COUNT_FROZEN", "盘点期间库存已冻结")
+            }
             Self::RecallIncomplete => (
                 StatusCode::CONFLICT,
                 "RECALL_INCOMPLETE",
@@ -638,6 +642,9 @@ async fn trace_request(
         }
         if let Error::LotExpired(line, lot) | Error::LotRecalled(line, lot) = error {
             body["details"] = json!({"line_id": line, "lot_id": lot});
+        }
+        if let Error::ReceiptFrozen(ref lines) = error {
+            body["details"] = json!({"affected_line_ids": lines});
         }
         if let Error::ReversalDependency(ref blockers) = error {
             body["details"] = blockers.clone();
@@ -840,6 +847,7 @@ struct Warehouse {
     code: String,
     name: String,
     enabled: bool,
+    timezone: String,
 }
 
 async fn warehouses(
@@ -864,7 +872,7 @@ async fn warehouses(
     )?;
     let (mut tx, member) = catalog_reader(&app, &user, org, true).await?;
     let rows = sqlx::query_as::<_, Warehouse>(
-        "SELECT w.id,w.code,w.name,w.enabled FROM warehouse w
+        "SELECT w.id,w.code,w.name,w.enabled,w.timezone FROM warehouse w
         JOIN business_warehouse_grant g ON g.org_id=w.org_id AND g.warehouse_id=w.id
         WHERE w.org_id=$1 AND g.member_id=$2
         AND ($3::boolean IS NULL OR w.enabled=$3) AND ($4::uuid IS NULL OR w.id>$4)

@@ -24,6 +24,10 @@ export interface Ref {
   kind: string
   id: string
   posting_id?: string
+  doc_no?: string
+  business_date?: string
+  status?: string
+  quantities?: Array<{ warehouse_id: string, sku_description: string, base_unit: string, quantity: string }>
 }
 
 export interface Order {
@@ -44,8 +48,11 @@ export interface OrderLine {
   sku_description: string
   ordered: string
   received: string
+  returned?: string
   closed: string
   unit_code: string
+  unit_qty?: string
+  base_unit?: string
   base_per_unit: string | null
 }
 
@@ -54,6 +61,16 @@ export interface OrderDetail extends Order {
   business_date: string
   due_on: string
   lines: OrderLine[]
+  processing_history?: ProcessingEvent[]
+}
+
+export interface ProcessingEvent {
+  id: string
+  action: 'purchase.confirm' | 'receipt.create' | 'receipt.post'
+  actor_member_id: string
+  actor_is_self: boolean
+  occurred_at: string
+  request_id: string
 }
 
 export interface PurchaseInput {
@@ -73,15 +90,23 @@ export interface PurchaseInput {
 export interface ReceiptLine {
   line_id: string
   purchase_line_id: string
+  purchase_order_id?: string
+  purchase_order_no?: string
   sku_description: string
   warehouse_id: string
   base_qty: string
+  base_unit?: string
   unit_qty: string
   unit_code: string
   internal_no?: string
   serial_no?: string
   target_quality?: string
+  quality?: string
   quality_reason?: string
+  supplier_lot_no?: string
+  label_produced_on?: string
+  label_expires_on?: string
+  verified_at?: string
 }
 
 export interface ReceiptHead {
@@ -91,12 +116,15 @@ export interface ReceiptHead {
   version: number
   posting_id?: string | null
   finance_status?: string | null
+  kind?: 'receipt' | 'purchase_return'
+  business_date?: string
 }
 
 export interface Receipt extends ReceiptHead {
   allowed_actions: string[]
   coverage: 'full' | 'partial'
   lines: ReceiptLine[]
+  processing_history?: ProcessingEvent[]
 }
 
 export interface ReceiptInput {
@@ -127,6 +155,17 @@ function decimal(raw: string, scale: number, precision: number): bigint | undefi
 
 export function scaled(raw: string, precision = 6): bigint | undefined {
   return decimal(raw, 6, precision)
+}
+
+export function positiveQuantityError(raw: string, precision = 6): string {
+  const value = raw.trim()
+  if (!value) return '请输入数量。'
+  if (!/^-?\d+(?:\.\d+)?$/.test(value)) return '请输入普通数字，如 1.25。'
+  if (value.startsWith('-') || /^0+(?:\.0+)?$/.test(value)) return '数量必须大于 0。'
+  if ((value.split('.')[1]?.length ?? 0) > precision) {
+    return precision === 0 ? '此商品的数量必须是整数。' : `数量最多保留 ${precision} 位小数。`
+  }
+  return scaled(value, precision) === undefined ? '数量超出可录入范围。' : ''
 }
 
 export function orderLineMinor(ordered: string, price: string, precision: number): bigint | undefined {

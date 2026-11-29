@@ -61,7 +61,7 @@ Mac 的数据库连接串放在私有的 `本地部署/.local/mac-dev/database.e
 
 需要从局域网直接打开 r-nacos 网页后台时，在树莓派的 `本地部署/.local/compose.env` 中将 `PSI_NACOS_CONSOLE_BIND` 设为树莓派的 LAN 地址。`PSI_NACOS_CONSOLE_PORT` 默认 `20848`。从 `本地部署` 目录执行 `docker compose --env-file .local/compose.env -f compose.yaml up -d --no-deps nacos` 应用映射。当前开发树莓派的后台地址为 `http://192.168.31.56:20848/rnacos/`。
 
-已有本机工作负载证书与 `service.env` 时，用 `bash 本地部署/mac-dev.sh run` 在 Mac 前台运行进销存 API 和 Worker、财务 API 和 Agent 进程。若私有配置里包含 `account.env`，同时启动本机账号 API。另开终端运行 `bash 本地部署/mac-dev.sh web`。HTTPS 本地配置的工作台入口为 `https://localhost:5173/agent`，Vite 在同一站点代理账号与业务 API。浏览器首次访问需信任本机 `tls/web-local.crt` 中的开发证书。账号端登记 `https://localhost:5173/auth/callback`、Agent 持钥权限与受理公钥。
+已有本机工作负载证书与 `service.env` 时，用 `bash 本地部署/mac-dev.sh run` 在 Mac 前台运行进销存 API 和 Worker、财务 API 和 Agent 进程。若私有配置里包含 `account.env`，同时启动本机账号 API。另开终端运行 `bash 本地部署/mac-dev.sh web`。HTTPS 本地配置的工作台入口为 `https://localhost:5173/agent`，Vite 在同一站点代理账号与业务 API。浏览器首次访问需信任本机 `tls/web-local.crt` 中的开发证书。账号端为 Mac 工作台客户端登记登录回跳 `https://localhost:5173/auth/callback`、退出回跳 `https://localhost:5173/auth/logged-out`、Agent 持钥权限与受理公钥。
 
 通过 `PSI_MAC_DEV_LOCAL_CONFIG=1 bash 本地部署/mac-dev.sh run` 可用默认配置或私有环境中的本地配置启动 Mac 进程。该模式跳过 r-nacos，Agent 需要本地模型配置才可调用模型。
 

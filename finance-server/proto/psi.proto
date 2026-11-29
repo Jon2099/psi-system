@@ -34,4 +34,21 @@ message VerifyTradeEventResponse {
 service TradeReconciliationService {
   rpc GetPosting(trade_scan.v1.PostingLookup) returns (trade_scan.v1.PostingObservation);
   rpc ListPostings(trade_scan.v1.ListPostingsRequest) returns (trade_scan.v1.PostingPage);
+  rpc ResolvePostingPartners(ResolvePostingPartnersRequest) returns (PostingPartners);
+}
+
+message ResolvePostingPartnersRequest {
+  string org_id = 1;
+  repeated string posting_ids = 2;
+}
+
+message PostingPartner {
+  string posting_id = 1;
+  string partner_id = 2;
+  string partner_name = 3;
+  string doc_no = 4;
+}
+
+message PostingPartners {
+  repeated PostingPartner items = 1;
 }

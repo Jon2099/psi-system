@@ -9,9 +9,10 @@ use finance_server::{
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env,
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 use tonic::transport::{
@@ -184,12 +185,27 @@ async fn main() -> anyhow::Result<()> {
         }
         Err(_) => return Err(anyhow!("FINANCE_CURSOR_KEY is required")),
     };
+    let names = env::var("FINANCE_ORGANIZATION_NAMES_JSON").unwrap_or_default();
+    let organization_names: BTreeMap<Uuid, String> = if names.trim().is_empty() {
+        BTreeMap::new()
+    } else {
+        serde_json::from_str(&names).context("FINANCE_ORGANIZATION_NAMES_JSON")?
+    };
+    ensure!(
+        organization_names.values().all(|name| {
+            !name.trim().is_empty()
+                && name.chars().count() <= 160
+                && !name.chars().any(char::is_control)
+        }),
+        "FINANCE_ORGANIZATION_NAMES_JSON contains an invalid organization name"
+    );
     let app = App {
         db,
         simulation,
         account,
         psi: channel("FINANCE_PSI_URL")?,
         cursor_key,
+        organization_names: Arc::new(organization_names),
     };
     if action == "worker" {
         run_worker(app).await;

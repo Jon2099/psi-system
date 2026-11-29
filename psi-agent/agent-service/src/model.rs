@@ -1,3 +1,4 @@
+mod catalog;
 mod provider;
 
 use crate::{
@@ -201,7 +202,8 @@ impl Candidate {
         for candidate in candidates {
             ensure!(
                 aliases.insert(&candidate.alias)
-                    && targets.insert(candidate.provider.target(&candidate.model)),
+                    && (!candidate.provider.enabled()
+                        || targets.insert(candidate.provider.target(&candidate.model))),
                 "duplicate model target or alias"
             );
         }
@@ -235,6 +237,24 @@ struct RuntimeState {
     worker_revision: i64,
     catalog_digest: Option<Vec<u8>>,
     max_concurrent_runs: usize,
+}
+
+struct PreparedCatalog {
+    routing: Routing,
+    candidates: Vec<Arc<Candidate>>,
+    digest: Vec<u8>,
+}
+
+impl PreparedCatalog {
+    fn same_definition(&self, routing: &Routing, candidates: &[Arc<Candidate>]) -> bool {
+        self.routing == *routing
+            && self.candidates.len() == candidates.len()
+            && self
+                .candidates
+                .iter()
+                .zip(candidates)
+                .all(|(new, old)| new.same_model(old))
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
@@ -444,11 +464,33 @@ impl Models {
                 .any(|active| Arc::ptr_eq(active, target))
     }
 
-    pub async fn watch_catalog(&self, feed: &Feed) {
+    pub async fn restore_catalog(&self, feed: &Feed, db: &sqlx::PgPool) -> Result<()> {
+        let Some(source) = feed.model_catalog_source() else {
+            return Ok(());
+        };
+        if let Err(error) = self
+            .sync_catalog(db, &source, feed.model_catalog().await.as_deref())
+            .await
+        {
+            tracing::warn!(reason=%error, "r-nacos model catalog rejected at startup");
+            self.sync_catalog(db, &source, None).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn watch_catalog(&self, feed: &Feed, db: &sqlx::PgPool) {
+        let Some(source) = feed.model_catalog_source() else {
+            std::future::pending::<()>().await;
+            return;
+        };
         let updates = feed.model_updates();
         pin_mut!(updates);
         while let Some(update) = updates.next().await {
-            if let Err(error) = update.and_then(|raw| self.apply_catalog(&raw)) {
+            let result = match update {
+                Ok(raw) => self.sync_catalog(db, &source, Some(&raw)).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
                 tracing::warn!(reason=%error, "Agent model catalog kept at last accepted value");
             }
         }
@@ -459,6 +501,10 @@ impl Models {
         if self.runtime.read().unwrap().catalog_digest.as_ref() == Some(&digest) {
             return Ok(());
         }
+        self.apply_prepared_catalog(self.prepare_catalog(raw)?)
+    }
+
+    fn prepare_catalog(&self, raw: &str) -> Result<PreparedCatalog> {
         let cfg: Catalog = serde_json::from_str(raw)
             .map_err(|_| anyhow::anyhow!("invalid r-nacos model catalog JSON"))?;
         ensure!(
@@ -504,10 +550,6 @@ impl Models {
             })
             .collect::<Result<_>>()?;
         Candidate::validate_order(&candidates)?;
-        let mut current = self.runtime.write().unwrap();
-        if current.catalog_digest.is_some() && cfg.revision < current.routing.revision {
-            return Ok(());
-        }
         let defaults = Self::default_route(&candidates, cfg.revision);
         let policy = cfg.routing;
         let routing = Routing {
@@ -526,17 +568,34 @@ impl Models {
             ..defaults
         };
         routing.validate(&candidates)?;
-        if current.catalog_digest.is_some() && routing.revision == current.routing.revision {
+        Ok(PreparedCatalog {
+            routing,
+            candidates,
+            digest: crate::auth::digest(raw.as_bytes()),
+        })
+    }
+
+    fn apply_prepared_catalog(&self, prepared: PreparedCatalog) -> Result<()> {
+        let mut current = self.runtime.write().unwrap();
+        if current.catalog_digest.as_ref() == Some(&prepared.digest)
+            || current.catalog_digest.is_some()
+                && prepared.routing.revision < current.routing.revision
+        {
+            return Ok(());
+        }
+        if current.catalog_digest.is_some() && prepared.routing.revision == current.routing.revision
+        {
             ensure!(
-                routing == current.routing
-                    && candidates.len() == current.candidates.len()
-                    && candidates
-                        .iter()
-                        .zip(current.candidates.iter())
-                        .all(|(new, old)| new.same_model(old)),
+                prepared.same_definition(&current.routing, &current.candidates),
                 "model catalog changes other than credentials require a new revision"
             );
         }
+        let PreparedCatalog {
+            routing,
+            candidates,
+            digest,
+        } = prepared;
+        let revision = routing.revision;
         let candidates: Vec<_> = candidates
             .into_iter()
             .map(|mut target| {
@@ -562,11 +621,7 @@ impl Models {
         current.routing = routing;
         current.candidates = Arc::new(candidates);
         current.catalog_digest = Some(digest);
-        tracing::info!(
-            revision = cfg.revision,
-            enabled,
-            "Agent r-nacos model catalog applied"
-        );
+        tracing::info!(revision, enabled, "Agent r-nacos model catalog applied");
         Ok(())
     }
 
@@ -1332,9 +1387,9 @@ mod tests {
         assert!(!legacy.matches(&new_other));
     }
 
-    #[tokio::test]
+    #[sqlx::test(migrations = "./migrations")]
     #[ignore = "requires a temporary r-nacos catalog and two follow-up publications"]
-    async fn catalog_poll_applies_credentials_and_emergency_routing() {
+    async fn catalog_poll_applies_credentials_and_emergency_routing(db: sqlx::PgPool) {
         let data_id = crate::setting("AGENT_NACOS_MODELS_DATA_ID").unwrap();
         assert!(data_id.starts_with("worker.models.check-"));
         let feed = Feed::load().unwrap();
@@ -1342,7 +1397,8 @@ mod tests {
         let catalog: Catalog = serde_json::from_str(&initial).unwrap();
         let org = *catalog.primary.organizations.iter().next().unwrap();
         let alias = &catalog.primary.alias;
-        let models = Models::load(Some(&initial)).unwrap();
+        let models = Models::load(None).unwrap();
+        models.restore_catalog(&feed, &db).await.unwrap();
         assert!(!models.configured(org));
         eprintln!("r-nacos model poll ready");
         let updates = async {
@@ -1385,7 +1441,7 @@ mod tests {
             .unwrap();
         };
         tokio::select! {
-            _ = models.watch_catalog(&feed) => panic!("model catalog polling stopped"),
+            _ = models.watch_catalog(&feed, &db) => panic!("model catalog polling stopped"),
             () = updates => {},
         }
     }

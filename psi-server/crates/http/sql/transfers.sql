@@ -18,6 +18,9 @@ FROM stock_doc d CROSS JOIN operator CROSS JOIN LATERAL (
             OR (d.status='posted' AND dst.warehouse_id IS NOT NULL AND ($4 IS NULL OR dst.warehouse_id=$4))) AS matches,
         bool_and(rev.doc_id IS NOT NULL) AS reversed,
         bool_or(rev.doc_id IS NULL AND t.dispatched>t.received+t.sent_back+t.lost) AS remaining,
+        bool_or(rev.doc_id IS NULL AND t.dispatched>t.received+t.sent_back+t.lost
+            AND ((src.warehouse_id IS NOT NULL AND ($4::uuid IS NULL OR src.warehouse_id=$4))
+              OR (dst.warehouse_id IS NOT NULL AND ($4 IS NULL OR dst.warehouse_id=$4)))) AS visible_remaining,
         bool_or(dst.warehouse_id IS NOT NULL AND rev.doc_id IS NULL AND w.enabled AND t.dispatched>t.received+t.sent_back+t.lost) AS can_receive,
         bool_or(src.warehouse_id IS NOT NULL AND rev.doc_id IS NULL AND s.enabled AND t.dispatched>t.received+t.sent_back+t.lost) AS can_return
     FROM stock_doc_line l JOIN transfer_line t ON (t.org_id,t.dispatch_line_id)=(l.org_id,l.id)
@@ -29,5 +32,6 @@ FROM stock_doc d CROSS JOIN operator CROSS JOIN LATERAL (
 ) v LEFT JOIN posting p ON (p.org_id,p.doc_id)=(d.org_id,d.id)
 WHERE d.org_id=$1 AND d.kind=$10 AND v.matches AND ($3::text IS NULL OR d.status=$3
     OR (d.status='posted' AND $3=CASE WHEN v.reversed THEN 'reversed' WHEN v.remaining THEN 'in_transit' ELSE 'completed' END))
+    AND ($3::text IS DISTINCT FROM 'in_transit' OR v.visible_remaining)
     AND $5::uuid IS NULL AND ($6::uuid IS NULL OR d.id>$6) AND ($7::uuid IS NULL OR d.id=$7) AND ($9::text IS NULL OR d.doc_no=$9)
 ORDER BY d.id LIMIT $8

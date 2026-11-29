@@ -1,5 +1,5 @@
 SELECT d.id, jsonb_build_object(
-    'kind', d.kind, 'doc_no', d.doc_no, 'status', d.status, 'version', d.version,
+    'kind', d.kind, 'doc_no', d.doc_no, 'status', d.status, 'version', d.version, 'business_date', d.business_date,
     'coverage', CASE WHEN v.complete THEN 'full' ELSE 'partial' END,
     'posting_id', p.id, 'finance_status', t.finance_status,
     'source_refs', v.sources,
@@ -27,5 +27,6 @@ WHERE d.org_id = $1 AND d.kind = $10 AND v.matches
   AND ($3::text IS NULL OR d.status = $3)
   AND ($6::uuid IS NULL OR d.id > $6) AND ($7::uuid IS NULL OR d.id = $7)
   AND ($9::text IS NULL OR d.doc_no=$9)
+  AND ($11::uuid IS NULL OR p.id = $11)
 ORDER BY d.id
 LIMIT $8

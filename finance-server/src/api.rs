@@ -20,6 +20,9 @@ use uuid::Uuid;
 type Answer = (StatusCode, Json<Value>);
 
 #[derive(Clone, Copy)]
+struct RequestId(Uuid);
+
+#[derive(Clone, Copy)]
 struct Write {
     name: &'static str,
     roles: &'static [&'static str],
@@ -58,6 +61,7 @@ enum Read {
     Aging,
     Access,
     Audit,
+    RequestAudit,
     Organizations,
     BankMatch,
     DemoReceipt,
@@ -87,6 +91,7 @@ pub fn router(app: App) -> Router {
         ("/api/v1/me/access", Read::Access),
         ("/api/v1/me/organizations", Read::Organizations),
         ("/api/v1/members/{id}/audit-events", Read::Audit),
+        ("/api/v1/request-audit/{id}", Read::RequestAudit),
         ("/api/v1/reconciliation/bank-matches/{id}", Read::BankMatch),
     ] {
         router = router.route(path, get(read_handler).layer(Extension(query)));
@@ -302,8 +307,9 @@ pub fn router(app: App) -> Router {
         .with_state(app)
 }
 
-async fn error_envelope(request: Request, next: Next) -> Response {
-    let request_id = Uuid::now_v7().to_string();
+async fn error_envelope(mut request: Request, next: Next) -> Response {
+    let request_id = Uuid::now_v7();
+    request.extensions_mut().insert(RequestId(request_id));
     let mut response = next.run(request).await;
     let status = response.status();
     if status.is_client_error() || status.is_server_error() {
@@ -358,7 +364,7 @@ async fn error_envelope(request: Request, next: Next) -> Response {
     }
     response.headers_mut().insert(
         "x-request-id",
-        HeaderValue::from_str(&request_id).expect("UUID header"),
+        HeaderValue::from_str(&request_id.to_string()).expect("UUID header"),
     );
     tracing::info!(%request_id, %status, "request completed");
     response
@@ -407,19 +413,25 @@ async fn preview(
 async fn read_handler(
     State(app): State<App>,
     Extension(query): Extension<Read>,
+    Extension(RequestId(request_id)): Extension<RequestId>,
     path: Option<Path<Uuid>>,
     Query(params): Query<Params>,
     headers: HeaderMap,
 ) -> Result<Json<Value>> {
     let user = auth::authenticate(&app, &headers, "finance-api").await?;
     let mut tx = app.db.begin().await?;
+    let id = path.map(|Path(id)| id);
     let historical = params.contains_key("as_of")
         && matches!(
             query,
             Read::Resource(Resource::Open | Resource::Allocation | Resource::Settlement)
                 | Read::Aging
         );
-    if !historical {
+    if matches!(query, Read::Resource(Resource::Instruction)) && id.is_some() {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
+    } else if !historical {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
@@ -431,7 +443,31 @@ async fn read_handler(
     }
     let org = auth::org_header(&headers)?;
     let actor = auth::actor(&mut tx, &user, org, historical).await?;
-    let id = path.map(|Path(id)| id);
+    if let (Read::Resource(Resource::Instruction), Some(id)) = (query, id) {
+        let result = read::resource(
+            &app,
+            &mut tx,
+            &actor,
+            Resource::Instruction,
+            Some(id),
+            params,
+        )
+        .await;
+        let status = result
+            .as_ref()
+            .map_or_else(|error| error.status, |_| StatusCode::OK);
+        if !status.is_server_error() {
+            crate::audit_with_id(
+                &mut tx, org, request_id, Some(actor.id), "instruction.read", Some(id),
+                json!({"http_status":status.as_u16(),"outcome":result.as_ref().err().map_or("OK", |error| error.code)}),
+            ).await?;
+            tx.commit().await?;
+        }
+        return result.map(|mut data| {
+            data["request_id"] = json!(request_id);
+            Json(data)
+        });
+    }
     let target = || id.ok_or_else(|| Error::bad("INVALID_UUID"));
     let response = match query {
         Read::Resource(resource) => {
@@ -440,6 +476,7 @@ async fn read_handler(
         Read::Aging => read::aging(&app, &mut tx, &actor, params).await?,
         Read::Access => membership::access(&actor),
         Read::Audit => read::member_audit(&app, &mut tx, &actor, target()?, params).await?,
+        Read::RequestAudit => read::request_audit(&mut tx, &actor, target()?, params).await?,
         Read::BankMatch => read::bank_match(&mut tx, &actor, target()?).await?,
         Read::DemoReceipt => {
             actor.require(&["admin"])?;
@@ -461,6 +498,7 @@ async fn receipt(
     op: Write,
     key: &str,
     hash: &[u8],
+    request_id: Uuid,
 ) -> Result<Option<Answer>> {
     let record: Option<(Vec<u8>, i32, Value)> = sqlx::query_as(
         "SELECT request_hash,response_status,response FROM finance_command
@@ -477,6 +515,9 @@ async fn receipt(
             if prior != hash {
                 return Err(Error::conflict("IDEMPOTENCY_CONFLICT"));
             }
+            if let Some(correlation_id) = value["correlation_id"].as_str() {
+                tracing::info!(%request_id, %correlation_id, operation=op.name, "command receipt replayed");
+            }
             Ok((
                 StatusCode::from_u16(status as u16)
                     .map_err(|_| Error::unavailable("INVALID_COMMAND_RECEIPT"))?,
@@ -489,6 +530,7 @@ async fn receipt(
 async fn write_handler(
     State(app): State<App>,
     Extension(op): Extension<Write>,
+    Extension(RequestId(request_id)): Extension<RequestId>,
     path: Option<Path<Uuid>>,
     headers: HeaderMap,
     body: std::result::Result<Json<Value>, JsonRejection>,
@@ -522,7 +564,7 @@ async fn write_handler(
         let mut conn = app.db.acquire().await?;
         let actor = auth::actor(&mut conn, &identity, org, false).await?;
         actor.require(op.roles)?;
-        if let Some(replay) = receipt(&mut conn, &actor, op, key, &hash).await? {
+        if let Some(replay) = receipt(&mut conn, &actor, op, key, &hash, request_id).await? {
             return Ok(replay);
         }
         drop(conn);
@@ -543,11 +585,11 @@ async fn write_handler(
         &format!("finance-command:{org}:{}:{}:{key}", actor.id, op.name),
     )
     .await?;
-    if let Some(replay) = receipt(&mut tx, &actor, op, key, &hash).await? {
+    if let Some(replay) = receipt(&mut tx, &actor, op, key, &hash, request_id).await? {
         return Ok(replay);
     }
     let (status, response, subject) =
-        match command(&app, &mut tx, &actor, op.name, target, body).await {
+        match command(&app, &mut tx, &actor, op.name, target, body, request_id).await {
             Ok(value) => (op.status, value, None),
             Err(error)
                 if op.name == "bank_match.create" && error.details["difference_id"].is_string() =>
@@ -585,6 +627,7 @@ async fn command(
     op: &str,
     target: Option<Uuid>,
     body: Value,
+    request_id: Uuid,
 ) -> Result<Value> {
     let id = || target.ok_or_else(|| Error::bad("INVALID_UUID"));
     match op {
@@ -633,8 +676,10 @@ async fn command(
         "bank_match.create" => reconciliation::match_bank(conn, actor, body).await,
         "difference.create" => reconciliation::record(conn, actor, body).await,
         "difference.resolve" => reconciliation::resolve(conn, actor, id()?, body).await,
-        "member.create" => membership::create(conn, actor, body).await,
-        "member.roles" | "member.status" => membership::update(conn, actor, id()?, op, body).await,
+        "member.create" => membership::create(conn, actor, body, request_id).await,
+        "member.roles" | "member.status" => {
+            membership::update(conn, actor, id()?, op, body, request_id).await
+        }
         "member.target_ref" => membership::target_ref(conn, actor, id()?).await,
         "trade.retry" => events::retry(conn, actor, id()?, body).await,
         "simulation.hold" => events::demo_hold(conn, actor, body).await,

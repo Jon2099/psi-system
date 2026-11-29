@@ -58,6 +58,10 @@ gRPC 使用 [Tonic 的客户端证书认证](https://github.com/hyperium/tonic/b
 
 ## 部署配置
 
+授权确认页从客户端登记信息获取应用名，并显示权限的业务名称。部署方可通过 `ACCOUNT_CONSENT_ORGANIZATIONS_JSON` 登记授权页的企业名称，格式为以企业 UUID 为键、企业名称为值的 JSON 对象。Compose 使用 `PSI_ACCOUNT_CONSENT_ORGANIZATIONS_JSON` 传入同一份数据。名称与企业绑定由部署配置提供，授权仍以请求中校验后的企业标识和权限为准。
+
+浏览器提交已过期的授权确认时，账号服务返回 HTTP 409 中文页面和工作台链接。默认返回签发方的站点首页。账号服务与工作台分开部署时，用 `ACCOUNT_WORKBENCH_ORIGIN` 指定工作台的 HTTPS origin。Compose 对应变量为 `PSI_ACCOUNT_WORKBENCH_ORIGIN`。
+
 - 本地部署用 PEM 私钥签名。生产可提供 `ACCOUNT_TRANSIT_SIGN_URL`、`ACCOUNT_TRANSIT_TOKEN_FILE` 和 `ACCOUNT_TRANSIT_KEY_VERSION` 使用 Vault Transit 的 RSA PKCS#1 v1.5 SHA-256 签名。两种方式均用 `ACCOUNT_PUBLIC_KEY` 核对签名能力。滚动发布前，通过 `ACCOUNT_VERIFICATION_KEYS_DIR` 在所有副本预发布新公钥，并保留仍需验证的旧 PEM。签名接口约定见 [Vault Transit](https://developer.hashicorp.com/vault/api-docs/secret/transit#sign-data)。
 - 账号登录只接受配对的 `X-PSI-Client-IP` 和网关注入的 `X-PSI-Proxy-Token`。公网入口覆盖客户端同名请求头。生产还应按设计在公网入口独立做来源限流。名称占用密钥和限流密钥分别配置为 `ACCOUNT_NAME_HMAC_KEY`、`ACCOUNT_RATE_HMAC_KEY`。
 - r-nacos 在 `PSI_ACCOUNT / api.runtime.toml` 发布整个运行参数快照。每次更新增加 `revision`。固定窗口长度在同一环境使用同一基线，运行时可更新配额及锁超时。SDK 监听变更并补读。服务在配置中心短时不可达时使用最近一次有效快照或基线。

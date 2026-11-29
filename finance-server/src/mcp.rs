@@ -103,7 +103,7 @@ const TOOLS: &[FinanceTool] = &[
         scope: "finance.instructions.read",
         description: "读取财务资金指令状态",
         resource: Resource::Instruction,
-        fields: &["instruction_id"],
+        fields: &["instruction_id", "include_refund_balance"],
         required: &["instruction_id"],
     },
     FinanceTool {
@@ -147,7 +147,9 @@ impl FinanceTool {
                     (*field).into(),
                     match *field {
                         "limit" => json!({"type":"integer","minimum":1,"maximum":200}),
-                        "include_target_ref" | "outstanding" => json!({"type":"boolean"}),
+                        "include_target_ref" | "include_refund_balance" | "outstanding" => {
+                            json!({"type":"boolean"})
+                        }
                         "book" => json!({"type":"string","enum":["customer","supplier"]}),
                         "item_id" | "allocation_id" | "instruction_id" | "member_id"
                         | "partner_id" | "posting_id" | "settlement_id" => {
@@ -297,6 +299,10 @@ impl ServerHandler for Mcp {
             Some(value) => value.as_bool().ok_or_else(invalid)?,
             None => false,
         };
+        let refund_balance = args
+            .remove("include_refund_balance")
+            .map(|value| value.as_bool().ok_or_else(invalid))
+            .transpose()?;
         let mut params = Params::new();
         for (name, value) in args {
             let text = match name.as_str() {
@@ -331,6 +337,11 @@ impl ServerHandler for Mcp {
                 .await
                 .map_err(mcp_error)?
         };
+        if refund_balance == Some(false)
+            && let Some(channel) = payload.get_mut("channel").and_then(Value::as_object_mut)
+        {
+            channel.remove("refund_balance");
+        }
         if matches!(tool.resource, Resource::Settlement) {
             if let Some(fields) = payload.as_object_mut() {
                 fields.retain(|key, _| {

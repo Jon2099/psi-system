@@ -35,6 +35,7 @@ finance-server/target/debug/finance-server serve
 | `FINANCE_DATABASE_URL` | 财务 PostgreSQL 连接串。首次部署用 `migrate` 应用迁移并初始化账套模式 |
 | `FINANCE_HTTP_ADDR` | 默认仅监听回环。标准环境在隔离网络的 TLS 网关后监听其他地址时，需设 `FINANCE_HTTP_PRIVATE_NETWORK=true` 并限制网关以外的访问。仿真环境始终仅监听回环 |
 | `FINANCE_CURSOR_KEY` | 生产分页签名密钥，至少 32 字节，同一组 API 实例共享 |
+| `FINANCE_ORGANIZATION_NAMES_JSON` | 可选企业名称登记。填写以企业 UUID 为键、名称为值的 JSON 对象。财务企业目录仅附带账号已有启用成员关系的企业名称 |
 | `FINANCE_ACCOUNT_URL` | 账号服务的内网 HTTPS gRPC 地址。标准 API 用它在线检查令牌和成员主体 |
 | `FINANCE_GRPC_ADDR` | 接收进销存过账、冻结请求和账号目录复核的内网 mTLS 地址 |
 | `FINANCE_PSI_ORGS` | 允许进销存工作负载投递或冻结的企业 UUID，使用空格分隔 |

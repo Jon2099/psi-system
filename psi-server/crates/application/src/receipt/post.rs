@@ -35,8 +35,22 @@ async fn lock_stock(db: &mut PgConnection, org: Uuid, lines: &[Line]) -> Result<
         .fetch_all(&mut *db)
         .await?;
     let scopes: BTreeSet<_> = lines.iter().map(|l| (l.warehouse_id, l.sku_id)).collect();
+    let mut frozen = BTreeSet::new();
     for (warehouse, sku) in scopes {
-        crate::stock::lock_scope(db, org, warehouse, sku).await?;
+        match crate::stock::lock_scope(db, org, warehouse, sku).await {
+            Err(Error::Frozen) => {
+                frozen.insert((warehouse, sku));
+            }
+            result => result?,
+        }
+    }
+    if !frozen.is_empty() {
+        let affected_lines = lines
+            .iter()
+            .filter(|line| frozen.contains(&(line.warehouse_id, line.sku_id)))
+            .map(|line| line.id)
+            .collect();
+        return Err(Error::ReceiptFrozen(affected_lines));
     }
     Ok(())
 }

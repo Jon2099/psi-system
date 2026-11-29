@@ -1,5 +1,8 @@
 use super::{Inbox, id, workload_peer};
-use crate::reversal::trade_reconciliation_service_server::TradeReconciliationService;
+use crate::reversal::{
+    PostingPartner, PostingPartners, ResolvePostingPartnersRequest,
+    trade_reconciliation_service_server::TradeReconciliationService,
+};
 use tonic::{Request, Response, Status};
 use trade_scan::{ListPostingsRequest, PostingLookup, PostingObservation, PostingPage, Window};
 
@@ -42,5 +45,47 @@ impl TradeReconciliationService for Inbox {
         )
         .await?;
         Ok(Response::new(page))
+    }
+
+    async fn resolve_posting_partners(
+        &self,
+        req: Request<ResolvePostingPartnersRequest>,
+    ) -> Result<Response<PostingPartners>, Status> {
+        workload_peer(&req, "spiffe://psi.local/finance-server")?;
+        let query = req.into_inner();
+        let org = id(&query.org_id)?;
+        if !self.orgs.contains(&org) {
+            return Err(Status::permission_denied("SOURCE_NOT_ALLOWED"));
+        }
+        if !(1..=200).contains(&query.posting_ids.len()) {
+            return Err(Status::invalid_argument("INVALID_POSTING_IDS"));
+        }
+        let postings = query
+            .posting_ids
+            .iter()
+            .map(|value| id(value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows: Vec<(uuid::Uuid, uuid::Uuid, String, String)> = sqlx::query_as(
+            "SELECT t.posting_id,p.id,p.name,d.doc_no FROM trade_posting t
+             JOIN partner p ON (p.org_id,p.id)=(t.org_id,t.partner_id)
+             JOIN stock_doc d ON (d.org_id,d.id)=(t.org_id,t.doc_id)
+             WHERE t.org_id=$1 AND t.posting_id=ANY($2)",
+        )
+        .bind(org)
+        .bind(postings)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|_| Status::unavailable("POSTING_PARTNERS_UNAVAILABLE"))?;
+        Ok(Response::new(PostingPartners {
+            items: rows
+                .into_iter()
+                .map(|(posting, partner, partner_name, doc_no)| PostingPartner {
+                    posting_id: posting.to_string(),
+                    partner_id: partner.to_string(),
+                    partner_name,
+                    doc_no,
+                })
+                .collect(),
+        }))
     }
 }

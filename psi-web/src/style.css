@@ -546,21 +546,6 @@ tbody tr:hover { background: var(--surface-subtle); }
   border: 1px solid var(--rule);
   border-radius: 8px;
 }
-.source-list {
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid var(--rule);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.source-list h3 { font-size: 13px; color: var(--quiet); margin: 0 4px 0 0; }
-.source-list button[aria-current="true"] {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
-}
 .receipt-fields { min-inline-size: 0; border: 0; margin: 16px 0 0; padding: 0; }
 .receipt-row, .purchase-line {
   padding: 14px 16px;
@@ -623,6 +608,9 @@ tbody tr:hover { background: var(--surface-subtle); }
   .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
+  input:not([type='checkbox'], [type='radio'], [type='hidden']), select, textarea {
+    font-size: 16px;
+  }
   .topbar { flex-wrap: wrap; padding: 10px 14px; gap: 8px; }
   .context { flex: 1 0 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 8px; }
   .topbar-divider { display: none; }
@@ -644,7 +632,7 @@ tbody tr:hover { background: var(--surface-subtle); }
   .purchasing .table-scroll tr th:first-child { position: static; background: transparent; }
   .purchasing .action-grid tr > :last-child { position: sticky; right: 0; background: var(--surface); }
   .purchasing .action-grid thead tr > :last-child { background: var(--surface-subtle); }
-  .purchasing .doc-key { display: block; max-width: 124px; overflow: hidden; text-overflow: ellipsis; }
+  .purchasing .doc-key { display: block; inline-size: 124px; white-space: normal; overflow-wrap: anywhere; }
 }
 @media (max-width: 520px) {
   .form-grid { grid-template-columns: minmax(0, 1fr); }
@@ -660,4 +648,23 @@ tbody tr:hover { background: var(--surface-subtle); }
     animation: none !important;
     transition: none !important;
   }
+}
+@media screen {
+  body:has(.purchase-dialog[open]) { overflow: hidden; }
+}
+@media print {
+  .shell:has(.purchase-order-sheet),
+  .shell:has(.purchase-order-sheet) .work-area { display: block; min-height: 0; }
+  body:has(.purchase-order-sheet) .skip,
+  .shell:has(.purchase-order-sheet) > :not(.sheet),
+  .shell:has(.purchase-order-sheet) .sheet > :not(.work-area),
+  .shell:has(.purchase-order-sheet) .work-area > :not(.work-area-content) { display: none; }
+  .shell:has(.purchase-order-sheet) .sheet {
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    box-shadow: none;
+  }
+  body:has(.purchase-order-sheet) { background: #fff; }
 }

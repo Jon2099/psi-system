@@ -58,6 +58,7 @@ export interface Evidence {
   views: ('detail' | 'record')[]
   warehouse_ids?: string[]
   warehouse_scope?: 'enterprise' | 'selected_warehouses' | null
+  warehouse_labels?: { id: string, name: string }[]
   group_by?: 'warehouse'
 }
 export interface Answer {
@@ -77,6 +78,11 @@ export interface Answer {
 export type RunStatus = 'queued' | 'running' | 'completed' | 'clarification' | 'failed' | 'cancelled'
 export type QueryCondition = 'intent' | 'window' | 'comparison' | 'warehouse' | 'product' | 'grouping' | 'ranking' | 'reference' | 'payment_statement'
 export type ConditionSource = 'message' | 'inherited' | 'preference' | 'default' | 'model'
+export interface FailedInput {
+  context: Context
+  reply_to_run_id?: string | null
+  resume_from_run_id?: string | null
+}
 export interface Run {
   run_id: string
   status: RunStatus
@@ -84,6 +90,7 @@ export interface Run {
   answer?: Answer
   policy_version?: number | null
   start_new_task?: boolean
+  failed_input?: FailedInput | null
   condition_sources?: Partial<Record<QueryCondition, ConditionSource>>
 }
 export interface Turn extends Run {

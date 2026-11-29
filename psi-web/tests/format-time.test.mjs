@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { displayTime, displayTimestamp } from '../src/format.ts'
+import { displayLocalTime, displayLocalTimestamp, displayReportText, displayTime, displayTimestamp } from '../src/format.ts'
 
 test('renders equivalent service timestamps in UTC regardless of the supplied offset', () => {
   const utc = displayTimestamp('2026-11-26T00:30:00Z')
@@ -27,4 +27,34 @@ test('distinguishes the two occurrences of a clock time when daylight saving end
 test('does not infer a timezone for an offsetless timestamp', () => {
   assert.equal(displayTimestamp('2026-11-26T00:30:00'), '—')
   assert.equal(displayTimestamp('2026-11-26T00:30:00Z', 'unrecognized'), '—')
+})
+
+test('formats the same conversation instant in the current system timezone', () => {
+  const previous = process.env.TZ
+  try {
+    const instant = '2026-11-26T00:30:00Z'
+    process.env.TZ = 'Asia/Shanghai'
+    assert.match(displayLocalTimestamp(instant), /2026年11月26日 08:30（Asia\/Shanghai）/)
+    assert.equal(displayLocalTime(instant), '2026年11月26日 08:30')
+    assert.match(displayLocalTime('2026-11-26T00:30:00.123456Z', true), /08:30:00\.123456$/)
+    process.env.TZ = 'America/Los_Angeles'
+    assert.match(displayLocalTimestamp(instant), /2026年11月25日 16:30（America\/Los_Angeles）/)
+    assert.equal(displayLocalTime(instant), '2026年11月25日 16:30')
+    assert.equal(displayLocalTimestamp('2026-11-26T00:30:00'), '—')
+  }
+  finally {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+  }
+})
+
+test('removes visible timezone labels from generated accounting boundaries only', () => {
+  const range = '本期 2026-11-01 01:15:00 -07:00 至 2026-11-01 01:15:00.123456 -08:00（截止不含，America/Los_Angeles）。'
+  const cutoff = '截至 2026-11-29 12:35:17.62681 +08:00（截止不含，Asia/Shanghai）。'
+  const note = '原单备注 Asia/Shanghai +08:00'
+  assert.equal(displayReportText([range, cutoff, note].join('\n')), [
+    '本期 2026-11-01 01:15:00 至 2026-11-01 01:15:00.123456（截止不含）。',
+    '截至 2026-11-29 12:35:17.62681（截止不含）。', note,
+  ].join('\n'))
+  assert.equal(displayTime('2028-02-29T16:00:00.123456Z', 'Asia/Shanghai', true, false), '2028/03/01 00:00:00.123456')
 })

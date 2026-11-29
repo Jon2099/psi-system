@@ -6,7 +6,8 @@ import { message } from './api'
 
 const props = defineProps<{
   label: string
-  resource: 'skus' | 'partners'
+  resource: 'skus' | 'partners' | 'lots'
+  skuId?: string
   read: ScopedRead
   locked: boolean
   optional?: boolean
@@ -41,14 +42,15 @@ async function search(append = false): Promise<void> {
     const page = await props.read<Page<Item>>(props.resource, signal, {
       q: currentQuery.value || undefined,
       kind: props.resource === 'partners' ? 'supplier' : undefined,
-      enabled: 'true',
+      enabled: props.resource === 'lots' ? undefined : 'true',
+      sku_id: props.resource === 'lots' ? props.skuId : undefined,
       limit: '25',
       cursor,
     })
     signal.throwIfAborted()
     rows.value = append ? [...rows.value, ...page.items] : page.items
     next.value = page.next_cursor === cursor ? null : page.next_cursor
-    if (!rows.value.length) error.value = '没有符合条件的档案。'
+    if (!rows.value.length) error.value = props.resource === 'lots' ? '没有找到可用的批次。' : '没有符合条件的档案。'
   }
   catch (cause) {
     if (!signal.aborted) error.value = message(cause)
@@ -71,7 +73,8 @@ onUnmounted(() => request.abort())
     <div class="catalogue-field">
       <label class="form-label" :for="inputId">{{ label }}搜索</label>
       <div class="search">
-        <input :id="inputId" v-model="keyword" type="search" :disabled="locked" placeholder="按名称或编码搜索" @keydown.enter.prevent="search()">
+        <input :id="inputId" v-model="keyword" type="search" :disabled="locked"
+          :maxlength="resource === 'lots' ? 128 : undefined" :placeholder="resource === 'lots' ? '输入内部批号' : '名称或编码'" @keydown.enter.prevent="search()">
         <button type="button" :disabled="locked || loading" @click="search()">查找</button>
       </div>
     </div>
@@ -80,12 +83,12 @@ onUnmounted(() => request.abort())
       <div class="search">
         <select :id="choiceId" :value="selection?.id || ''" :required="!optional" :disabled="locked" @change="choose(($event.target as HTMLSelectElement).value)">
           <option value="">请选择{{ label }}</option>
-          <option v-for="item in choices" :key="item.id" :value="item.id">{{ item.name }} · {{ item.code }}</option>
+          <option v-for="item in choices" :key="item.id" :value="item.id">{{ resource === 'lots' ? item.code : item.name + ' · ' + item.code }}</option>
         </select>
         <button v-if="next" type="button" :disabled="locked || loading" @click="search(true)">更多</button>
       </div>
     </div>
-    <p v-if="loading || error" role="status" class="subline catalogue-status">{{ loading ? '正在读取档案…' : error }}</p>
+    <p v-if="loading || error" role="status" class="subline catalogue-status">{{ loading ? (resource === 'lots' ? '正在读取批次…' : '正在读取档案…') : error }}</p>
   </div>
 </template>
 

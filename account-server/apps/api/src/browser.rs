@@ -151,7 +151,9 @@ button:active,.btn:active{transform:scale(.985)}\
 .summary p{color:var(--ink-soft);overflow-wrap:anywhere}\
 .code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--ink)}\
 .scopes{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}\
-.scope{display:inline-block;padding:2px 8px;border-radius:5px;background:var(--surface);border:1px solid var(--rule);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--ink-soft)}\
+.scope{display:inline-block;padding:2px 8px;border-radius:5px;background:var(--surface);border:1px solid var(--rule);color:var(--ink)}\
+.access-details summary{cursor:pointer;color:var(--ink-soft)}\
+.access-details .code{margin-top:6px;overflow-wrap:anywhere}\
 @media (max-width:460px){main{padding:22px 18px 24px}.btn-group{grid-template-columns:1fr}}\
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}";
 
@@ -441,6 +443,7 @@ async fn consent_needed(
 }
 
 async fn consent_page(
+    app: &App,
     db: &mut PgConnection,
     headers: &HeaderMap,
     request: &Authorization,
@@ -457,34 +460,122 @@ async fn consent_page(
             request,
         )
         .await?;
+    let organization = request
+        .org_id
+        .and_then(|id| app.consent_organizations.get(&id))
+        .map(String::as_str);
+    let content = consent_content(request, client_name, organization);
+    Ok(binding.form("确认授权", "/session/authorize", &content))
+}
+
+fn scope_label(scope: &str) -> &str {
+    match scope {
+        "openid" => "确认账号身份",
+        "offline_access" => "会话续期",
+        LOGIN_NAME_SCOPE => "显示登录名",
+        "account.admin" => "管理账号",
+        "account.read" => "查看账号目录",
+        "client.write" => "管理应用接入配置",
+        "account.self.read" => "查看本人账号状态",
+        "account.directory.read" => "查看获准的成员账号状态",
+        "psi.inventory.read" => "查看库存与报损",
+        "psi.lot.read" => "查看批次追溯",
+        "psi.order.read" => "查看采购和销售订单",
+        "psi.member.read" => "查看进销存成员及权限",
+        "finance.items.read" => "查看应收应付",
+        "finance.allocations.read" => "查看核销记录",
+        "finance.instructions.read" => "查看资金指令",
+        "finance.differences.read" => "查看财务对账差异",
+        "finance.member.read" => "查看财务成员及权限",
+        "payment.operations.read" => "查看支付渠道执行状态",
+        "payment.refunds.read" => "查看渠道退款",
+        "payment.differences.read" => "查看渠道账单差异",
+        _ => "其他已登记权限",
+    }
+}
+
+fn consent_content(
+    request: &Authorization,
+    client_name: &str,
+    organization: Option<&str>,
+) -> String {
+    let application = match (request.client_id.as_str(), client_name) {
+        (id @ ("psi-web" | "psi-mac-dev-web"), name) if id == name => "PSI 进销存工作台",
+        (_, name) => name,
+    };
+    let resource = match request.audience.as_str() {
+        "psi-api" => "进销存服务",
+        "finance-api" => "财务服务",
+        "psi-account-admin" => "账号管理服务",
+        crate::delegation::ROOT => "经营对话",
+        _ => "已登记服务",
+    };
     let org = request
         .org_id
-        .map(|org| format!("<p>企业标识：<span class=\"code\">{org}</span></p>"))
+        .map(|_| match organization {
+            Some(name) => format!("<p>授权企业 <strong>{}</strong></p>", escaped(name)),
+            None => "<p>为应用所选企业授权。请在技术详情核对企业标识。</p>".into(),
+        })
         .unwrap_or_default();
-    let refresh = if request.scopes.iter().any(|s| s == "offline_access") {
-        "，并在会话有效期内续期"
-    } else {
-        ""
-    };
-    let identity = if request.scopes.iter().any(|s| s == LOGIN_NAME_SCOPE) {
-        "<p>此应用可在工作台显示你的登录名。</p>"
+    let org_id = request
+        .org_id
+        .map(|id| format!("<p>企业标识 {id}</p>"))
+        .unwrap_or_default();
+    let renewal = if request.scopes.iter().any(|s| s == "offline_access") {
+        "<p>应用可在账号会话有效期内自动续期。退出账号中心或撤销授权后需重新授权。</p>"
     } else {
         ""
     };
     let scopes = request
         .scopes
         .iter()
-        .map(|s| format!("<span class=\"scope\">{}</span>", escaped(s)))
+        .map(|s| format!("<span class=\"scope\">{}</span>", scope_label(s)))
         .collect::<String>();
-    let content = format!(
-        "<p class=\"desc\">允许 <strong>{}</strong> 访问 <span class=\"code\">{}</span>{refresh}。</p>\
-        <div class=\"summary\">{org}{identity}<div><span>权限范围</span><div class=\"scopes\">{scopes}</div></div></div>\
+    format!(
+        "<p class=\"desc\">允许 <strong>{}</strong> 使用 <strong>{resource}</strong>。</p>\
+        <div class=\"summary\">{org}<div><span>权限范围</span><div class=\"scopes\">{scopes}</div></div>{renewal}\
+        <details class=\"access-details\"><summary>技术详情</summary><div class=\"code\">\
+        <p>应用标识 {}</p><p>服务标识 {}</p>{org_id}<p>权限标识 {}</p></div></details></div>\
         <div class=\"btn-group\"><button type=\"submit\" name=\"decision\" value=\"allow\" class=\"primary\">同意</button>\
         <button type=\"submit\" name=\"decision\" value=\"deny\">拒绝</button></div>",
-        escaped(client_name),
+        escaped(application),
+        escaped(&request.client_id),
         escaped(&request.audience),
-    );
-    Ok(binding.form("确认授权", "/session/authorize", &content))
+        escaped(&request.scopes.join("、")),
+    )
+}
+
+#[test]
+fn consent_renders_business_labels_before_technical_details() {
+    let request: Authorization = serde_json::from_value(json!({
+        "audience": crate::delegation::ROOT,
+        "client_id": "psi-mac-dev-web",
+        "redirect_uri": "https://workbench.example/auth/callback",
+        "state": "state", "nonce": "nonce", "challenge": "challenge",
+        "scopes": ["openid", "offline_access", "psi.order.read", "finance.items.read"],
+        "org_id": "ec55c332-1c5c-4a64-a47f-ad5dad23fd0d"
+    }))
+    .unwrap();
+    let html = consent_content(&request, "psi-mac-dev-web", Some("甲企业 <测试>"));
+    let (visible, details) = html.split_once("<details").unwrap();
+    assert!(visible.contains("PSI 进销存工作台"));
+    assert!(visible.contains("甲企业 &lt;测试&gt;"));
+    assert!(visible.contains("查看采购和销售订单"));
+    assert!(visible.contains("查看应收应付"));
+    assert!(visible.contains("在账号会话有效期内自动续期"));
+    assert!(!visible.contains("psi.order.read"));
+    assert!(details.contains("psi.order.read"));
+    assert!(details.contains("ec55c332-1c5c-4a64-a47f-ad5dad23fd0d"));
+    assert!(consent_content(&request, "工作台", None).contains("请在技术详情核对企业标识"));
+}
+
+#[test]
+fn consent_labels_every_delegated_read_scope() {
+    for target in crate::delegation::TARGETS {
+        for scope in crate::delegation::target_scopes(target) {
+            assert_ne!(scope_label(scope), "其他已登记权限", "{scope}");
+        }
+    }
 }
 
 async fn issue_code(
@@ -673,7 +764,7 @@ pub async fn authorize(
                     StatusCode::FOUND,
                 );
             }
-            consent_page(&mut tx, &headers, &request, &session, &client.name).await?
+            consent_page(&app, &mut tx, &headers, &request, &session, &client.name).await?
         } else {
             let code = issue_code(&mut tx, &request, &session).await?;
             callback(&app, &request, "code", &code, StatusCode::FOUND)?
@@ -746,7 +837,8 @@ pub async fn login(
         let mut audit = Audit::new("login", None, None);
         audit.outcome = "failure";
         audit.insert(&mut db).await?;
-        let content = format!("<p role=\"alert\" class=\"alert\">登录名或口令有误。</p>{LOGIN_INPUTS}");
+        let content =
+            format!("<p role=\"alert\" class=\"alert\">登录名或口令有误。</p>{LOGIN_INPUTS}");
         return Ok(form_html(
             StatusCode::UNAUTHORIZED,
             "登录账号中心",
@@ -815,7 +907,7 @@ pub async fn login(
             StatusCode::SEE_OTHER,
         )?
     } else if consent_needed(&mut tx, &request, &session).await? {
-        consent_page(&mut tx, &headers, &request, &session, &client.name).await?
+        consent_page(&app, &mut tx, &headers, &request, &session, &client.name).await?
     } else {
         let code = issue_code(&mut tx, &request, &session).await?;
         callback(&app, &request, "code", &code, StatusCode::SEE_OTHER)?
@@ -831,14 +923,27 @@ pub async fn consent(
     headers: HeaderMap,
     Form(form): Form<ConsentForm>,
 ) -> Reply {
-    let ix = interaction(
-        &app,
-        &headers,
-        &form.interaction,
-        &form.csrf_token,
-        "consent",
-    )
-    .await?;
+    match confirm_consent(&app, &headers, &form).await {
+        Err(error) if error.1["code"] == "INTERACTION_EXPIRED" => {
+            if headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) != Some("navigate") {
+                return Err(error);
+            }
+            Ok(html(
+                error.0,
+                "授权确认已过期",
+                &format!(
+                    "<p class=\"desc\">本次授权未生效。请回工作台重新登录或发起授权。若原工作台仍开着，可直接回到原标签页。</p>\
+                    <a class=\"btn primary\" href=\"{}/\">返回工作台</a>",
+                    escaped(&app.workbench_origin)
+                ),
+            ))
+        }
+        result => result,
+    }
+}
+
+async fn confirm_consent(app: &App, headers: &HeaderMap, form: &ConsentForm) -> Reply {
+    let ix = interaction(app, headers, &form.interaction, &form.csrf_token, "consent").await?;
     if ix.consumed || !matches!(form.decision.as_str(), "allow" | "deny") {
         return Err(stale());
     }
@@ -854,7 +959,7 @@ pub async fn consent(
     {
         return Err(stale());
     }
-    let current = current(&mut tx, &headers)
+    let current = current(&mut tx, headers)
         .await?
         .filter(|s| Some(s.id) == ix.session_id)
         .ok_or_else(stale)?;
@@ -863,12 +968,12 @@ pub async fn consent(
     let response =
         if form.decision == "allow" && check_admin(&mut tx, &session, &auth.audience).await? {
             let code = issue_code(&mut tx, &auth, &session).await?;
-            callback(&app, &auth, "code", &code, StatusCode::SEE_OTHER)?
+            callback(app, &auth, "code", &code, StatusCode::SEE_OTHER)?
         } else {
-            callback(&app, &auth, "error", "access_denied", StatusCode::SEE_OTHER)?
+            callback(app, &auth, "error", "access_denied", StatusCode::SEE_OTHER)?
         };
     tx.commit().await?;
-    complete_form_navigation(&headers, response)
+    complete_form_navigation(headers, response)
 }
 
 pub(crate) fn trusted_source(app: &App, headers: &HeaderMap) -> Option<String> {
@@ -989,6 +1094,14 @@ async fn logout_start(app: &App, headers: &HeaderMap, query: LogoutQuery, post: 
         if let Some(uri) = &redirect_uri
             && (!client::https_uri(uri) || !valid_redirect(&mut tx, id, uri, true).await?)
         {
+            if headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) == Some("navigate") {
+                return Ok(html(
+                    StatusCode::BAD_REQUEST,
+                    "无法返回工作台",
+                    "<p class=\"desc\">此应用的退出回跳地址未登记，账号中心会话仍在。请先在账号中心确认退出，再联系管理员核对应用的退出设置。</p>\
+                    <a class=\"btn primary\" href=\"/oauth/logout\">在账号中心退出</a>",
+                ));
+            }
             return Err(invalid());
         }
     } else if redirect_uri.is_some() {
@@ -1002,7 +1115,7 @@ async fn logout_start(app: &App, headers: &HeaderMap, query: LogoutQuery, post: 
                 "<p class=\"desc\">点击下方按钮前往账号中心完成退出。</p><a class=\"btn primary submit-btn\" href=\"/oauth/logout\">打开退出页面</a>",
             ));
         }
-        return Ok(logout_result());
+        return Ok(logout_result(app));
     };
     if hint
         .as_ref()
@@ -1033,11 +1146,15 @@ async fn logout_start(app: &App, headers: &HeaderMap, query: LogoutQuery, post: 
     ))
 }
 
-fn logout_result() -> Response {
+fn logout_result(app: &App) -> Response {
     html(
         StatusCode::OK,
         "已退出",
-        "<p class=\"desc\">此浏览器的账号中心会话已结束。</p>",
+        &format!(
+            "<p class=\"desc\">此浏览器的账号中心会话已结束。</p>\
+            <a class=\"btn primary\" href=\"{}/\" target=\"_blank\" rel=\"noopener noreferrer\">在新标签页打开工作台</a>",
+            escaped(&app.workbench_origin)
+        ),
     )
 }
 
@@ -1099,7 +1216,7 @@ pub async fn logout_confirm(
         }
     }
     tx.commit().await?;
-    let mut response = logout_result();
+    let mut response = logout_result(&app);
     if let (Some(client), Some(uri)) = (logout.client_id, logout.redirect_uri) {
         let mut db = app.db.acquire().await?;
         if valid_redirect(&mut db, &client, &uri, true).await? {

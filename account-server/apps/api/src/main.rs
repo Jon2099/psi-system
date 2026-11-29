@@ -50,6 +50,8 @@ struct State {
     hash_slots: Semaphore,
     dummy_hash: String,
     resources: BTreeMap<String, String>,
+    consent_organizations: BTreeMap<uuid::Uuid, String>,
+    workbench_origin: String,
     runtime: Arc<runtime::Runtime>,
     proxy_token: String,
     session_seconds: i64,
@@ -187,7 +189,11 @@ fn env_default(key: &str, value: &str) -> String {
 
 fn issuer() -> Result<String> {
     let issuer = env::var("ACCOUNT_ISSUER").context("ACCOUNT_ISSUER")?;
-    let parsed = Url::parse(&issuer)?;
+    https_origin(issuer, "ACCOUNT_ISSUER")
+}
+
+fn https_origin(origin: String, variable: &str) -> Result<String> {
+    let parsed = Url::parse(&origin).with_context(|| variable.to_owned())?;
     anyhow::ensure!(
         parsed.scheme() == "https"
             && parsed.host().is_some()
@@ -196,10 +202,10 @@ fn issuer() -> Result<String> {
             && parsed.path() == "/"
             && parsed.query().is_none()
             && parsed.fragment().is_none()
-            && parsed.origin().ascii_serialization() == issuer,
-        "ACCOUNT_ISSUER must be a canonical HTTPS origin"
+            && parsed.origin().ascii_serialization() == origin,
+        "{variable} must be a canonical HTTPS origin"
     );
-    Ok(issuer)
+    Ok(origin)
 }
 
 fn resources(issuer: &str) -> Result<BTreeMap<String, String>> {
@@ -259,7 +265,27 @@ async fn main() -> Result<()> {
     }
 
     let issuer = issuer()?;
+    let workbench_origin = match env_default("ACCOUNT_WORKBENCH_ORIGIN", "").as_str() {
+        "" => issuer.clone(),
+        origin => https_origin(origin.into(), "ACCOUNT_WORKBENCH_ORIGIN")?,
+    };
     let resources = resources(&issuer)?;
+    let configured_names = env_default("ACCOUNT_CONSENT_ORGANIZATIONS_JSON", "{}");
+    let consent_organizations: BTreeMap<uuid::Uuid, String> =
+        serde_json::from_str(if configured_names.trim().is_empty() {
+            "{}"
+        } else {
+            &configured_names
+        })
+        .context("ACCOUNT_CONSENT_ORGANIZATIONS_JSON")?;
+    anyhow::ensure!(
+        consent_organizations.values().all(|name| {
+            !name.trim().is_empty()
+                && name.chars().count() <= 160
+                && !name.chars().any(char::is_control)
+        }),
+        "invalid organization name for consent"
+    );
     let url = env::var("ACCOUNT_DATABASE_URL").context("ACCOUNT_DATABASE_URL")?;
     let runtime = runtime::Runtime::load()?;
     runtime.start().await;
@@ -281,6 +307,8 @@ async fn main() -> Result<()> {
         session_seconds,
         issuer,
         resources,
+        consent_organizations,
+        workbench_origin,
         db,
         login_db: pool(&url, 4).await?,
         ticket_read_slots: Semaphore::new(4),
@@ -321,7 +349,8 @@ async fn main() -> Result<()> {
         ]);
     let style_hash = {
         use base64::Engine;
-        base64::engine::general_purpose::STANDARD.encode(account_identity::sha256(browser::PAGE_CSS))
+        base64::engine::general_purpose::STANDARD
+            .encode(account_identity::sha256(browser::PAGE_CSS))
     };
     let csp = HeaderValue::from_str(&format!(
         "default-src 'none'; style-src 'sha256-{style_hash}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
