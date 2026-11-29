@@ -122,6 +122,28 @@ pub async fn attach(
     Ok(())
 }
 
+pub async fn matches_grant(
+    db: &mut PgConnection,
+    grant: Uuid,
+    edges: &[Edge],
+) -> sqlx::Result<bool> {
+    let approved: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "select actor_client,source_aud,target_aud,consented_version
+         from agent_grant_edge where grant_id=$1",
+    )
+    .bind(grant)
+    .fetch_all(db)
+    .await?;
+    Ok(edges.iter().all(|edge| {
+        approved.iter().any(|(actor, source, target, version)| {
+            actor == &edge.actor_client
+                && source == &edge.source_aud
+                && target == &edge.target_aud
+                && version == &edge.version
+        })
+    }))
+}
+
 #[derive(FromRow)]
 pub struct Active {
     pub id: Uuid,

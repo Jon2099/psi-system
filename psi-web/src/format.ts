@@ -23,6 +23,17 @@ export const stockDocuments: Readonly<Record<string, string>> = {
   count_adjust: '盘点调整', reversal: '冲销',
 }
 
+export const traceKinds: Readonly<Record<string, string>> = {
+  balance: '库存余额', reservation: '订单预留', movement: '库存流水', shipment: '销售发货',
+  disposition: '召回处置', in_transit: '调拨在途', transit_loss: '在途报损', recall: '批次召回', notice: '通知记录',
+}
+
+export function displayFactValue(label: string, value: string): string {
+  if (label === '追溯记录 · 类型' && /^[a-z_]+$/.test(value)) return Object.hasOwn(traceKinds, value) ? traceKinds[value] : '其他追溯记录'
+  if (label === '追溯记录 · 数量变化' && /^-?\d+(?:\.\d+)?$/.test(value)) return quantity(value)
+  return value
+}
+
 const timestampPattern = /T\d{2}:\d{2}:\d{2}(?:\.(\d+))?(?:Z|[+-]\d{2}:\d{2})$/i
 
 export function displayTime(value: string, timezone = 'UTC', exact = false, showOffset = exact): string {
@@ -59,5 +70,8 @@ const reportInstant = String.raw`\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? [
 const reportBoundaryLine = new RegExp(`^((?:本期 |对照期 |截至 )?${reportInstant}(?: 至 ${reportInstant})?)（截止不含，[A-Za-z0-9_+/-]+）。$`, 'gm')
 
 export function displayReportText(text: string): string {
-  return text.replace(reportBoundaryLine, (_line, boundary: string) => `${boundary.replace(/ [+-]\d{2}:\d{2}(?= |$)/g, '')}（截止不含）。`)
+  return text
+    .replace(reportBoundaryLine, (_line, boundary: string) => `${boundary.replace(/ [+-]\d{2}:\d{2}(?= |$)/g, '')}（截止不含）。`)
+    .replace(/^(追溯记录 · (?:类型|数量变化))：[ \t]*([^\r\n]+)$/gm,
+      (_line, label: string, value: string) => `${label}：${displayFactValue(label, value)}`)
 }

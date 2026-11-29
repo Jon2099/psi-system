@@ -7,7 +7,7 @@ use crate::{
         execution::ToolReceipt,
     },
     db::{self, Run},
-    gateway::WorkerTools,
+    gateway::{AvailableTools, WorkerTools},
     history::{History, Visibility},
     model::{AssistantIntent, IntentDecision, Models},
     policy::{Policy, Review as PolicyReview},
@@ -828,7 +828,12 @@ impl Worker {
             );
         }
         let reply_to = input.reply_to_run_id;
-        let resume_from = input.resume_from_run_id;
+        let selected_result = input.resume_from_run_id;
+        let direct_resume = selected_result.is_some()
+            && matches!(
+                input.text.trim(),
+                "沿用这一轮查询" | "按仓库拆开" | "看合计"
+            );
         let loss_request = (run.contract_version >= db::LOSS_DETAILS_CONTRACT)
             .then(|| LossDetailRequest::parse(&input.text))
             .flatten();
@@ -840,7 +845,7 @@ impl Worker {
         if run.contract_version >= db::HISTORY_RECALL_CONTRACT
             && !input.start_new_task
             && reply_to.is_none()
-            && resume_from.is_none()
+            && selected_result.is_none()
             && input.context.reference.is_none()
             && input.context.payment_statement.is_none()
             && let Some(target) = recall::target(&input.text)
@@ -849,6 +854,61 @@ impl Worker {
                 .recall_plan(&history, input, supported, &review, target)
                 .await;
         }
+        let interpreting = !input.text.trim().is_empty()
+            && !direct_resume
+            && reply_to.is_none()
+            && loss_request.is_none()
+            && self.models.configured(run.org_id);
+        let decision = if interpreting {
+            self.models.infer(&self.db, run, &history).await?
+        } else {
+            None
+        };
+        let assistant = match decision {
+            Some(IntentDecision::Assistant(intent)) => Some(intent),
+            _ => None,
+        };
+        match assistant {
+            Some(AssistantIntent::AssistantIdentity) => {
+                return Ok((Plan::assistant_identity(), None));
+            }
+            Some(AssistantIntent::AccessScope) => {
+                let scope = match self.tools.available_tools(credential, operation).await {
+                    Ok(scope) => scope,
+                    Err(Error::Unauthorized) => return Err(Error::Unauthorized),
+                    Err(_) => AvailableTools {
+                        incomplete: true,
+                        ..Default::default()
+                    },
+                };
+                return Ok((
+                    Plan::available_queries(&scope.tools, scope.inventory_cost, scope.incomplete),
+                    None,
+                ));
+            }
+            Some(AssistantIntent::ClarifyScope) => {
+                return Ok((
+                    Plan::query_guidance(
+                        "您想了解当前账号能查看哪些业务，还是想知道这份结果可以按哪些维度查看？",
+                    ),
+                    None,
+                ));
+            }
+            _ => {}
+        }
+        if interpreting && decision.is_none() && !business::inventory_topic(&input.text) {
+            let plan = if input.context.reference.is_some() {
+                Plan::unclear_reference_question()
+            } else {
+                Plan::query_guidance("请说明您想查看的业务、结果或查询条件。")
+            };
+            return Ok((plan, None));
+        }
+        let continue_confirmed = !input.start_new_task
+            && (direct_resume || assistant == Some(AssistantIntent::ContinueQuery));
+        let dimensions = assistant == Some(AssistantIntent::ResultDimensions);
+        let resume_from = selected_result.filter(|_| continue_confirmed);
+        input.resume_from_run_id = resume_from;
         let previous = if input.start_new_task {
             None
         } else {
@@ -858,7 +918,7 @@ impl Worker {
                  r.previous_accounting_period,c.history_revision,
                  case when r.contract_version=any($3) then r.input end as input,
                  case when r.contract_version=any($3) then r.plan end as plan,
-                 case when r.contract_version=any($3) and ($8::uuid is not null or r.status='clarification'
+                 case when r.contract_version=any($3) and ($8::uuid is not null or $10 or r.status='clarification'
                     and not exists (select 1 from agent_run later where later.conversation_id=r.conversation_id
                     and later.turn_seq>r.turn_seq and later.turn_seq<$2 and later.status in ('completed','clarification')))
                     then r.answer end as answer
@@ -866,6 +926,7 @@ impl Worker {
                  where c.id=$1 and r.turn_seq<$2 and r.status in ('completed','clarification')
                  and ($4 or (r.plan is not null and r.contract_version=any($3)))
                  and ($8::uuid is null or (r.id=$8 and r.status='completed'))
+                 and (not $9 or (r.status='completed' and r.plan->>'intent' is not null))
                  and c.org_id=$5 and c.issuer=$6 and c.subject=$7 and c.deleted_at is null
                  order by r.turn_seq desc limit 1",
             )
@@ -877,6 +938,8 @@ impl Worker {
             .bind(&run.issuer)
             .bind(run.subject)
             .bind(resume_from)
+            .bind(continue_confirmed || dimensions)
+            .bind(dimensions)
             .fetch_optional(&self.db)
             .await?
         };
@@ -894,6 +957,24 @@ impl Worker {
             };
             (review.value(&input.0).is_ok() && allowed.is_ok()).then_some(&plan.0)
         });
+        if dimensions {
+            let visible_result = previous.as_ref().is_some_and(|turn| {
+                turn.answer.as_ref().is_some_and(|answer| {
+                    !answer.evidence.is_empty()
+                        && review.for_run(turn.id).masked_text(&answer.text).is_ok()
+                })
+            });
+            let intent = prior
+                .filter(|_| visible_result)
+                .and_then(|plan| plan.intent);
+            return Ok((Plan::result_dimensions(intent), None));
+        }
+        if continue_confirmed && resume_from.is_none() && prior.is_none() {
+            return Ok((
+                Plan::query_guidance("请先指定要继续的查询，或说明新的查询条件。"),
+                None,
+            ));
+        }
         if resume_from.is_some()
             && (prior.is_none_or(|plan| {
                 !plan.intent.is_some_and(Intent::inventory) || plan.window.is_none()
@@ -1049,32 +1130,19 @@ impl Worker {
         let warehouse = preferred
             .filter(|value| review.value(value).is_ok())
             .and_then(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()));
-        let has_reference = input.context.reference.is_some();
-        let classified = business::classify(&input.text);
-        let can_inherit_intent =
-            prior.is_some_and(|plan| plan.intent.is_some()) && business::is_followup(&input.text);
-        let needs_inference = !input.text.trim().is_empty()
-            && (has_reference || classified.is_none() && !can_inherit_intent)
-            && !business::inventory_topic(&input.text)
-            && !business::continues_inventory_metric(&input.text, prior)
-            && reply_anchor.is_none()
-            && !input.context.clears_scope()
-            && input.context.inventory_grouping.is_none()
-            && resume_from.is_none();
-        let inferred = if needs_inference && self.models.configured(run.org_id) {
-            match self.models.infer(&self.db, run, &history).await? {
-                Some(IntentDecision::Business(intent)) => Some(intent),
-                Some(IntentDecision::Assistant(AssistantIntent::AssistantIdentity)) => {
-                    return Ok((Plan::assistant_identity(), revision));
-                }
-                None if has_reference => return Ok((Plan::unclear_reference_question(), revision)),
-                None => None,
-            }
-        } else if needs_inference && has_reference && classified.is_none() {
-            return Ok((Plan::unclear_reference_question(), revision));
-        } else {
-            None
+        let inferred = match decision {
+            Some(IntentDecision::Business(intent)) => Some(intent),
+            _ => None,
         };
+        if !interpreting
+            && !continue_confirmed
+            && reply_anchor.is_none()
+            && reply_to.is_none()
+            && input.context.reference.is_some()
+            && business::classify(&input.text).is_none()
+        {
+            return Ok((Plan::unclear_reference_question(), revision));
+        }
         let calendar = if let Some(origin) = reply_anchor {
             calendar(
                 origin.received_at,
@@ -1094,7 +1162,15 @@ impl Worker {
                 run.previous_accounting_period.as_ref(),
             )?
         };
-        let mut plan = business::plan(&input, prior, inferred, calendar, warehouse);
+        let prior = prior.filter(|_| continue_confirmed || reply_anchor.is_some());
+        let mut plan = business::plan_query(
+            &input,
+            prior,
+            inferred,
+            calendar,
+            warehouse,
+            continue_confirmed,
+        );
         if run.contract_version >= db::OUTSTANDING_ITEMS_CONTRACT {
             plan.filter_outstanding(&input.text, prior);
         }

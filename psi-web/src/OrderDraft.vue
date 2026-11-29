@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { ScopedRead } from './api'
-import type { Product, ProductUnit, PurchaseInput, Warehouse } from './receiving'
+import type { Product, ProductUnit, OrderInput, Warehouse } from './receiving'
 import type { Item } from './types'
 import { computed, onUnmounted, ref, shallowRef } from 'vue'
 import { message } from './api'
@@ -21,9 +21,12 @@ interface DraftLine {
   error: string
 }
 
-const props = defineProps<{ read: ScopedRead, warehouses: Warehouse[], locked: boolean }>()
-const emit = defineEmits<{ save: [body: PurchaseInput], close: [] }>()
-const supplier = shallowRef<Item>()
+const props = defineProps<{ read: ScopedRead, warehouses: Warehouse[], locked: boolean, kind: 'purchase' | 'sales' }>()
+const emit = defineEmits<{ save: [body: OrderInput], close: [] }>()
+const sales = computed(() => props.kind === 'sales')
+const partnerLabel = computed(() => sales.value ? '客户' : '供应商')
+const orderLabel = computed(() => sales.value ? '销售' : '采购')
+const partner = shallowRef<Item>()
 const businessDate = ref(localDay(props.warehouses[0]?.timezone || 'Asia/Shanghai'))
 const dueOn = ref(businessDate.value)
 const error = ref('')
@@ -88,7 +91,7 @@ async function chooseProduct(row: DraftLine, selection: Item | undefined): Promi
     }
     row.product = product
     row.unit = units(row).find(unit => unit.unit_code === product.base_unit)?.unit_code || units(row)[0]?.unit_code || ''
-    if (!row.unit) row.error = '商品缺少可用采购单位。'
+    if (!row.unit) row.error = '商品缺少可用订购单位。'
   }
   catch (cause) {
     if (!request.signal.aborted) row.error = message(cause)
@@ -106,16 +109,16 @@ function remove(index: number): void {
 
 function submit(): void {
   error.value = ''
-  if (!supplier.value || !businessDate.value || !dueOn.value) {
-    error.value = '请选择供应商并填写业务日期和交货日。'
+  if (!partner.value || !businessDate.value || !dueOn.value) {
+    error.value = `请选择${partnerLabel.value}并填写业务日期和交货日。`
     return
   }
   if (dueOn.value < businessDate.value) {
     error.value = '交货日不得早于业务日期。'
     return
   }
-  const payload: PurchaseInput = {
-    partner_id: supplier.value.id,
+  const payload: OrderInput = {
+    partner_id: partner.value.id,
     business_date: businessDate.value,
     due_on: dueOn.value,
     lines: [],
@@ -124,7 +127,7 @@ function submit(): void {
     const fail = (text: string): void => { error.value = `第 ${index + 1} 行 · ${text}` }
     const unit = unitOf(row)
     if (!row.product || !unit || !props.warehouses.some(warehouse => warehouse.id === row.warehouse && warehouse.enabled)) {
-      fail('请选择可用商品、单位和收货仓库。')
+      fail('请选择可用商品、单位和仓库。')
       return
     }
     const count = row.count.trim()
@@ -158,20 +161,16 @@ onUnmounted(() => { for (const request of lookups.values()) request.abort() })
 
 <template>
   <form class="operation-panel" @submit.prevent="submit">
-    <div class="title-row">
-      <h2>新建采购单</h2>
-      <button type="button" :disabled="locked" @click="emit('close')">取消新建</button>
-    </div>
     <fieldset :disabled="locked" class="receipt-fields">
       <div class="form-grid">
         <div class="form-span">
-          <CatalogueSelect v-model="supplier" label="供应商" resource="partners" :read="read" :locked="locked" />
+          <CatalogueSelect v-model="partner" :label="partnerLabel" resource="partners" :partner-kind="sales ? 'customer' : 'supplier'" :read="read" :locked="locked" />
         </div>
         <label class="form-label">业务日期<input v-model="businessDate" type="date" required></label>
         <label class="form-label">交货日<input v-model="dueOn" type="date" :min="businessDate" required></label>
       </div>
       <fieldset v-for="(row, index) in lines" :key="row.key" class="purchase-line">
-        <legend>采购行 {{ index + 1 }}</legend>
+        <legend>{{ orderLabel }}行 {{ index + 1 }}</legend>
         <div class="form-grid">
           <div class="form-span">
             <CatalogueSelect :model-value="row.selection" label="商品" resource="skus" :read="read" :locked="locked"
@@ -181,7 +180,7 @@ onUnmounted(() => { for (const request of lookups.values()) request.abort() })
             {{ row.loading ? '正在读取商品单位…' : row.error }}
             <button v-if="row.error && row.selection" type="button" @click="chooseProduct(row, row.selection)">重新读取</button>
           </p>
-          <label class="form-label">收货仓库
+          <label class="form-label">{{ sales ? '发货仓库' : '收货仓库' }}
             <select v-model="row.warehouse" required>
               <option value="">请选择仓库</option>
               <option v-for="warehouse in warehouses" :key="warehouse.id" :value="warehouse.id">{{ warehouse.name }} · {{ warehouse.code }}</option>
@@ -213,8 +212,9 @@ onUnmounted(() => { for (const request of lookups.values()) request.abort() })
       <p v-if="error" role="alert" class="notice notice-danger">{{ error }}</p>
       <div class="operation-actions purchase-actions">
         <span v-if="total !== undefined">预计价款 <strong>{{ yuan(total) }}</strong></span>
-        <button type="button" @click="lines.push(makeLine())">添加采购行</button>
-        <button type="submit" class="primary">保存采购草稿</button>
+        <button type="button" @click="lines.push(makeLine())">添加{{ orderLabel }}行</button>
+        <button type="button" @click="emit('close')">取消新建</button>
+        <button type="submit" class="primary">保存{{ orderLabel }}草稿</button>
       </div>
     </fieldset>
   </form>

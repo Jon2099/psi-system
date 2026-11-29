@@ -108,6 +108,7 @@ pub(super) struct TraceFilter {
 pub(super) enum TraceKind {
     Lot,
     Serial,
+    Recall,
 }
 pub(super) async fn trace(
     Extension(kind): Extension<TraceKind>,
@@ -144,16 +145,17 @@ pub(super) async fn read_trace(
     warehouses: Option<Vec<Uuid>>,
     page: super::Page,
 ) -> Result<Json<Value>, Error> {
-    let mode = match kind {
-        TraceKind::Lot => "lot",
-        TraceKind::Serial => "serial",
+    let (mode, operation) = match kind {
+        TraceKind::Lot => ("lot", "lot.trace"),
+        TraceKind::Serial => ("serial", "serial.trace"),
+        TraceKind::Recall => ("lot", "lot.recall"),
     };
     let warehouse_filter = match warehouses.as_deref() {
         None => Value::Null,
         Some([single]) => serde_json::json!(single),
         Some(list) => serde_json::json!(list),
     };
-    let binding = serde_json::json!([format!("{mode}.trace"), id, warehouse_filter]).to_string();
+    let binding = serde_json::json!([operation, id, warehouse_filter]).to_string();
     let (limit, after, scope) =
         super::page_start_at::<(Uuid, String)>(app, user, &binding, Some(org), page)?;
     let (mut tx, member) = super::catalog_reader(app, user, org, false).await?;
@@ -167,20 +169,54 @@ pub(super) async fn read_trace(
         .await?
         .ok_or(Error::Hidden)?;
     let (after_id, after_kind) = after.unzip();
-    let rows = sqlx::query_as::<_, TraceRow>(ROWS_SQL)
+    let rows = if matches!(kind, TraceKind::Recall) {
+        // The lot and warehouse scope are verified above in the same read transaction.
+        sqlx::query_as::<_, TraceRow>(
+            "select c.id,'recall'::text as kind,
+             jsonb_build_object('case_no',c.case_no,'status',c.status,'released_at',r.released_at,
+                 'reason',left(c.reason,2000),'reason_truncated',char_length(c.reason)>2000) as detail
+             from recall_lot r join recall_case c on (c.org_id,c.id)=(r.org_id,r.case_id)
+             where r.org_id=$1 and r.lot_id=$2 and c.status in ('active','closed')
+                 and ($3::uuid is null or ((c.status='active' and r.released_at is null),c.id)<($4,$3))
+             order by (c.status='active' and r.released_at is null) desc,c.id desc limit $5",
+        )
         .bind(org)
-        .bind(member)
         .bind(id)
-        .bind(&warehouses)
         .bind(after_id)
-        .bind(after_kind)
+        .bind(after_kind.as_deref() == Some("active"))
         .bind(limit + 1)
-        .bind(true)
-        .bind(true)
         .fetch_all(&mut *tx)
-        .await?;
+        .await?
+    } else {
+        sqlx::query_as::<_, TraceRow>(ROWS_SQL)
+            .bind(org)
+            .bind(member)
+            .bind(id)
+            .bind(&warehouses)
+            .bind(after_id)
+            .bind(after_kind)
+            .bind(limit + 1)
+            .bind(true)
+            .bind(true)
+            .fetch_all(&mut *tx)
+            .await?
+    };
     tx.commit().await?;
-    let mut page = super::page_response(app, rows, limit, scope, |r| (r.id, r.kind.clone()));
+    let mut page = super::page_response(app, rows, limit, scope, |r| {
+        let order_key = if matches!(kind, TraceKind::Recall) {
+            if r.detail["status"] == "active" && r.detail["released_at"].is_null() {
+                "active".into()
+            } else {
+                "history".into()
+            }
+        } else {
+            r.kind.clone()
+        };
+        (r.id, order_key)
+    });
     page[mode] = lot;
+    if matches!(kind, TraceKind::Recall) {
+        page["trace_kind"] = json!("recall");
+    }
     Ok(page)
 }

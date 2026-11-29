@@ -15,7 +15,12 @@ use axum::{
 };
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::Semaphore;
 use tonic::transport::Endpoint;
 use uuid::Uuid;
@@ -37,7 +42,86 @@ pub struct WorkerTools {
     pub delegation: DelegationClient,
 }
 
+#[derive(Default)]
+pub struct AvailableTools {
+    pub tools: Vec<Tool>,
+    pub inventory_cost: Option<bool>,
+    pub incomplete: bool,
+}
+
 impl WorkerTools {
+    pub async fn available_tools(
+        &self,
+        credential: &Credential,
+        op: &AdmissionOperation,
+    ) -> Result<AvailableTools, Error> {
+        let scopes: Vec<_> = Tool::ALL
+            .into_iter()
+            .filter_map(|tool| tool.delegated_scopes(&credential.scopes))
+            .flatten()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if scopes.is_empty() {
+            return Ok(AvailableTools::default());
+        }
+        let ticket = self.ticket(credential, op, &scopes).await?;
+        let reply = mcp_request(
+            &self.client,
+            &self.gateway,
+            ticket.bearer(),
+            credential.org,
+            list_request(),
+            async { Ok(()) },
+        )
+        .await?;
+        let incomplete = reply["_meta"]["permissionsIncomplete"]
+            .as_bool()
+            .ok_or(Error::Unavailable)?;
+        let items = reply["tools"].as_array().ok_or(Error::Unavailable)?;
+        let tools: Vec<_> = items
+            .iter()
+            .filter_map(|item| Tool::by_name(item["name"].as_str()?))
+            .filter(|tool| tool.delegated_scopes(&credential.scopes).is_some())
+            .collect();
+        let inventory_cost = tools
+            .contains(&Tool::InventoryPeriodSummary)
+            .then(|| {
+                items
+                    .iter()
+                    .find(|item| item["name"] == Tool::InventoryPeriodSummary.name())
+                    .and_then(|item| item["_meta"]["inventoryCostVisible"].as_bool())
+            })
+            .flatten();
+        Ok(AvailableTools {
+            tools,
+            inventory_cost,
+            incomplete,
+        })
+    }
+
+    async fn ticket(
+        &self,
+        credential: &Credential,
+        op: &AdmissionOperation,
+        scopes: &[String],
+    ) -> Result<Arc<account_delegation_client::Ticket>, Error> {
+        let grant = credential.context();
+        match &credential.receipt {
+            Some(receipt) => {
+                self.delegation
+                    .verified_ticket(grant, &credential.token, scopes, receipt, op)
+                    .await
+            }
+            None => {
+                self.delegation
+                    .ticket(grant, &credential.token, "agent-mcp", scopes)
+                    .await
+            }
+        }
+        .map_err(exchange_error)
+    }
+
     pub async fn call(
         &self,
         credential: &Credential,
@@ -83,20 +167,7 @@ impl WorkerTools {
         // A failed handshake may renew the ticket before a tool request has been sent.
         let mut sent = false;
         for attempt in 0..2 {
-            let grant = credential.context();
-            let ticket = match &credential.receipt {
-                Some(receipt) => {
-                    self.delegation
-                        .verified_ticket(grant, &credential.token, &scopes, receipt, op)
-                        .await
-                }
-                None => {
-                    self.delegation
-                        .ticket(grant, &credential.token, "agent-mcp", &scopes)
-                        .await
-                }
-            }
-            .map_err(exchange_error)?;
+            let ticket = self.ticket(credential, op, &scopes).await?;
             let result = mcp(
                 &self.client,
                 gateway,
@@ -280,17 +351,7 @@ async fn handle(
                 "serverInfo":{"name":"psi-agent-gateway","version":env!("CARGO_PKG_VERSION")}}),
             )
         }
-        Some("tools/list") => {
-            let items: Vec<_> = Tool::ALL
-                .iter()
-                .filter(|t| {
-                    state.sources.contains_key(t.source())
-                        && t.delegated_scopes(&user.scopes).is_some()
-                })
-                .map(|t| t.schema())
-                .collect();
-            Ok(json!({"tools":items}))
-        }
+        Some("tools/list") => state.available_tools(&user).await,
         Some("tools/call") => {
             let tool = request["params"]["name"]
                 .as_str()
@@ -316,6 +377,79 @@ async fn handle(
 }
 
 impl Gateway {
+    async fn available_tools(&self, user: &Principal) -> Result<Value, Error> {
+        let grant = account_delegation_client::GrantContext {
+            grant_id: user.grant,
+            subject: user.subject,
+            org_id: user.org,
+        };
+        let results =
+            futures_util::future::join_all(self.sources.iter().map(|(&name, source)| async move {
+                let allowed: Vec<_> = Tool::ALL
+                    .into_iter()
+                    .filter(|tool| {
+                        tool.source() == name && tool.delegated_scopes(&user.scopes).is_some()
+                    })
+                    .collect();
+                let Some(first) = allowed.first() else {
+                    return Ok(Vec::new());
+                };
+                let scopes: Vec<_> = allowed
+                    .iter()
+                    .filter_map(|tool| tool.delegated_scopes(&user.scopes))
+                    .flatten()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let _permit = source
+                    .membership_slots
+                    .try_acquire()
+                    .map_err(|_| Error::Unavailable)?;
+                let ticket = self
+                    .delegation
+                    .ticket(grant, &user.token, first.audience(), &scopes)
+                    .await
+                    .map_err(exchange_error)?;
+                let reply = mcp_request(
+                    &self.client,
+                    &source.url,
+                    ticket.bearer(),
+                    user.org,
+                    list_request(),
+                    async { Ok(()) },
+                )
+                .await?;
+                let items = reply["tools"].as_array().ok_or(Error::Unavailable)?;
+                if !reply["nextCursor"].is_null() {
+                    return Err(Error::Unavailable);
+                }
+                Ok(allowed
+                    .into_iter()
+                    .filter_map(|tool| {
+                        let item = items.iter().find(|item| item["name"] == tool.name())?;
+                        let mut schema = tool.schema();
+                        if tool == Tool::InventoryPeriodSummary
+                            && let Some(visible) = item["_meta"]["inventoryCostVisible"].as_bool()
+                        {
+                            schema["_meta"] = json!({"inventoryCostVisible":visible});
+                        }
+                        Some(schema)
+                    })
+                    .collect())
+            }))
+            .await;
+        let mut items = Vec::new();
+        let mut incomplete = false;
+        for result in results {
+            match result {
+                Ok(available) => items.extend(available),
+                Err(Error::Forbidden | Error::Hidden) => {}
+                Err(_) => incomplete = true,
+            }
+        }
+        Ok(json!({"tools":items, "_meta":{"permissionsIncomplete":incomplete}}))
+    }
+
     async fn forward(
         &self,
         user: Principal,
@@ -384,6 +518,39 @@ async fn mcp(
     args: &Value,
     authorize_send: impl Future<Output = Result<(), Error>> + Send,
 ) -> Result<Value, Error> {
+    let reply = mcp_request(
+        client,
+        url,
+        token,
+        org,
+        json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":tool.name(),"arguments":args},
+        }),
+        authorize_send,
+    )
+    .await?;
+    if reply["isError"] == true {
+        return Err(Error::Unavailable);
+    }
+    reply["structuredContent"]
+        .is_object()
+        .then(|| reply["structuredContent"].clone())
+        .ok_or(Error::Unavailable)
+}
+
+fn list_request() -> Value {
+    json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})
+}
+
+async fn mcp_request(
+    client: &Client,
+    url: &Url,
+    token: &str,
+    org: Uuid,
+    message: Value,
+    authorize_send: impl Future<Output = Result<(), Error>> + Send,
+) -> Result<Value, Error> {
     let base = || {
         client
             .post(url.clone())
@@ -419,8 +586,7 @@ async fn mcp(
     check_status(initialized.status())?;
     let result = async {
         let request = next()
-            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-                "params":{"name":tool.name(),"arguments":args}}))
+            .json(&message)
             .build()
             .map_err(|_| Error::Unavailable)?;
         authorize_send.await?;
@@ -428,14 +594,7 @@ async fn mcp(
             .execute(request)
             .await
             .map_err(|_| Error::Unavailable)?;
-        let reply = response_json(response, 2).await?;
-        if reply["isError"] == true {
-            return Err(Error::Unavailable);
-        }
-        reply["structuredContent"]
-            .is_object()
-            .then(|| reply["structuredContent"].clone())
-            .ok_or(Error::Unavailable)
+        response_json(response, 2).await
     }
     .await;
     if let Some(session) = session {

@@ -116,7 +116,7 @@ impl Tool {
                 "lot_trace",
                 "psi.lot.read",
                 &["lot_id"],
-                &["warehouse_ids", "limit", "cursor"],
+                &["warehouse_ids", "limit", "cursor", "recall_only"],
             ),
             Self::OrderFulfillment => (
                 "order_fulfillment",
@@ -276,7 +276,7 @@ impl Tool {
             (field.into(), match field {
                 "warehouse_ids" | "sku_ids" => json!({"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","format":"uuid"}}),
                 "limit" => json!({"type":"integer","minimum":1,"maximum":200}),
-                "include_target_ref" | "include_refund_balance" | "include_sales_documents" | "outstanding" => json!({"type":"boolean"}),
+                "include_target_ref" | "include_refund_balance" | "include_sales_documents" | "recall_only" | "outstanding" => json!({"type":"boolean"}),
                 "row_kind" => json!({"type":"string","enum":["net_loss"]}),
                 "group_by" => json!({"type":"string","enum":["warehouse"]}),
                 "doc_no" => json!({"type":"string","minLength":1,"maxLength":100}),
@@ -301,6 +301,7 @@ impl Tool {
                         "include_target_ref"
                         | "include_refund_balance"
                         | "include_sales_documents"
+                        | "recall_only"
                         | "outstanding" => value.is_boolean(),
                         "start" | "end" | "as_of" => timestamp(value).is_some(),
                         "timezone" => value.as_str().is_some_and(|s| s.parse::<Tz>().is_ok()),
@@ -558,6 +559,7 @@ pub enum Intent {
     Loss,
     InventoryAndLoss,
     Lot,
+    RecallReason,
     Purchase,
     Sales,
     Payables,
@@ -734,17 +736,81 @@ impl Plan {
     }
 
     pub(crate) fn assistant_identity() -> Self {
-        let mut plan = Self::empty(None, Filters::default());
-        plan.clarification(
+        Self::query_guidance(
             "我是经营助手，能帮助您查询库存、采购与销售履约、财务往来和账号状态，并查看您有权限访问的数据依据。",
-        );
-        plan
+        )
     }
 
     pub(crate) fn unclear_reference_question() -> Self {
+        Self::query_guidance("请说明要核对这份单据的哪项业务信息，例如收货数量或付款状态。")
+    }
+
+    pub(crate) fn query_guidance(text: &str) -> Self {
         let mut plan = Self::empty(None, Filters::default());
-        plan.clarification("请说明要核对这份单据的哪项业务信息，例如收货数量或付款状态。");
+        plan.clarification(text);
         plan
+    }
+
+    pub(crate) fn available_queries(
+        tools: &[Tool],
+        inventory_cost: Option<bool>,
+        incomplete: bool,
+    ) -> Self {
+        let mut labels = Vec::new();
+        for (tool, label) in [
+            (Tool::InventoryPeriodSummary, "库存与报损数量（可见仓库）"),
+            (Tool::LotTrace, "批次追溯"),
+            (Tool::OrderFulfillment, "订单履约（按原单权限）"),
+            (Tool::FinanceOpenItems, "应收与应付往来"),
+            (Tool::FinanceAllocationTrace, "核销记录"),
+            (Tool::FinanceInstructionStatus, "资金指令状态"),
+            (Tool::FinanceDifferences, "财务对账差异"),
+            (Tool::PsiMemberScope, "进销存成员权限"),
+            (Tool::FinanceMemberScope, "财务成员权限"),
+            (Tool::AccountSelfStatus, "本人账号状态"),
+            (Tool::PaymentOperationStatus, "渠道执行状态"),
+            (Tool::PaymentRefundSummary, "渠道退款进度"),
+            (Tool::PaymentStatementDifferences, "渠道账单差异"),
+        ] {
+            if tools.contains(&tool) {
+                labels.push(label);
+            }
+        }
+        let mut text = if labels.is_empty() {
+            "本次未核对到可用的经营查询。".into()
+        } else {
+            format!("按本轮核对的账号权限，您可以查询{}。", labels.join("、"))
+        };
+        if let Some(visible) =
+            inventory_cost.filter(|_| tools.contains(&Tool::InventoryPeriodSummary))
+        {
+            text.push_str(if visible {
+                "库存成本和报损金额可见。"
+            } else {
+                "库存成本和报损金额当前不可见。"
+            });
+        }
+        if incomplete {
+            text.push_str("部分业务服务暂时无法核对，以上仅列出已确认的范围。");
+        }
+        Self::query_guidance(&text)
+    }
+
+    pub(crate) fn result_dimensions(prior: Option<Intent>) -> Self {
+        let text = match prior {
+            Some(intent) if intent.inventory() => {
+                "这份库存或报损结果可以按仓库拆开、筛选商品，或对比统计期。您想按哪种方式继续？"
+            }
+            Some(Intent::Purchase | Intent::Sales) => {
+                "这份订单结果可以继续核对已履约、待履约和退回数量。您想查看哪一项？"
+            }
+            Some(Intent::Payables | Intent::Receivables) => {
+                "这份往来结果可以按往来对象、历史截止时间或未核销状态查看。您想查看哪一项？"
+            }
+            Some(_) => "请指明这份结果中想进一步查看的项目或范围。",
+            None => "请先指定一份结果，例如刚才的库存报告，再问可以怎样查看。",
+        };
+        Self::query_guidance(text)
     }
 
     pub fn history_clarification(filters: Filters, offers: Vec<crate::recall::Offered>) -> Self {
@@ -1852,6 +1918,17 @@ pub fn plan(
     calendar: Calendar,
     default_warehouse: Option<Uuid>,
 ) -> Plan {
+    plan_query(input, prior, inferred, calendar, default_warehouse, false)
+}
+
+pub(crate) fn plan_query(
+    input: &Input,
+    prior: Option<&Plan>,
+    inferred: Option<Intent>,
+    calendar: Calendar,
+    default_warehouse: Option<Uuid>,
+    continue_confirmed: bool,
+) -> Plan {
     let Calendar {
         received_at,
         timezone,
@@ -1896,14 +1973,16 @@ pub fn plan(
     } else {
         classify(input_text)
     };
-    let new_topic = classified.is_none()
+    let new_topic = !continue_confirmed
+        && classified.is_none()
         && input.context.reference.is_none()
         && input.resume_from_run_id.is_none()
         && inventory_topic(input_text);
     let pending_metric = prior.filter(|_| continues_inventory_metric(input_text, prior));
     let followup = prior.filter(|_| {
         !new_topic
-            && (follows_sales
+            && (continue_confirmed
+                || follows_sales
                 || pending_metric.is_some()
                 || is_followup(input_text)
                 || input.context.reference.is_some()
@@ -1911,7 +1990,9 @@ pub fn plan(
                 || input.context.inventory_grouping.is_some()
                 || input.resume_from_run_id.is_some())
     });
-    let inferred = inferred.filter(|_| !new_topic && pending_metric.is_none());
+    let inferred = inferred.filter(|_| {
+        !new_topic && pending_metric.is_none() && !purchase_and_own_account(input_text)
+    });
     let previous_intent = followup.and_then(|previous| previous.intent);
     let intent = inferred.or(classified).or(previous_intent).or_else(|| {
         input
@@ -2158,7 +2239,8 @@ pub fn plan(
                     Source::Default
                 },
             );
-        } else if input_text == "按已选范围继续"
+        } else if continue_confirmed
+            || input_text == "按已选范围继续"
             || input.resume_from_run_id.is_some()
             || input.context.clears_scope()
         {
@@ -2208,13 +2290,19 @@ pub fn plan(
             .or(raw_id)
     };
     match intent {
-        Lot => match reference(ReferenceKind::Lot) {
+        Lot | RecallReason => match reference(ReferenceKind::Lot) {
             Some(id) => {
                 let mut args = json!({"lot_id":id,"limit":25});
+                if intent == RecallReason {
+                    args["recall_only"] = json!(true);
+                }
                 if !plan.filters.warehouse_ids.is_empty() {
                     args["warehouse_ids"] = json!(plan.filters.warehouse_ids);
                 }
                 plan.call(Tool::LotTrace, args);
+            }
+            None if intent == RecallReason => {
+                plan.clarification("请选择要核对召回原因的批次，或从库存批次打开经营对话。")
             }
             None => plan.clarification("请选择要追溯的批次，或提供批次 ID。"),
         },
@@ -3707,26 +3795,43 @@ pub fn check_result(
                 return Err(Error::Unavailable);
             }
             let list = payload["items"].as_array().ok_or(Error::Unavailable)?;
-            for row in list {
-                add("追溯记录 · 类型".into(), &row["kind"], None, false);
-                add("追溯记录 · 来源编号".into(), &row["doc_no"], None, false);
-                add(
-                    "追溯记录 · 数量变化".into(),
-                    &row["delta_qty"],
-                    row["base_unit"].as_str(),
-                    false,
-                );
-            }
-            if list.is_empty() && complete_last_page {
-                let label = if call.args["cursor"].is_string() {
-                    "本页可见追溯记录"
-                } else {
-                    "可见追溯记录"
-                };
-                add(label.into(), &json!("未找到"), None, false);
-            }
-            if !payload["next_cursor"].is_null() {
-                missing.push("仅展示首批追溯记录。".into());
+            if call.args["recall_only"] == true {
+                if payload["trace_kind"] != "recall" {
+                    return Err(Error::Unavailable);
+                }
+                facts = recall_reason_facts(list, id, &mut missing)?;
+                if !payload["next_cursor"].is_null() {
+                    missing.push("仅展示首批召回记录。".into());
+                }
+            } else {
+                let unit = data["lot"]["base_unit"].as_str();
+                for row in list {
+                    add(
+                        "追溯记录 · 类型".into(),
+                        &json!(trace_record_label(row)),
+                        None,
+                        false,
+                    );
+                    let reference = row
+                        .get("doc_no")
+                        .or_else(|| row.get("case_no"))
+                        .unwrap_or(&Value::Null);
+                    add("追溯记录 · 来源编号".into(), reference, None, false);
+                    if let Ok(quantity) = inventory_quantity(&row["delta_qty"]) {
+                        add("追溯记录 · 数量变化".into(), &quantity, unit, false);
+                    }
+                }
+                if list.is_empty() && complete_last_page {
+                    let label = if call.args["cursor"].is_string() {
+                        "本页可见追溯记录"
+                    } else {
+                        "可见追溯记录"
+                    };
+                    add(label.into(), &json!("未找到"), None, false);
+                }
+                if !payload["next_cursor"].is_null() {
+                    missing.push("仅展示首批追溯记录。".into());
+                }
             }
         }
         Tool::PaymentOperationStatus => {
@@ -4014,6 +4119,77 @@ fn local_status(value: &Value) -> Value {
         Some(_) => "待核对",
         None => return Value::Null,
     })
+}
+
+fn trace_record_label(row: &Value) -> &'static str {
+    match row["kind"].as_str() {
+        Some("balance") => "库存余额",
+        Some("movement") => match row["doc_kind"].as_str() {
+            Some("opening") => "期初入库",
+            Some("receipt") => "采购收货",
+            Some("shipment") => "销售出库",
+            Some("sales_return") => "销售退货",
+            Some("purchase_return") => "采购退供",
+            Some("loss") => "报损",
+            Some("other_issue") => "其他出库",
+            Some("quality_change") => "质态变更",
+            Some("transfer_dispatch") => "调拨发出",
+            Some("transfer_receive") => "调拨签收",
+            Some("transfer_back") => "调拨退回",
+            Some("count_adjust") => "盘点调整",
+            Some("reversal") => "冲销",
+            _ => "库存流水",
+        },
+        Some("reservation") => "订单预留",
+        Some("shipment") => "销售发货",
+        Some("disposition") => "召回处置",
+        Some("in_transit") => "调拨在途",
+        Some("transit_loss") => "在途报损",
+        Some("recall") => "批次召回",
+        Some("notice") => "通知记录",
+        _ => "其他追溯记录",
+    }
+}
+
+fn recall_reason_facts(
+    rows: &[Value],
+    evidence_id: Uuid,
+    missing: &mut Vec<String>,
+) -> Result<Vec<Fact>, Error> {
+    if rows.is_empty() {
+        missing.push("当前可见范围内没有召回单，无法核实召回原因。".into());
+    }
+    let mut facts = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row["kind"] != "recall" {
+            return Err(Error::Unavailable);
+        }
+        let case_no = scalar(&row["case_no"]).ok_or(Error::Unavailable)?;
+        let status = match row["status"].as_str() {
+            Some("active" | "closed") if row["released_at"].is_string() => "已解禁",
+            Some("active") => "召回生效",
+            Some("closed") => "已结案，待解禁",
+            _ => return Err(Error::Unavailable),
+        };
+        let reason = row["reason"].as_str().ok_or(Error::Unavailable)?;
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        if reason.is_empty() {
+            missing.push(format!("召回单 {case_no} 未登记原因。"));
+            continue;
+        }
+        if row["reason_truncated"] == true {
+            missing.push(format!("召回单 {case_no} 的原因仅显示前 2000 字。"));
+        }
+        facts.push(Fact {
+            label: format!("召回原因 · {case_no}（{status}）"),
+            value: reason,
+            unit: None,
+            evidence_id,
+            cost: false,
+            dependencies: vec![],
+        });
+    }
+    Ok(facts)
 }
 
 fn amount(value: &Value) -> Value {
@@ -4358,6 +4534,64 @@ mod tests {
     }
 
     #[test]
+    fn model_recall_intent_reads_the_recorded_reason_instead_of_trace_rows() {
+        let lot = Uuid::new_v4();
+        let warehouse = Uuid::new_v4();
+        let input = Input {
+            text: "这批货当初因何被通知追回？".into(),
+            timezone: None,
+            context: Filters {
+                reference: Some(Reference {
+                    kind: ReferenceKind::Lot,
+                    id: lot,
+                }),
+                warehouse_ids: vec![warehouse],
+                ..Filters::default()
+            },
+            reply_to_run_id: None,
+            resume_from_run_id: None,
+            start_new_task: false,
+        };
+        let plan = plan(
+            &input,
+            None,
+            Some(Intent::RecallReason),
+            Calendar {
+                received_at: "2026-11-22T15:59:00Z".parse().unwrap(),
+                timezone: chrono_tz::Asia::Shanghai,
+                week: Weekday::Mon,
+                turn: 1,
+                revision: 1,
+                previous_accounting_period: None,
+            },
+            None,
+        );
+        let call = &plan.calls[0];
+        assert_eq!(call.tool, Tool::LotTrace);
+        assert_eq!(
+            call.args,
+            json!({"lot_id":lot,"limit":25,"warehouse_ids":[warehouse],"recall_only":true})
+        );
+        let mut data = json!({
+            "source":"psi-server","coverage":"complete","read_at":"2026-11-22T15:59:00Z",
+            "lot":{"lot_id":lot,"base_unit":"件"},"warehouse_ids":[warehouse],"trace_kind":"recall",
+            "items":[{"kind":"recall","case_no":"QA-RC","status":"active","reason":"抽查发现标签有误"}]
+        });
+        let org = Uuid::new_v4();
+        let (evidence, facts, gaps) = check_result(call, &data, None, org, plan.intent).unwrap();
+        let answer = Answer::render(facts, &[evidence], gaps);
+        assert_eq!(
+            answer.text,
+            "召回原因 · QA-RC（召回生效）：抽查发现标签有误"
+        );
+        data["items"] = json!([]);
+        let (_, facts, gaps) = check_result(call, &data, None, org, plan.intent).unwrap();
+        assert!(facts.is_empty() && gaps[0].contains("无法核实召回原因"));
+        data["trace_kind"] = Value::Null;
+        assert!(check_result(call, &data, None, org, plan.intent).is_err());
+    }
+
+    #[test]
     fn model_info_and_unrecognized_reference_do_not_plan_business_reads() {
         let identity = Plan::assistant_identity();
         assert!(
@@ -4371,6 +4605,32 @@ mod tests {
             assert!(plan.intent.is_none());
             assert!(plan.calls.is_empty());
             assert!(plan.filters.reference.is_none());
+        }
+    }
+
+    #[test]
+    fn query_guidance_reports_only_verified_permissions_and_does_not_run_queries() {
+        let scope = Plan::available_queries(
+            &[Tool::InventoryPeriodSummary, Tool::AccountSelfStatus],
+            Some(false),
+            true,
+        );
+        let text = scope.clarification.as_deref().unwrap();
+        assert!(text.contains("库存与报损数量") && text.contains("本人账号状态"));
+        assert!(text.contains("库存成本和报损金额当前不可见") && text.contains("部分业务服务"));
+        assert!(!text.contains("应收") && !text.contains("订单履约"));
+        let dimensions = Plan::result_dimensions(Some(Intent::Inventory));
+        assert!(
+            dimensions
+                .clarification
+                .as_deref()
+                .unwrap()
+                .contains("按仓库拆开")
+        );
+        for plan in [scope, dimensions] {
+            assert!(plan.calls.is_empty());
+            assert!(!plan.uses_previous);
+            assert!(plan.window.is_none());
         }
     }
 

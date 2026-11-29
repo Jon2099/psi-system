@@ -23,6 +23,12 @@ python3 本地部署/setup.py --ssh pi@192.168.31.56
 
 `--infra-only` 启动共享服务并初始化逻辑数据库。`--migrate-only` 初始化数据库和配置中心后运行 Flyway。完整部署等待迁移成功和账号 API 就绪。配置中心已有的账号参数会被沿用。需要从其他开发机连接回环端口时，可通过 SSH 转发。
 
+## Caddy 网关
+
+Caddy 是用 Go 编写的开源 Web 服务器，也可作为反向代理。它能自动签发和续期 HTTPS 证书，通常用 `Caddyfile` 配置站点和转发规则。[Caddy 官方文档](https://caddyserver.com/docs/) · [自动 HTTPS](https://caddyserver.com/docs/automatic-https)
+
+本地 Compose 的 HTTPS 入口运行 `caddy:2-alpine`。Caddy 通过 `tls internal` 使用自己的本地 CA 签发开发证书。基础配置将请求转发给账号 API。启用经营对话后，网关切换到 Agent 配置，由 `handle` 匹配路径，再用 `reverse_proxy` 转发到账号、进销存、财务或 Agent，其他请求交给 Web 工作台。[Compose 配置](account.compose.yaml) · [Caddyfile](gateway/Caddyfile) · [AgentCaddyfile](gateway/AgentCaddyfile)
+
 脚本会导出 Caddy 开发 CA 到 `本地部署/.local/gateway-ca.crt`。通过 SSH 部署时也会把这张公开证书取回当前工作区。
 
 ```bash

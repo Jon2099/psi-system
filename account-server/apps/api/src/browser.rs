@@ -7,7 +7,7 @@ use crate::{
 use account_identity::{digest, is_token, login_name, random_token, sha256};
 use account_storage::{Audit, Session, cookie_session, lock_session, now, revoke_sessions};
 use axum::{
-    Form,
+    Form, Json,
     extract::{Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
@@ -55,6 +55,8 @@ struct Authorization {
     #[serde(default)]
     org_id: Option<Uuid>,
     #[serde(default)]
+    force_consent: bool,
+    #[serde(default)]
     delegation: Vec<crate::delegation::Edge>,
 }
 
@@ -92,6 +94,13 @@ struct Logout {
 pub struct LogoutForm {
     interaction: String,
     csrf_token: String,
+}
+
+#[derive(Deserialize)]
+pub struct ResumeAuthorization {
+    grant_id: Uuid,
+    #[serde(flatten)]
+    authorization: AuthorizationQuery,
 }
 
 pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -351,6 +360,22 @@ fn callback(
     )
 }
 
+fn authorization_response(
+    app: &App,
+    request: &Authorization,
+    resume: Option<Uuid>,
+    key: &str,
+    value: &str,
+) -> Reply {
+    if resume.is_some() {
+        let mut body = json!({"state": request.state, "iss": app.issuer});
+        body[key] = json!(value);
+        Ok(Json(body).into_response())
+    } else {
+        callback(app, request, key, value, StatusCode::FOUND)
+    }
+}
+
 async fn current(db: &mut PgConnection, headers: &HeaderMap) -> Reply<Option<Session>> {
     if let Some(value) = cookie(headers, SSO) {
         return Ok(cookie_session(db, &sha256(&value)).await?);
@@ -426,7 +451,7 @@ async fn consent_needed(
     request: &Authorization,
     session: &Session,
 ) -> Reply<bool> {
-    if request.org_id.is_some() {
+    if request.org_id.is_some() || request.force_consent {
         return Ok(true);
     }
     if !request
@@ -440,6 +465,33 @@ async fn consent_needed(
         where session_id=$1 and client_id=$2 and audience=$3 and revoked_at is null and scopes @> $4)")
         .bind(session.id).bind(&request.client_id).bind(&request.audience).bind(&request.scopes).fetch_one(db).await?;
     Ok(!approved)
+}
+
+async fn resumable_grant(
+    db: &mut PgConnection,
+    request: &Authorization,
+    session: &Session,
+    grant: Uuid,
+) -> sqlx::Result<bool> {
+    let approved: bool = sqlx::query_scalar(
+        "select exists(select 1 from oauth_grant g
+         left join agent_grant_context c on c.grant_id=g.id
+         where g.id=$1 and g.session_id=$2 and g.client_id=$3 and g.audience=$4
+         and g.revoked_at is null and g.scopes @> $5 and c.org_id is not distinct from $6
+         for share of g)",
+    )
+    .bind(grant)
+    .bind(session.id)
+    .bind(&request.client_id)
+    .bind(&request.audience)
+    .bind(&request.scopes)
+    .bind(request.org_id)
+    .fetch_one(&mut *db)
+    .await?;
+    if !approved || request.org_id.is_none() {
+        return Ok(approved);
+    }
+    crate::delegation::matches_grant(db, grant, &request.delegation).await
 }
 
 async fn consent_page(
@@ -622,6 +674,35 @@ pub async fn authorize(
     headers: HeaderMap,
     Query(query): Query<AuthorizationQuery>,
 ) -> Reply {
+    authorize_request(app, headers, query, None).await
+}
+
+pub async fn resume_authorization(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ResumeAuthorization>,
+) -> Reply {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    let redirect_origin = Url::parse(&form.authorization.redirect_uri)
+        .ok()
+        .map(|url| url.origin().ascii_serialization());
+    if (origin != Some(app.workbench_origin.as_str()) && origin != Some(app.issuer.as_str()))
+        || origin != redirect_origin.as_deref()
+        || form.authorization.prompt.as_deref() != Some("none")
+    {
+        return Err(Failure::api(403, "ORIGIN_MISMATCH"));
+    }
+    authorize_request(app, headers, form.authorization, Some(form.grant_id)).await
+}
+
+async fn authorize_request(
+    app: App,
+    headers: HeaderMap,
+    query: AuthorizationQuery,
+    resume: Option<Uuid>,
+) -> Reply {
     if !client::identifier(&query.client_id)
         || !client::login_uri(&query.redirect_uri)
         || !bounded(&query.state)
@@ -657,9 +738,10 @@ pub async fn authorize(
         challenge: query.code_challenge,
         scopes: vec![],
         org_id: query.org_id,
+        force_consent: query.prompt.as_deref() == Some("consent"),
         delegation: vec![],
     };
-    let error = |error| callback(&app, &request, "error", error, StatusCode::FOUND);
+    let error = |error| authorization_response(&app, &request, resume, "error", error);
     if query.response_type != "code" {
         return error("unsupported_response_type");
     }
@@ -669,7 +751,7 @@ pub async fn authorize(
     if query
         .prompt
         .as_deref()
-        .is_some_and(|p| !matches!(p, "none" | "login"))
+        .is_some_and(|p| !matches!(p, "none" | "login" | "consent"))
     {
         return error("invalid_request");
     }
@@ -694,6 +776,13 @@ pub async fn authorize(
     let Some(audience) = audience else {
         return error("invalid_target");
     };
+    if resume.is_some()
+        && audience != crate::delegation::ROOT
+        && audience != "psi-account-admin"
+        && !login_name_audience(&audience)
+    {
+        return error("invalid_target");
+    }
     if !lock_audience(&mut tx, &request.client_id, &audience).await? {
         return error("invalid_target");
     }
@@ -717,26 +806,16 @@ pub async fn authorize(
     request.scopes = scopes;
     if request.audience == crate::delegation::ROOT {
         if request.org_id.is_none() {
-            return callback(
-                &app,
-                &request,
-                "error",
-                "invalid_request",
-                StatusCode::FOUND,
-            );
+            return authorization_response(&app, &request, resume, "error", "invalid_request");
         }
         request.delegation = match crate::delegation::plan(&mut tx, &request.scopes).await? {
             Some(plan) => plan,
-            None => return callback(&app, &request, "error", "invalid_scope", StatusCode::FOUND),
+            None => {
+                return authorization_response(&app, &request, resume, "error", "invalid_scope");
+            }
         };
     } else if request.org_id.is_some() {
-        return callback(
-            &app,
-            &request,
-            "error",
-            "invalid_request",
-            StatusCode::FOUND,
-        );
+        return authorization_response(&app, &request, resume, "error", "invalid_request");
     }
     let active = current(&mut tx, &headers).await?;
     let clock = now(&mut tx).await?;
@@ -752,26 +831,25 @@ pub async fn authorize(
         && let Some(session) = lock_session(&mut tx, s.id).await?
     {
         if !check_admin(&mut tx, &session, &request.audience).await? {
-            return callback(&app, &request, "error", "access_denied", StatusCode::FOUND);
+            return authorization_response(&app, &request, resume, "error", "access_denied");
         }
-        if consent_needed(&mut tx, &request, &session).await? {
+        let needs_consent = if let Some(grant) = resume {
+            !resumable_grant(&mut tx, &request, &session, grant).await?
+        } else {
+            consent_needed(&mut tx, &request, &session).await?
+        };
+        if needs_consent {
             if silent {
-                return callback(
-                    &app,
-                    &request,
-                    "error",
-                    "consent_required",
-                    StatusCode::FOUND,
-                );
+                return authorization_response(&app, &request, resume, "error", "consent_required");
             }
             consent_page(&app, &mut tx, &headers, &request, &session, &client.name).await?
         } else {
             let code = issue_code(&mut tx, &request, &session).await?;
-            callback(&app, &request, "code", &code, StatusCode::FOUND)?
+            authorization_response(&app, &request, resume, "code", &code)?
         }
     } else {
         if silent {
-            return callback(&app, &request, "error", "login_required", StatusCode::FOUND);
+            return authorization_response(&app, &request, resume, "error", "login_required");
         }
         let binding = FormBinding::fresh(&headers);
         binding

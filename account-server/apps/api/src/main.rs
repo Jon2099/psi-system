@@ -357,12 +357,21 @@ async fn main() -> Result<()> {
     ))?;
     let internal_state = state.clone();
     let delivery_state = state.clone();
+    let resume_cors = CorsLayer::new()
+        .allow_origin(HeaderValue::from_str(&state.workbench_origin)?)
+        .allow_credentials(true)
+        .allow_methods([axum::http::Method::POST])
+        .allow_headers([header::CONTENT_TYPE]);
     let routes = Router::new()
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route("/readyz", get(ready))
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/jwks", get(jwks))
         .route("/oauth/authorize", get(browser::authorize))
+        .route(
+            "/oauth/authorize/resume",
+            post(browser::resume_authorization).layer(resume_cors),
+        )
         .route("/oauth/token", post(token::token))
         .route("/oauth/revoke", post(token::revoke))
         .route(

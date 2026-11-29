@@ -474,7 +474,7 @@ async fn read_handler(
             read::resource(&app, &mut tx, &actor, resource, id, params).await?
         }
         Read::Aging => read::aging(&app, &mut tx, &actor, params).await?,
-        Read::Access => membership::access(&actor),
+        Read::Access => membership::access(&actor, app.simulation),
         Read::Audit => read::member_audit(&app, &mut tx, &actor, target()?, params).await?,
         Read::RequestAudit => read::request_audit(&mut tx, &actor, target()?, params).await?,
         Read::BankMatch => read::bank_match(&mut tx, &actor, target()?).await?,

@@ -9,6 +9,17 @@ import { ApiError } from './api'
 import { enableBusinessRefresh } from './business-refresh'
 
 export class AuthorizationWindowError extends Error {}
+export class AuthorizationResumeRejected extends Error {}
+
+type Identity = Pick<Credential, 'subject' | 'sessionId' | 'loginName'>
+
+interface RememberedAuthorizations {
+  generation: string
+  subject: string
+  sessionId: string
+  business: Partial<Record<Domain, string>>
+  agent: Record<string, string>
+}
 
 interface Authorization {
   domain: Domain | 'agent'
@@ -28,6 +39,8 @@ const logoutPath = '/auth/logged-out'
 const transactionKey = 'psi-oidc-transaction'
 const logoutKey = 'psi-oidc-logout'
 const resumeKey = 'psi-oidc-resume'
+const grantsKey = 'psi-oidc-grants'
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 export const logoutGenerationKey = 'psi-workbench-logout'
 const loginNameScope = 'account.self.login_name'
 const callbackUrl = new URL(callbackPath, location.origin)
@@ -75,7 +88,8 @@ function checkLoginGeneration(flow: Authorization): void {
 
 function resource(domain: Authorization['domain']): string {
   if (domain === 'agent') return import.meta.env.VITE_AGENT_RESOURCE || `${issuers.account}/resources/${agentAudience}`
-  const configured = domain === 'psi' ? import.meta.env.VITE_PSI_RESOURCE : import.meta.env.VITE_FINANCE_RESOURCE
+  const configured = domain === 'psi' ? import.meta.env.VITE_PSI_RESOURCE
+    : domain === 'finance' ? import.meta.env.VITE_FINANCE_RESOURCE : import.meta.env.VITE_ACCOUNT_ADMIN_RESOURCE
   return configured || `${issuers.account}/resources/${audiences[domain]}`
 }
 
@@ -85,7 +99,8 @@ async function authorizationUrl(flow: Authorization, silent: boolean): Promise<U
   const scopes = ['openid']
   if (flow.domain === 'agent') scopes.push(...agentScopes.split(/\s+/).filter(Boolean))
   else {
-    if (server.scopes_supported?.includes(loginNameScope)) scopes.push(loginNameScope)
+    if (flow.domain === 'account') scopes.push('account.admin', 'account.read')
+    if (flow.domain !== 'account' && server.scopes_supported?.includes(loginNameScope)) scopes.push(loginNameScope)
     if (import.meta.env.VITE_BUSINESS_REFRESH !== 'false' && server.scopes_supported?.includes('offline_access')) scopes.push('offline_access')
   }
   url.search = new URLSearchParams({
@@ -98,7 +113,7 @@ async function authorizationUrl(flow: Authorization, silent: boolean): Promise<U
     nonce: flow.nonce,
     code_challenge: await oauth.calculatePKCECodeChallenge(flow.verifier),
     code_challenge_method: 'S256',
-    ...(silent ? { prompt: 'none' } : {}),
+    prompt: silent ? 'none' : 'consent',
   }).toString()
   if (flow.domain === 'agent' && flow.org && flow.dpopJkt) {
     url.searchParams.set('org_id', flow.org)
@@ -159,7 +174,7 @@ async function exchange(flow: Authorization, url: URL): Promise<Credential> {
   const initial = await validate(result, AbortSignal.timeout(12_000))
   checkLoginGeneration(flow)
   return enableBusinessRefresh({
-    accessToken: result.access_token, subject, sessionId,
+    accessToken: result.access_token, grantId: initial.grantId, subject, sessionId,
     expiresAt: initial.expiresAt, loginName: loginName || undefined,
   }, result.refresh_token, async (token, signal) => {
     checkLoginGeneration(flow)
@@ -186,11 +201,11 @@ export async function handleCallback(): Promise<{ domain: Domain, credential: Cr
   if (!raw) throw new Error('缺少对应的登录请求')
   const flow: Authorization = JSON.parse(raw)
   if (flow.domain === 'agent') throw new Error('Agent 授权须从企业工作台打开')
-  const credential = await exchange(flow, url)
   const destination = new URL(flow.returnPath, location.origin)
   if (destination.origin === location.origin && isWorkbenchPath(destination.pathname)) {
     history.replaceState(null, '', destination)
   }
+  const credential = await exchange(flow, url)
   return { domain: flow.domain, credential }
 }
 
@@ -200,14 +215,59 @@ export function rememberSession(domain: Domain): void {
 
 export function rememberedDomain(): Domain | null {
   const [domain, generation = ''] = (sessionStorage.getItem(resumeKey) || '').split(':')
-  if (generation === logoutGeneration() && (domain === 'psi' || domain === 'finance')) return domain
+  if (generation === logoutGeneration() && (domain === 'psi' || domain === 'finance' || domain === 'account')) return domain
   sessionStorage.removeItem(resumeKey)
   return null
+}
+
+export function rememberedAuthorizations(): RememberedAuthorizations | undefined {
+  try {
+    const raw = sessionStorage.getItem(grantsKey)
+    if (!raw) return
+    const state = JSON.parse(raw) as RememberedAuthorizations
+    if (state.generation === logoutGeneration() && uuid.test(state.subject) && uuid.test(state.sessionId)
+      && state.business && state.agent) return state
+  }
+  catch { /* Startup continues without stored authorization selectors. */ }
+}
+
+function saveAuthorizations(state: RememberedAuthorizations): void {
+  try { sessionStorage.setItem(grantsKey, JSON.stringify(state)) }
+  catch { /* The current page authorization remains usable. */ }
+}
+
+export function rememberAuthorization(source: Domain | 'agent', credential: Credential, organization?: string): void {
+  const { subject, sessionId, grantId } = credential
+  let state = rememberedAuthorizations()
+  if (!state || state.subject !== subject || state.sessionId !== sessionId) {
+    state = { generation: logoutGeneration(), subject, sessionId, business: {}, agent: {} }
+  }
+  if (source === 'agent') {
+    if (!organization) return
+    state.agent[organization] = grantId
+  }
+  else state.business[source] = grantId
+  saveAuthorizations(state)
+}
+
+export function forgetAuthorization(source: Domain | 'agent', grantId: string, organization?: string): void {
+  const state = rememberedAuthorizations()
+  if (!state) return
+  if (source === 'agent') {
+    if (!organization || state.agent[organization] !== grantId) return
+    delete state.agent[organization]
+  }
+  else {
+    if (state.business[source] !== grantId) return
+    delete state.business[source]
+  }
+  saveAuthorizations(state)
 }
 
 export function forgetSession(): void {
   sessionStorage.removeItem(resumeKey)
   sessionStorage.removeItem(transactionKey)
+  sessionStorage.removeItem(grantsKey)
 }
 
 async function popupAuthorization<T>(
@@ -251,6 +311,42 @@ export function authorizeAdditional(domain: Domain, signal: AbortSignal): Promis
   return popupAuthorization(transaction(domain), signal, exchange)
 }
 
+async function resumeCallback(flow: Authorization, grantId: string, signal: AbortSignal): Promise<URL> {
+  if (!uuid.test(grantId)) throw new AuthorizationResumeRejected()
+  const authorize = await authorizationUrl(flow, true)
+  const body = authorize.searchParams
+  body.set('grant_id', grantId)
+  const endpoint = new URL(authorize)
+  endpoint.pathname = endpoint.pathname.replace(/\/$/, '') + '/resume'
+  endpoint.search = ''
+  const response = await fetch(endpoint, {
+    method: 'POST', body, credentials: 'include', redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+  })
+  if (!response.ok) throw new Error('恢复授权暂不可用')
+  const { code, error, state, iss } = await response.json()
+  signal.throwIfAborted()
+  checkLoginGeneration(flow)
+  if (state !== flow.state || iss !== issuers.account) throw new Error('恢复授权响应与请求不一致')
+  if (typeof error === 'string') throw new AuthorizationResumeRejected(error)
+  if (typeof code !== 'string' || !code) throw new Error('恢复授权响应缺少授权码')
+  const callback = new URL(callbackUrl)
+  callback.search = new URLSearchParams({ code, state, iss }).toString()
+  return callback
+}
+
+export async function resumeBusiness(
+  domain: Domain, grantId: string, expected: Identity, signal: AbortSignal,
+): Promise<Credential> {
+  const flow = transaction(domain)
+  const credential = await exchange(flow, await resumeCallback(flow, grantId, signal))
+  signal.throwIfAborted()
+  if (credential.subject !== expected.subject || credential.sessionId !== expected.sessionId) {
+    throw new AuthorizationResumeRejected()
+  }
+  return credential
+}
+
 async function nonceRetry<T>(send: () => Promise<T>): Promise<T> {
   try { return await send() }
   catch (error) {
@@ -266,16 +362,21 @@ async function checkAgentIntake(response: Response): Promise<void> {
 }
 
 export async function authorizeAgent(
-  org: string, expected: Pick<Credential, 'subject' | 'sessionId' | 'loginName'>, signal: AbortSignal,
+  org: string, expected: Identity, signal: AbortSignal, resumeGrant?: string,
 ): Promise<AgentCredential> {
   const flow: Authorization = { ...transaction('agent'), org }
   const key = new AgentKey(flow.state, { issuer: issuers.account, clientId: oidcClientId, organization: org })
+  const prepare = async () => {
+    const keys = await oauth.generateKeyPair('ES256', { extractable: false })
+    flow.dpopJkt = await oauth.DPoP(client, keys).calculateThumbprint()
+    await key.save(keys, flow.createdAt)
+  }
   try {
-    return await popupAuthorization(flow, signal, (_, url) => redeemAgent(flow, url, key, expected, signal), async () => {
-      const keys = await oauth.generateKeyPair('ES256', { extractable: false })
-      flow.dpopJkt = await oauth.DPoP(client, keys).calculateThumbprint()
-      await key.save(keys, flow.createdAt)
-    })
+    if (resumeGrant) {
+      await prepare()
+      return await redeemAgent(flow, await resumeCallback(flow, resumeGrant, signal), key, expected, signal)
+    }
+    return await popupAuthorization(flow, signal, (_, url) => redeemAgent(flow, url, key, expected, signal), prepare)
   }
   catch (error) {
     await key.remove().catch(() => {})
@@ -344,7 +445,7 @@ async function redeemAgent(
   let clearing: Promise<void> | undefined
   const cleanup = () => { void credential.dispose() }
   const credential: AgentCredential = {
-    accessToken: result.access_token, expiresAt: initial.expiresAt, organization: org, subject, sessionId, loginName, dpop: resourceDpop,
+    accessToken: result.access_token, grantId: initial.grantId, expiresAt: initial.expiresAt, organization: org, subject, sessionId, loginName, dpop: resourceDpop,
     dispose() {
       signal.removeEventListener('abort', cleanup)
       credential.accessToken = ''

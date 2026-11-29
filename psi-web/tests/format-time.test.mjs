@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { displayLocalTime, displayLocalTimestamp, displayReportText, displayTime, displayTimestamp } from '../src/format.ts'
+import { displayFactValue, displayLocalTime, displayLocalTimestamp, displayReportText, displayTime, displayTimestamp } from '../src/format.ts'
+
+test('renders archived trace enum and quantity values in Chinese', () => {
+  const original = '追溯记录 · 类型：balance\n追溯记录 · 类型：movement\n追溯记录 · 数量变化：-5.000000\n召回原因：movement'
+  assert.equal(displayReportText(original), '追溯记录 · 类型：库存余额\n追溯记录 · 类型：库存流水\n追溯记录 · 数量变化：-5\n召回原因：movement')
+  assert.equal(displayFactValue('追溯记录 · 类型', 'recall'), '批次召回')
+})
 
 test('renders equivalent service timestamps in UTC regardless of the supplied offset', () => {
   const utc = displayTimestamp('2026-11-26T00:30:00Z')

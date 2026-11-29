@@ -1,4 +1,4 @@
-export type Domain = 'psi' | 'finance'
+export type Domain = 'psi' | 'finance' | 'account'
 
 export interface Organization {
   org_id: string
@@ -63,6 +63,7 @@ export interface Trace {
 
 export interface Credential {
   accessToken: string
+  grantId: string
   subject: string
   sessionId: string
   expiresAt: number

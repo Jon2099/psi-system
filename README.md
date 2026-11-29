@@ -136,7 +136,7 @@ flowchart TB
 
 | 网关 | 谁提供的、用什么技术 | 一次请求是怎么经过它的 |
 | --- | --- | --- |
-| 公网 HTTPS 网关 | 由部署环境提供。本地 Docker Compose 用 NGINX Open Source，生产环境用 Kubernetes 上的 Envoy Gateway 管理 Envoy Proxy | 当仓管员打开库存列表时，公网网关把浏览器请求转发给进销存 API，再由进销存验证登录令牌、企业和仓库权限。详见[入口路由与验收](psi-server/docs/分布式部署与运行.md#公网-https-网关) |
+| 公网 HTTPS 网关 | 由部署环境提供。本地 Docker Compose 用 Caddy 2，生产环境用 Kubernetes 上的 Envoy Gateway 管理 Envoy Proxy | 当仓管员打开库存列表时，公网网关把浏览器请求转发给进销存 API，再由进销存验证登录令牌、企业和仓库权限。详见[入口路由与验收](psi-server/docs/分布式部署与运行.md#公网-https-网关) |
 | 经营查询 MCP 网关 | 属于 `psi-agent/agent-service` 的一部分，可以和对话 API、Worker 分开部署 | 当用户问“上周库存和损耗是多少”时，请求先经公网网关到达对话 API；<br>Worker 解析出“上周”对应的时间范围后，通过内网 MCP Streamable HTTP + mTLS 调用经营查询 MCP 网关；<br>网关携带面向进销存的委托票，通过内网 MCP Streamable HTTP + mTLS 调用进销存的 `/mcp` 端点。<br>详见[Agent 调用流程](psi-agent/agent-service/docs/网关与四个服务的MCP调用流程.md) |
 
 ## 文档地图

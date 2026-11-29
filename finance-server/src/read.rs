@@ -246,17 +246,20 @@ async fn enrich(
             let own = data["requested_by"] == json!(actor.id);
             match data["status"].as_str() {
                 Some("draft") if !own && actor.has("approver") => {
-                    allowed.extend(["approve", "reject"])
+                    if app.simulation {
+                        allowed.push("approve");
+                    }
+                    allowed.push("reject");
                 }
                 Some("failed") => {
-                    if actor.has("cashier") {
+                    if app.simulation && actor.has("cashier") {
                         allowed.push("retry");
                     }
-                    if actor.has("approver") {
+                    if !own && actor.has("approver") {
                         allowed.push("confirm_success");
                     }
                 }
-                Some("review") if actor.has("approver") => allowed.push("confirm_success"),
+                Some("review") if !own && actor.has("approver") => allowed.push("confirm_success"),
                 _ => (),
             };
             data["allowed_actions"] = json!(allowed);

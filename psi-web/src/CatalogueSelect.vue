@@ -7,10 +7,12 @@ import { message } from './api'
 const props = defineProps<{
   label: string
   resource: 'skus' | 'partners' | 'lots'
+  partnerKind?: 'supplier' | 'customer'
   skuId?: string
   read: ScopedRead
   locked: boolean
   optional?: boolean
+  emptyOption?: string
 }>()
 const selection = defineModel<Item>()
 const inputId = useId()
@@ -41,7 +43,7 @@ async function search(append = false): Promise<void> {
   try {
     const page = await props.read<Page<Item>>(props.resource, signal, {
       q: currentQuery.value || undefined,
-      kind: props.resource === 'partners' ? 'supplier' : undefined,
+      kind: props.resource === 'partners' ? props.partnerKind ?? 'supplier' : undefined,
       enabled: props.resource === 'lots' ? undefined : 'true',
       sku_id: props.resource === 'lots' ? props.skuId : undefined,
       limit: '25',
@@ -82,8 +84,8 @@ onUnmounted(() => request.abort())
       <label class="form-label" :for="choiceId">{{ label }}</label>
       <div class="search">
         <select :id="choiceId" :value="selection?.id || ''" :required="!optional" :disabled="locked" @change="choose(($event.target as HTMLSelectElement).value)">
-          <option value="">请选择{{ label }}</option>
-          <option v-for="item in choices" :key="item.id" :value="item.id">{{ resource === 'lots' ? item.code : item.name + ' · ' + item.code }}</option>
+          <option value="">{{ emptyOption ?? '请选择' + label }}</option>
+          <option v-for="item in choices" :key="item.id" :value="item.id">{{ resource === 'lots' || item.name === item.code ? item.code : item.name + ' · ' + item.code }}</option>
         </select>
         <button v-if="next" type="button" :disabled="locked || loading" @click="search(true)">更多</button>
       </div>

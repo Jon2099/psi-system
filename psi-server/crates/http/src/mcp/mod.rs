@@ -119,7 +119,26 @@ impl ServerHandler for Mcp {
             tools::ALL
                 .iter()
                 .filter(|t| t.allowed(cred, &actor))
-                .map(|t| t.schema())
+                .filter(|t| {
+                    !matches!(
+                        t.name,
+                        "inventory_period_summary"
+                            | "inventory_evidence_page"
+                            | "inventory_loss_ranking"
+                            | "lot_trace"
+                    ) || !actor.warehouse_ids.is_empty()
+                })
+                .map(|t| {
+                    let mut schema = t.schema();
+                    if t.name == "inventory_period_summary" {
+                        schema.meta =
+                            Some(rmcp::model::MetaObject(serde_json::Map::from_iter([(
+                                "inventoryCostVisible".into(),
+                                json!(actor.cost_access),
+                            )])));
+                    }
+                    schema
+                })
                 .collect(),
         ))
     }

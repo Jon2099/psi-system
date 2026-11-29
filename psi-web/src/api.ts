@@ -11,8 +11,8 @@ export class ApiError extends Error {
 export type Query = Record<string, string | undefined>
 export type Read = <T>(path: string, query?: Query) => Promise<T>
 export type ScopedRead = <T>(path: string, signal: AbortSignal, query?: Query) => Promise<T>
-export type Write = <T>(path: string, key: string, body: string, signal: AbortSignal) => Promise<T>
-export interface Mutation { key: string, body: string }
+export type Write = <T>(path: string, key: string, body: string, signal: AbortSignal, method?: 'POST' | 'PUT') => Promise<T>
+export interface Mutation { key: string, body: string, method?: 'POST' | 'PUT' }
 
 export function message(error: unknown): string {
   if (error instanceof ApiError) {
@@ -47,7 +47,7 @@ export async function request<T>(
     if (value) url.searchParams.set(key, value)
   }
   const response = await fetch(url, {
-    method: mutation ? 'POST' : 'GET',
+    method: mutation ? mutation.method ?? 'POST' : 'GET',
     body: mutation?.body,
     headers: {
       Authorization: `Bearer ${credential.accessToken}`,

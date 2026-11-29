@@ -230,7 +230,7 @@ pub async fn command_lock(conn: &mut PgConnection, org: Uuid) -> Result<()> {
     advisory(conn, &format!("finance-members:{org}")).await
 }
 
-pub fn access(actor: &Actor) -> Value {
+pub fn access(actor: &Actor, payment_enabled: bool) -> Value {
     let mut capabilities = Vec::new();
     if actor.has("admin") {
         capabilities.extend([
@@ -241,22 +241,22 @@ pub fn access(actor: &Actor) -> Value {
         ]);
     }
     if actor.has("cashier") {
-        capabilities.extend([
-            "settlement.create",
-            "instruction.create",
-            "instruction.retry",
-            "opening.create",
-        ]);
+        capabilities.extend(["settlement.create", "opening.create"]);
+        if payment_enabled {
+            capabilities.extend(["instruction.create", "instruction.retry"]);
+        }
     }
     if actor.has("approver") {
         capabilities.extend([
-            "instruction.approve",
             "instruction.reject",
             "instruction.confirm",
             "settlement.review",
             "payee.verify",
             "opening.approve",
         ]);
+        if payment_enabled {
+            capabilities.push("instruction.approve");
+        }
     }
     if actor.has("allocator") {
         capabilities.extend(["allocation.create", "allocation.reverse"]);
@@ -279,6 +279,29 @@ pub fn access(actor: &Actor) -> Value {
     let channel = actor.has("reconciler") || actor.has("approver");
     json!({"org_id":actor.org,"member_id":actor.id,"roles":actor.roles,"capabilities":capabilities,
            "field_access":{"channel_status":channel,"refund_balance":actor.has("reconciler")},"read_at":chrono::Utc::now()})
+}
+
+#[cfg(test)]
+#[test]
+fn online_instruction_capabilities_follow_the_service_mode() {
+    let actor = Actor {
+        org: Uuid::nil(),
+        id: Uuid::nil(),
+        roles: vec!["cashier".into(), "approver".into()],
+    };
+    for enabled in [false, true] {
+        let permissions = access(&actor, enabled);
+        let capabilities = permissions["capabilities"].as_array().unwrap();
+        for action in [
+            "instruction.create",
+            "instruction.approve",
+            "instruction.retry",
+        ] {
+            assert_eq!(capabilities.contains(&json!(action)), enabled);
+        }
+        assert!(capabilities.contains(&json!("settlement.create")));
+        assert!(capabilities.contains(&json!("settlement.review")));
+    }
 }
 
 pub async fn target_ref(conn: &mut PgConnection, actor: &Actor, target: Uuid) -> Result<Value> {

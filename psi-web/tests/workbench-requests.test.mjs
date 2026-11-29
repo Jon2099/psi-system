@@ -4,6 +4,7 @@ import { it } from 'node:test'
 import ts from 'typescript'
 import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
+import * as receiving from '../src/receiving.ts'
 
 const id = '10000000-0000-4000-8000-000000000001'
 const nextRequest = () => new Promise(resolve => setImmediate(resolve))
@@ -15,7 +16,7 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-function setup(filename, props, path = '/warehouse/inventory') {
+function setup(filename, props, path = '/warehouse/inventory', emit = () => {}) {
   const { descriptor } = parse(readFileSync(new URL('../src/' + filename, import.meta.url), 'utf8'), { filename })
   const { outputText } = ts.transpileModule(compileScript(descriptor, { id: filename }).content, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -23,7 +24,7 @@ function setup(filename, props, path = '/warehouse/inventory') {
   const modules = {
     vue: { ...vue, onMounted() {}, onUnmounted() {}, useId: () => crypto.randomUUID() },
     './api': { allPages: async (read, path) => (await read(path)).items, ApiError: class extends Error {}, message: String },
-    './format': { yuan: String },
+    './format': { yuan: String, quantity: String },
     './idempotency': { newIdempotencyKey: () => crypto.randomUUID() },
     './navigation': { navigate() {} },
     './PurchasePayment.vue': {},
@@ -31,7 +32,11 @@ function setup(filename, props, path = '/warehouse/inventory') {
     './DocumentProcessingHistory.vue': {},
     './TransitTransfers.vue': {},
     './ReceiptDraft.vue': {},
-    './receiving': {},
+    './OrderDraft.vue': {},
+    './OrderActions.vue': {},
+    './ReservationActions.vue': {},
+    './ReturnDraft.vue': {},
+    './receiving': receiving,
     './agent-api': {},
     './agent-events': {},
     './config': { agentScopes: '', servicePaths: {} },
@@ -42,8 +47,25 @@ function setup(filename, props, path = '/warehouse/inventory') {
   const browser = { confirm: () => true, addEventListener() {}, removeEventListener() {} }
   const location = new URL(path, 'https://workbench.invalid')
   new Function('exports', 'require', 'window', 'location', outputText)(exports, name => modules[name], browser, location)
-  return exports.default.setup(props, { expose() {}, emit() {} })
+  return exports.default.setup(props, { expose() {}, emit })
 }
+
+it('submits the selected order action and rechecks its current authorization', () => {
+  const order = { id, version: 3, allowed_actions: ['order.close_remainder'],
+    lines: [{ line_id: id, sku_description: '测试商品', ordered: '2', received: '1', closed: '0' }] }
+  const events = []
+  const page = setup('OrderActions.vue', { order, disabled: false }, undefined, (...event) => events.push(event))
+  page.start(page.allowed.value[0])
+  page.reason.value = '结束履约'
+  page.submit()
+  assert.deepEqual(events, [['apply', 'close-remainder', { expected_version: 3, reason: '结束履约', line_ids: [id] }]])
+
+  const restricted = setup('OrderActions.vue', { order: { ...order, allowed_actions: [] }, disabled: false }, undefined,
+    () => assert.fail('an unauthorized operation must not be emitted'))
+  restricted.start(page.allowed.value[0])
+  restricted.reason.value = '越权尝试'
+  restricted.submit()
+})
 
 it('discards a late stock search after the filters are cleared', async () => {
   const search = deferred()
@@ -376,6 +398,40 @@ it('cancels a receipt number search when the number is edited', async () => {
   ])
   assert.equal(page.detailOpen.value, false)
   assert.match(page.receiptLookupError.value, /没有找到可查看的收货单/)
+})
+
+it('checks the actual shipment lot and reuses the exact posting command after a lost response', async () => {
+  const writes = []
+  const page = setup('SalesFulfillment.vue', { write: async (path, key, body) => {
+    writes.push({ path, key, body })
+    if (writes.length === 1) throw new TypeError('response lost')
+    return { id }
+  } }, '/sales')
+  page.shipment.value = {
+    id, version: 1, allowed_actions: ['shipment.post'], lines: [{
+      line_id: 'line', reservation_id: 'reservation', sku_description: '批次品', tracking_mode: 'lot',
+      lot_id: 'lot', internal_no: 'QA-LOT', base_qty: '1.000000',
+    }],
+  }
+  page.confirmations.value = { line: 'wrong lot' }
+  page.postShipment()
+  assert.equal(writes.length, 0)
+  page.access.value = { capabilities: ['shipment.post'] }
+  page.postShipment()
+  assert.match(page.submitError.value, /实发批号或序列号/)
+  assert.equal(writes.length, 0)
+
+  page.confirmations.value = { line: 'QA-LOT' }
+  page.postShipment()
+  await nextRequest()
+  assert.equal(page.draftStatus(true), 'pending')
+  assert.equal(writes.length, 1)
+  assert.deepEqual(JSON.parse(writes[0].body), {
+    expected_version: 1, lines: [{ reservation_id: 'reservation', line_id: 'line', actual_qty: '1', lot_id: 'lot' }],
+  })
+  await page.send()
+  assert.deepEqual(writes[1], writes[0])
+  assert.equal(page.draftStatus(), undefined)
 })
 
 it('restores a failed query and blocks sending after the original product becomes unavailable', async () => {

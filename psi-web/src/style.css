@@ -396,7 +396,7 @@ h2 { font-size: 16px; font-weight: 600; line-height: 1.4; }
 .product-filter label { margin-bottom: 0; }
 .search input { width: 185px; }
 
-.grid-frame, .trace {
+.grid-frame {
   border: 1px solid var(--rule);
   border-radius: 10px;
   background: var(--surface);
@@ -462,17 +462,6 @@ tbody tr:hover { background: var(--surface-subtle); }
   background: var(--surface-subtle);
   color: var(--quiet);
   font-size: 12px;
-}
-
-.trace { margin-top: var(--space); padding: 18px 20px; }
-.trace-list { margin: 12px 0; padding: 0; list-style: none; }
-.trace-list li {
-  display: grid;
-  grid-template-columns: minmax(90px, 1fr) 3fr minmax(80px, 1fr);
-  align-items: center;
-  gap: 12px;
-  padding: 10px 0;
-  border-top: 1px solid var(--rule);
 }
 
 .visually-hidden, .skip:not(:focus) {

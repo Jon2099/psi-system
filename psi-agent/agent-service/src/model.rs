@@ -100,6 +100,10 @@ pub enum IntentDecision {
 #[serde(rename_all = "snake_case")]
 pub enum AssistantIntent {
     AssistantIdentity,
+    AccessScope,
+    ResultDimensions,
+    ContinueQuery,
+    ClarifyScope,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

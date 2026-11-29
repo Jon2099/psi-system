@@ -53,11 +53,11 @@ pub(super) const ALL: &[Definition] = &[
     },
     Definition {
         name: "lot_trace",
-        description: "查询批次来源、库存、调拨、发货和召回记录",
+        description: "查询批次追溯记录，或单独查询已生效召回单的登记原因",
         scope: "psi.lot.read",
         roles: report::ROLES,
         required: &["lot_id"],
-        optional: &["warehouse_ids", "limit", "cursor"],
+        optional: &["warehouse_ids", "limit", "cursor", "recall_only"],
     },
     Definition {
         name: "order_fulfillment",
@@ -117,7 +117,7 @@ impl Definition {
                     "kind" => json!({"type":"string","enum":["sku","warehouse"]}),
                     "query" | "doc_no" => json!({"type":"string","minLength":1,"maxLength":100}),
                     "limit" => json!({"type":"integer","minimum":1,"maximum":200}),
-                    "include_target_ref" | "include_sales_documents" => json!({"type":"boolean"}),
+                    "include_target_ref" | "include_sales_documents" | "recall_only" => json!({"type":"boolean"}),
                     _ => json!({"type":"string"}),
                 };
                 (f.to_owned(), spec)
@@ -265,6 +265,11 @@ impl Definition {
             }
             "lot_trace" => {
                 let lot_id = id(&mut args, "lot_id")?;
+                let kind = match args.remove("recall_only") {
+                    Some(Value::Bool(true)) => lot::TraceKind::Recall,
+                    None | Some(Value::Bool(false)) => lot::TraceKind::Lot,
+                    _ => return Err(Error::Invalid),
+                };
                 let mut selected: Option<Vec<Uuid>> = args
                     .remove("warehouse_ids")
                     .map(serde_json::from_value)
@@ -283,10 +288,9 @@ impl Definition {
                 let visible = selected.as_ref().unwrap_or(&actor.warehouse_ids).clone();
                 let page: Page =
                     serde_json::from_value(Value::Object(args)).map_err(|_| Error::Invalid)?;
-                let mut result =
-                    lot::read_trace(app, user, org, lot_id, lot::TraceKind::Lot, selected, page)
-                        .await?
-                        .0;
+                let mut result = lot::read_trace(app, user, org, lot_id, kind, selected, page)
+                    .await?
+                    .0;
                 result["warehouse_ids"] = json!(visible);
                 Ok(result)
             }

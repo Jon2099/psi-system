@@ -1,19 +1,22 @@
 <script setup lang="ts">
 import type { Context } from './agent-api'
 import type { ScopedRead, Write } from './api'
-import type { Order, OrderDetail, Product, Receipt, ReceiptHead, ReceiptInput, Warehouse } from './receiving'
+import type { Order, OrderDetail, Product, Receipt, ReceiptHead, Warehouse } from './receiving'
 import type { Access, Page } from './types'
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { allPages, ApiError, message } from './api'
 import { quantityWithUnit } from './format'
 import { newIdempotencyKey } from './idempotency'
 import DocumentProcessingHistory from './DocumentProcessingHistory.vue'
+import OrderActions from './OrderActions.vue'
+import OrderDraft from './OrderDraft.vue'
+import ReturnDraft from './ReturnDraft.vue'
 import ReceiptDraft from './ReceiptDraft.vue'
 import { remaining, scaled, unscaled } from './receiving'
 import { navigate } from './navigation'
 
 interface Command {
-  kind: 'draft' | 'post' | 'confirm'
+  kind: 'purchase' | 'draft' | 'post' | 'confirm' | 'change' | 'return-draft' | 'return-post'
   path: string
   key: string
   payload: string
@@ -31,6 +34,9 @@ const list = shallowRef<Page<Order>>()
 const order = shallowRef<OrderDetail>()
 const receipt = shallowRef<Receipt>()
 const detailOpen = ref(false)
+const returning = ref(false)
+const creatingPurchase = ref(false)
+const createdPurchase = shallowRef<Pick<Order, 'id' | 'doc_no'>>()
 const detailDialog = ref<HTMLDialogElement>()
 const detailScroll = ref<HTMLElement>()
 const detailHeading = ref<HTMLElement>()
@@ -73,6 +79,8 @@ const reasons: Record<string, string> = {
   dates_unverified: '标签日期待核验', insufficient_shelf_life: '剩余效期不足',
 }
 const canRead = computed(() => access.value?.capabilities.includes('purchase.read'))
+const canCreatePurchase = computed(() => access.value?.capabilities.includes('purchase.create'))
+const enabledWarehouses = computed(() => [...warehouses.value.values()].filter(item => item.enabled))
 const canLookupReceipt = computed(() => access.value?.capabilities.includes('receipt.read'))
 const canCreate = computed(() => access.value?.capabilities.includes('receipt.create') && order.value?.status === 'confirmed')
 const locked = computed(() => sending.value || operation.value !== undefined)
@@ -98,7 +106,7 @@ function fulfillment(row: Order): string {
 function keepRoute(): void {
   const url = new URL(location.href)
   for (const [key, value] of [
-    ['order', order.value?.id], ['receipt', isReturn.value ? undefined : receipt.value?.id],
+    ['order', order.value?.id ?? createdPurchase.value?.id], ['receipt', isReturn.value ? undefined : receipt.value?.id],
     ['purchase_return', isReturn.value ? receipt.value?.id : undefined],
   ] as const) {
     if (value) url.searchParams.set(key, value)
@@ -109,12 +117,14 @@ function keepRoute(): void {
 
 function canLeave(): boolean {
   if (sending.value) return false
-  if (operation.value) return window.confirm('提交结果待确认。离开后请从原采购单核对已生成的收货单。确认离开？')
+  if (operation.value) return window.confirm('提交结果待确认。确认离开？')
+  if (returning.value) return window.confirm('退供草稿尚未保存。确认离开？')
+  if (creatingPurchase.value) return window.confirm('采购草稿尚未保存。确认离开？')
   return !firstLine.value || window.confirm('本次收货录入尚未保存。确认离开？')
 }
 function draftStatus(rejectedMutation = false): 'pending' | 'editing' | 'rejected' | undefined {
   if (operation.value) return rejectedMutation && !operation.value.uncertain ? 'rejected' : 'pending'
-  if (firstLine.value) return 'editing'
+  if (firstLine.value || creatingPurchase.value || returning.value) return 'editing'
 }
 function openSource(orderId: string | null, receiptId: string | null): boolean {
   if (!detailOpen.value) return false
@@ -140,7 +150,7 @@ function beforeUnload(event: BeforeUnloadEvent): void {
   event.returnValue = true
 }
 
-watch(() => !!firstLine.value || !!operation.value, active => {
+watch(() => !!firstLine.value || !!operation.value || creatingPurchase.value || returning.value, active => {
   if (active) window.addEventListener('beforeunload', beforeUnload)
   else window.removeEventListener('beforeunload', beforeUnload)
 })
@@ -214,6 +224,9 @@ function closeDetail(): void {
   if (props.assistantOpen) emit('closeAssistant')
   resetDetail()
   detailOpen.value = false
+  returning.value = false
+  creatingPurchase.value = false
+  createdPurchase.value = undefined
   order.value = undefined
   receipt.value = undefined
   firstLine.value = ''
@@ -227,11 +240,26 @@ function cancelDetail(): void {
   else closeDetail()
 }
 
+function startPurchase(event: MouseEvent): void {
+  if (!canCreatePurchase.value || !enabledWarehouses.value.length || locked.value) return
+  resetDetail()
+  detailTrigger = event.currentTarget as HTMLButtonElement
+  creatingPurchase.value = true
+  detailOpen.value = true
+  information.value = ''
+  submissionError.value = ''
+  detailError.value = ''
+  receiptError.value = ''
+}
+
 async function selectOrder(id: string, trigger?: HTMLButtonElement): Promise<void> {
   if (!canLeave()) return
   if (!detailOpen.value) detailTrigger = trigger
   detailOpen.value = true
   const signal = resetDetail()
+  returning.value = false
+  creatingPurchase.value = false
+  createdPurchase.value = undefined
   firstLine.value = ''
   operation.value = undefined
   receipt.value = undefined
@@ -343,6 +371,7 @@ async function lookupReceipt(event: SubmitEvent): Promise<void> {
 
 async function showReceipt(id: string, kind = 'receipt', trigger?: HTMLElement): Promise<void> {
   if (!canLeave()) return
+  returning.value = false
   if (!detailOpen.value) detailTrigger = trigger
   detailOpen.value = true
   const signal = resetDetail()
@@ -375,8 +404,9 @@ async function showReceipt(id: string, kind = 'receipt', trigger?: HTMLElement):
   }
 }
 
-function makeCommand(kind: Command['kind'], path: string, body: ReceiptInput | { expected_version: number }): void {
+function makeCommand(kind: Command['kind'], path: string, body: object): void {
   if (locked.value) return
+  if (kind === 'purchase' && !canCreatePurchase.value) return
   operation.value = { kind, path, key: newIdempotencyKey(), payload: JSON.stringify(body) }
   void send(false)
 }
@@ -414,18 +444,31 @@ async function send(isRetry: boolean): Promise<void> {
       }
     }
     const reply = await write<ReceiptHead>(command.path, command.key, command.payload, life.signal)
+    life.signal.throwIfAborted()
     operation.value = undefined
-    if (command.kind === 'confirm') {
-      information.value = '采购单已确认。'
+    if (command.kind === 'purchase') {
+      creatingPurchase.value = false
+      createdPurchase.value = reply
+      keepRoute()
+      information.value = '已保存采购草稿。'
+      await refreshOrder(reply.id, revision)
+      if (!life.signal.aborted) void loadList()
+      return
+    }
+    if (command.kind === 'confirm' || command.kind === 'change') {
+      information.value = command.kind === 'confirm' ? '采购单已确认。' : '已更新采购单履约状态。'
       await refreshOrder(selectedOrder, revision)
       return
     }
     firstLine.value = ''
     // The response identifies a durable document even if the following detail read fails.
-    const businessDate = reply.business_date ?? (command.kind === 'post' ? receipt.value?.business_date : undefined)
-    receipt.value = { ...reply, business_date: businessDate, coverage: 'full', allowed_actions: [], lines: [] }
+    const returnCommand = command.kind === 'return-draft' || command.kind === 'return-post'
+    const businessDate = reply.business_date ?? (command.kind === 'post' || command.kind === 'return-post' ? receipt.value?.business_date : undefined)
+    returning.value = false
+    receipt.value = { ...reply, ...(returnCommand ? { kind: 'purchase_return' } : {}), business_date: businessDate, coverage: 'full', allowed_actions: [], lines: [] }
     keepRoute()
-    information.value = command.kind === 'post' ? '收货已过账。' : '已保存收货草稿。'
+    information.value = returnCommand ? command.kind === 'return-post' ? '退供已过账。' : '已保存退供草稿。'
+      : command.kind === 'post' ? '收货已过账。' : '已保存收货草稿。'
     await refreshReceipt()
     await refreshOrder(selectedOrder, revision)
   }
@@ -436,6 +479,7 @@ async function send(isRetry: boolean): Promise<void> {
       operation.value = undefined
       submissionError.value = message(error)
       if (error.status === 403 || error.status === 404) {
+        creatingPurchase.value = false
         firstLine.value = ''
         receipt.value = undefined
         order.value = undefined
@@ -453,7 +497,7 @@ async function send(isRetry: boolean): Promise<void> {
           }
           submissionError.value = '部分收货明细正在盘点。整张收货单未过账，草稿已保留。'
         }
-        if (command.kind === 'post') await refreshReceipt()
+        if (command.kind === 'post' || command.kind === 'return-post') await refreshReceipt()
         await refreshOrder(selectedOrder, revision)
       }
     }
@@ -546,12 +590,20 @@ async function foreground(): Promise<void> {
     access.value = await read<Access>('me/access', life.signal)
     if (receiptLookupPending.value && (!canRead.value || !canLookupReceipt.value)) resetDetail()
     if (!canRead.value) {
+      creatingPurchase.value = false
+      createdPurchase.value = undefined
       order.value = undefined
       receipt.value = undefined
       list.value = undefined
       firstLine.value = ''
       operation.value = undefined
       return
+    }
+    if (!access.value.capabilities.includes('purchase_return.create')) returning.value = false
+    if (!canCreatePurchase.value && creatingPurchase.value) {
+      creatingPurchase.value = false
+      operation.value = undefined
+      submissionError.value = '当前岗位已无权新建采购单。'
     }
     if (!access.value.capabilities.includes('receipt.create') && firstLine.value) {
       firstLine.value = ''
@@ -566,6 +618,8 @@ async function foreground(): Promise<void> {
     if (error instanceof ApiError && [403, 404].includes(error.status)) {
       if (receiptLookupPending.value) resetDetail()
       access.value = undefined
+      creatingPurchase.value = false
+      createdPurchase.value = undefined
       list.value = undefined
       order.value = undefined
       receipt.value = undefined
@@ -601,10 +655,14 @@ onUnmounted(() => {
   <section class="inventory purchasing">
     <div class="title-row">
       <h1>采购收货</h1>
+      <div class="actions">
+      <button v-if="canCreatePurchase" type="button" class="primary" aria-haspopup="dialog"
+        :disabled="loading || locked || !enabledWarehouses.length" @click="startPurchase">新建采购单</button>
       <button type="button" :disabled="loading || locked || !!firstLine" @click="initialize">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>
         <span>刷新采购</span>
       </button>
+      </div>
     </div>
     <p v-if="listError" role="alert" class="notice notice-danger">{{ listError }}</p>
     <p v-if="loading && !access" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取当前企业权限…</p>
@@ -661,6 +719,8 @@ onUnmounted(() => {
     <header class="purchase-dialog-header">
       <h2 id="purchase-detail-title" ref="detailHeading" tabindex="-1">
         <template v-if="order">采购单 <span class="code">{{ order.doc_no }}</span></template>
+        <template v-else-if="creatingPurchase">新建采购单</template>
+        <template v-else-if="createdPurchase">采购单 <span class="code">{{ createdPurchase.doc_no }}</span></template>
         <template v-else-if="receipt">{{ isReturn ? '采购退供详情' : '收货详情' }}</template>
         <template v-else>采购收货详情</template>
       </h2>
@@ -668,9 +728,13 @@ onUnmounted(() => {
     </header>
     <div class="purchase-detail-layout" :class="{ 'with-assistant': assistantOpen }">
     <div ref="detailScroll" class="purchase-detail-main">
+    <OrderDraft v-if="creatingPurchase && canCreatePurchase" kind="purchase" :read="read" :warehouses="enabledWarehouses"
+      :locked="locked" @close="closeDetail" @save="body => makeCommand('purchase', 'purchase-orders', body)" />
     <p v-if="firstLine && !operation" class="subline">录入暂存在当前页面。进销存授权到期后，未保存的内容需要重新录入。</p>
     <p v-if="loadingDetail" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取单据及商品规则…</p>
-    <p v-if="detailError" role="alert" class="notice notice-danger">{{ detailError }}</p>
+    <p v-if="detailError" role="alert" class="notice notice-danger">{{ detailError }}
+      <button v-if="createdPurchase && !order && !sending" type="button" @click="selectOrder(createdPurchase.id)">重读采购单</button>
+    </p>
     <p v-if="receiptError" role="alert" class="notice notice-danger">{{ receiptError }}</p>
     <div v-if="order" class="operation-panel purchase-order-sheet">
       <div class="title-row">
@@ -688,6 +752,8 @@ onUnmounted(() => {
           @click="makeCommand('confirm', 'purchase-orders/' + order.id + '/confirm', { expected_version: order.version })">确认采购单</button>
         </div>
       </div>
+      <OrderActions :order="order" :disabled="locked || loadingDetail || !!firstLine"
+        @apply="(endpoint, body) => makeCommand('change', 'purchase-orders/' + order!.id + '/' + endpoint, body)" />
       <div class="table-scroll action-grid" role="region" tabindex="0" aria-label="采购明细，可横向滚动">
         <table>
           <thead><tr><th scope="col">商品</th><th scope="col">收货仓库</th><th scope="col" class="number">订购</th><th scope="col" class="number">累计收货</th><th scope="col" class="number">已退供</th><th scope="col" class="number">净入库</th><th scope="col" class="number">待收</th><th scope="col" class="number"><span class="visually-hidden">操作</span></th></tr></thead>
@@ -730,7 +796,7 @@ onUnmounted(() => {
           <table>
             <thead><tr><th scope="col">单据</th><th scope="col">业务日</th><th scope="col">状态</th><th scope="col">本采购单的数量</th></tr></thead>
             <tbody>
-              <tr v-for="item in filteredSources" :key="item.id">
+              <tr v-for="item in filteredSources" :key="item.id" :class="{ 'selected-row': receipt?.id === item.id }">
                 <th scope="row"><button type="button" class="text-button source-document" :aria-current="receipt?.id === item.id ? 'true' : undefined"
                   :disabled="sending" @click="showReceipt(item.id, item.kind)">
                   <span class="source-action-label">{{ item.kind === 'purchase_return' ? '查看退供单' : item.posting_id ? '查看已过账收货' : '打开收货单' }}</span>
@@ -805,6 +871,15 @@ onUnmounted(() => {
       </div>
       <DocumentProcessingHistory v-if="receipt.processing_history?.length"
         :key="receipt.id" :events="receipt.processing_history" />
+      <button v-if="!isReturn && receipt.status === 'posted' && receipt.lines.length && access?.capabilities.includes('purchase_return.create') && !returning"
+        type="button" :disabled="locked" @click="returning = true">登记退供</button>
+      <ReturnDraft v-if="returning && !isReturn && access?.capabilities.includes('purchase_return.create')"
+        kind="purchase" :read="read" :warehouses="warehouses" :lines="receipt.lines" :disabled="locked"
+        @close="returning = false" @save="body => makeCommand('return-draft', 'purchase-returns', body)" />
+      <div v-if="isReturn && receipt.allowed_actions.includes('purchase_return.post')" class="operation-actions">
+        <button type="button" class="primary" :disabled="locked"
+          @click="makeCommand('return-post', 'purchase-returns/' + receipt.id + '/post', { expected_version: receipt.version })">退供过账</button>
+      </div>
       <div v-if="receipt.allowed_actions.includes('receipt.post')" class="operation-actions">
         <button type="button" class="primary" :disabled="locked" @click="makeCommand('post', 'receipts/' + receipt.id + '/post', { expected_version: receipt.version })">收货过账</button>
       </div>
@@ -890,7 +965,8 @@ onUnmounted(() => {
 .linked-documents { max-block-size: 24rem; margin-top: 12px; }
 .linked-documents thead { position: sticky; top: 0; z-index: 1; }
 .source-document { display: grid; justify-items: start; text-align: left; white-space: normal; overflow-wrap: anywhere; }
-.source-document[aria-current="true"] { background: var(--accent-soft); border-color: var(--accent-border); }
+.linked-documents .selected-row > th { box-shadow: inset 3px 0 var(--accent); }
+.linked-documents .selected-row .source-document:hover:not(:disabled) { background: transparent; }
 .source-quantities { margin: 0; padding-inline-start: 1.125em; }
 .package-quantity { display: block; color: var(--quiet); font-size: 12px; }
 .receipt-lookup { margin: 0 0 14px; }
@@ -906,6 +982,8 @@ onUnmounted(() => {
   .purchase-dialog:has(.purchase-order-sheet) .purchase-detail-main > :not(.purchase-order-sheet), .purchase-conversation,
   .purchase-order-sheet .actions, .purchase-order-sheet .filters,
   .purchase-order-sheet .action-grid tr > :last-child, .source-action-label { display: none; }
+  .linked-documents .selected-row { background: transparent; }
+  .linked-documents .selected-row > th { box-shadow: none; }
   .print-only { display: block; }
   .purchase-dialog[open]:has(.purchase-order-sheet) {
     display: block;

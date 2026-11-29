@@ -73,7 +73,7 @@ export interface ProcessingEvent {
   request_id: string
 }
 
-export interface PurchaseInput {
+export interface OrderInput {
   partner_id: string
   business_date: string
   due_on: string
@@ -89,6 +89,8 @@ export interface PurchaseInput {
 
 export interface ReceiptLine {
   line_id: string
+  sku_id: string
+  lot_id?: string
   purchase_line_id: string
   purchase_order_id?: string
   purchase_order_no?: string
