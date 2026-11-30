@@ -3896,6 +3896,41 @@ pub(crate) fn check_planned_result(
                 false,
             );
         }
+        Tool::PsiSelfOrganization | Tool::FinanceSelfOrganization => {
+            if payload["org_id"] != json!(org)
+                || payload["active"] != true
+                || data["coverage"] != "complete"
+            {
+                return Err(Error::Unavailable);
+            }
+            let roles: Vec<String> =
+                serde_json::from_value(payload.get("roles").ok_or(Error::SourceMissing)?.clone())
+                    .map_err(|_| Error::Unavailable)?;
+            let roles = roles
+                .iter()
+                .map(|role| {
+                    if role.is_empty()
+                        || role.len() > 64
+                        || !role.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                    {
+                        return Err(Error::Unavailable);
+                    }
+                    Ok(organization_role_label(role))
+                })
+                .collect::<Result<BTreeSet<_>, Error>>()?;
+            let label = match call.tool {
+                Tool::PsiSelfOrganization => "进销存角色",
+                _ => "财务角色",
+            };
+            let value = if roles.is_empty() {
+                "未分配角色".to_owned()
+            } else {
+                roles.into_iter().collect::<Vec<_>>().join("、")
+            };
+            add(label.into(), &json!(value), None, false);
+        }
         Tool::PsiMemberScope | Tool::FinanceMemberScope => {
             if payload["member_id"] != call.args["member_id"] {
                 return Err(Error::Unavailable);
@@ -4182,9 +4217,7 @@ pub(crate) fn check_planned_result(
                 }
             }
         }
-        Tool::PsiSelfOrganization
-        | Tool::FinanceSelfOrganization
-        | Tool::InventoryEvidencePage
+        Tool::InventoryEvidencePage
         | Tool::InventoryCatalogueMatch
         | Tool::PurchaseOrderCandidates => return Err(Error::Invalid),
     }
@@ -4562,11 +4595,15 @@ pub fn inventory_matches(
 }
 
 pub fn source_gap(tool: Tool, error: &Error) -> String {
-    let source = match tool.source() {
-        "psi-server" => "进销存",
-        "finance-server" => "财务",
-        "account-server" => "账号",
-        _ => "支付渠道",
+    let source = match tool {
+        Tool::PsiSelfOrganization => "当前企业的进销存角色",
+        Tool::FinanceSelfOrganization => "当前企业的财务角色",
+        _ => match tool.source() {
+            "psi-server" => "进销存",
+            "finance-server" => "财务",
+            "account-server" => "账号",
+            _ => "支付渠道",
+        },
     };
     let cause = match error {
         Error::Hidden | Error::Forbidden | Error::WarehouseScopeUnavailable => {
@@ -4581,6 +4618,25 @@ pub fn source_gap(tool: Tool, error: &Error) -> String {
         _ => "来源暂不可用或结果无法核验",
     };
     format!("{source} · {cause}")
+}
+
+fn organization_role_label(role: &str) -> &str {
+    match role {
+        "enterprise_admin" => "企业管理员",
+        "purchaser" => "采购员",
+        "salesperson" => "销售员",
+        "warehouse_operator" => "仓管员",
+        "warehouse_supervisor" => "仓储主管",
+        "quality_inspector" => "质检员",
+        "quality_supervisor" => "质控主管",
+        "admin" => "财务管理员",
+        "cashier" => "出纳",
+        "approver" => "审批人",
+        "allocator" => "核销员",
+        "viewer" => "查看员",
+        "reconciler" => "对账员",
+        role => role,
+    }
 }
 
 fn specification(value: &Value) -> Option<&str> {

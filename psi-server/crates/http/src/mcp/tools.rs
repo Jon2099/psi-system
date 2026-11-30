@@ -13,7 +13,7 @@ pub(super) struct Definition {
 pub(super) const ALL: &[Definition] = &[
     Definition {
         name: "psi_self_organization",
-        description: "核验当前主体在本企业的有效进销存成员身份",
+        description: "核验当前主体在本企业的有效进销存成员身份及角色",
         scope: "psi.inventory.read",
         roles: &[],
         required: &[],
@@ -160,7 +160,7 @@ impl Definition {
         let org = cred.org;
         let user = &cred.user;
         match self.name {
-            "psi_self_organization" => Ok(json!({"org_id":org,"active":true})),
+            "psi_self_organization" => Ok(json!({"org_id":org,"active":true,"roles":actor.roles})),
             "inventory_period_summary" => {
                 let input: report::InventoryPeriod =
                     serde_json::from_value(Value::Object(args)).map_err(|_| Error::Invalid)?;

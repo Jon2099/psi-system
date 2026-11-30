@@ -1201,7 +1201,14 @@ impl App {
             && explanation.matches(&answer)
             && content.allows_explanation(&explanation.text)?
         {
-            answer.text.clone_from(&explanation.text);
+            if row.contract_version < db::BUSINESS_EXPLANATION_CONTRACT {
+                answer.text.clone_from(&explanation.text);
+            } else if answer.text != explanation.text {
+                let text = format!("{}\n\n{}", explanation.text, answer.text);
+                if content.allows_explanation(&text)? {
+                    answer.text = text;
+                }
+            }
         }
         Ok(answer)
     }

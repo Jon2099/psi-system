@@ -9,7 +9,9 @@ use crate::{
     db::{self, Run},
     gateway::{AvailableTools, WorkerTools},
     history::{History, Visibility},
-    model::{AssistantIntent, ContinuationContext, IntentDecision, IntentOutput, Models},
+    model::{
+        AccountField, AssistantIntent, ContinuationContext, IntentDecision, IntentOutput, Models,
+    },
     policy::{Policy, Review as PolicyReview},
     recall::{self, Target as RecallTarget},
     setting,
@@ -506,8 +508,9 @@ impl Worker {
         let content = self.content(run, "delivery")?;
         content.value(&run.input.0)?;
         let mut answer = content.completed(facts, &mut evidence, missing)?;
-        if run.contract_version >= db::RECALL_EXPLANATION_CONTRACT
-            && plan.intent == Some(Intent::RecallReason)
+        if (run.contract_version >= db::BUSINESS_EXPLANATION_CONTRACT
+            || run.contract_version >= db::RECALL_EXPLANATION_CONTRACT
+                && plan.intent == Some(Intent::RecallReason))
             && !answer.facts.is_empty()
             && run.model_route.is_some()
             && self.models.configured(run.org_id)
@@ -1717,6 +1720,53 @@ fn plan_business_query(
         warehouse,
         continue_confirmed,
     );
+    if contract >= db::BUSINESS_EXPLANATION_CONTRACT
+        && plan.intent == Some(Intent::Account)
+        && plan
+            .calls
+            .iter()
+            .any(|call| call.tool == Tool::AccountSelfStatus)
+    {
+        let fields = output
+            .account_fields
+            .as_deref()
+            .filter(|fields| !fields.is_empty());
+        let prior = prior.filter(|plan| continue_confirmed && plan.intent == Some(Intent::Account));
+        let status = fields.map_or_else(
+            || {
+                prior.is_none_or(|plan| {
+                    plan.calls
+                        .iter()
+                        .any(|call| call.tool == Tool::AccountSelfStatus)
+                })
+            },
+            |fields| fields.contains(&AccountField::Status),
+        );
+        let roles = fields.map_or_else(
+            || {
+                prior.is_some_and(|plan| {
+                    plan.calls.iter().any(|call| call.tool.reads_organization())
+                })
+            },
+            |fields| fields.contains(&AccountField::OrganizationRoles),
+        );
+        if roles {
+            if !status {
+                plan.calls.clear();
+            }
+            for tool in [Tool::PsiSelfOrganization, Tool::FinanceSelfOrganization] {
+                if tool.delegated_scopes(scopes).is_some() {
+                    plan.calls.push(Call {
+                        tool,
+                        args: json!({}),
+                    });
+                } else {
+                    plan.missing
+                        .push(business::source_gap(tool, &Error::Forbidden));
+                }
+            }
+        }
+    }
     if contract >= db::OUTSTANDING_ITEMS_CONTRACT {
         plan.filter_outstanding(&input.text, prior);
     }
@@ -1790,6 +1840,81 @@ mod tests {
         );
         plan.bind_task(Uuid::new_v4(), base.filter(|_| plan.uses_previous));
         plan
+    }
+
+    #[test]
+    fn account_query_resolves_requested_fields_against_own_membership_sources() {
+        let input =
+            serde_json::from_value(json!({"text":"我的账号状态，以及我是什么企业角色"})).unwrap();
+        let scopes = ["account.self.read".into(), "psi.inventory.read".into()];
+        let plan = |fields: Value| {
+            let output =
+                serde_json::from_value(json!({"intent":"account","account_fields":fields}))
+                    .unwrap();
+            plan_business_query(
+                db::CURRENT_CONTRACT,
+                &input,
+                None,
+                &output,
+                calendar(
+                    "2026-11-22T15:59:00Z".parse().unwrap(),
+                    "Asia/Shanghai",
+                    0,
+                    1,
+                    1,
+                    None,
+                )
+                .unwrap(),
+                None,
+                false,
+                &scopes,
+            )
+        };
+        let both = plan(json!(["status", "organization_roles"]));
+        assert_eq!(
+            both.calls.iter().map(|call| call.tool).collect::<Vec<_>>(),
+            [Tool::AccountSelfStatus, Tool::PsiSelfOrganization]
+        );
+        assert!(both.missing[0].contains("财务角色"));
+        let roles = plan(json!(["organization_roles"]));
+        assert_eq!(roles.calls.len(), 1);
+        assert_eq!(roles.calls[0].args, json!({}));
+        let status = plan(Value::Null);
+        assert_eq!(status.calls.len(), 1);
+        assert_eq!(status.calls[0].tool, Tool::AccountSelfStatus);
+        assert!(status.missing.is_empty());
+
+        let followup =
+            serde_json::from_value(json!({"text":"那能确认我在这个企业的哪些岗位吗？"})).unwrap();
+        let output: IntentOutput =
+            serde_json::from_value(json!({"intent":"account","followup":true,
+            "account_fields":["organization_roles"]}))
+            .unwrap();
+        let output = output.resolve_followup(&followup, Some(&both));
+        assert!(output.is_continuation());
+        assert_eq!(
+            output.intent,
+            Some(IntentDecision::Business(Intent::Account))
+        );
+
+        let org = Uuid::new_v4();
+        let call = &both.calls[1];
+        let mut receipt = json!({"source":"psi-server","coverage":"complete","org_id":org,
+            "read_at":"2026-11-22T15:59:00Z","active":true,"roles":["warehouse_supervisor"]});
+        let (evidence, facts, _) = business::check_result(call, &receipt, None, org, None).unwrap();
+        assert_eq!(facts[0].value, "仓储主管");
+        assert!(evidence.current_cost(&receipt, org).is_ok());
+        assert!(business::check_result(call, &receipt, None, Uuid::new_v4(), None).is_err());
+        receipt["roles"] = json!(["warehouse_operator"]);
+        assert!(matches!(
+            evidence.current_cost(&receipt, org),
+            Err(Error::Hidden)
+        ));
+        receipt.as_object_mut().unwrap().remove("roles");
+        assert!(matches!(
+            business::check_result(call, &receipt, None, org, None),
+            Err(Error::SourceMissing)
+        ));
     }
 
     #[test]

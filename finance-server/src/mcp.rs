@@ -60,7 +60,7 @@ const TOOLS: &[FinanceTool] = &[
     FinanceTool {
         name: "finance_self_organization",
         scope: "finance.items.read",
-        description: "核验当前主体在本企业的有效财务成员身份",
+        description: "核验当前主体在本企业的有效财务成员身份及角色",
         resource: Resource::Member,
         fields: &[],
         required: &[],
@@ -349,7 +349,7 @@ impl ServerHandler for Mcp {
             return Err(mcp_error(Error::forbidden()));
         }
         let mut payload = if tool.name == "finance_self_organization" {
-            json!({"org_id":cred.org,"active":true})
+            json!({"org_id":cred.org,"active":true,"roles":actor.roles})
         } else if let Some(aggregate) = aggregate {
             let mut payload =
                 read::aggregate_open_items(&self.0, &mut tx, &actor, params, aggregate)

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct Request<'a> {
     question: &'a str,
     coverage: &'a str,
+    missing: &'a [String],
     facts: Vec<SourceFact<'a>>,
 }
 
@@ -14,6 +15,8 @@ struct SourceFact<'a> {
     id: usize,
     label: &'a str,
     value: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +32,8 @@ pub(crate) struct Explanation {
     // Any fact sent to the model can affect its reply, including uncited facts.
     input_facts: Vec<String>,
     coverage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missing: Option<Vec<String>>,
 }
 
 impl<'a> Request<'a> {
@@ -36,6 +41,7 @@ impl<'a> Request<'a> {
         Self {
             question,
             coverage: &answer.coverage,
+            missing: &answer.missing,
             facts: answer
                 .facts
                 .iter()
@@ -44,6 +50,7 @@ impl<'a> Request<'a> {
                     id: index + 1,
                     label: &fact.label,
                     value: &fact.value,
+                    unit: fact.unit.as_deref(),
                 })
                 .collect(),
         }
@@ -72,12 +79,17 @@ impl Explanation {
             text,
             input_facts: fact_keys(&answer.facts),
             coverage: answer.coverage.clone(),
+            missing: Some(answer.missing.clone()),
         }
     }
 
     pub fn matches(&self, answer: &Answer) -> bool {
         !self.input_facts.is_empty()
             && self.coverage == answer.coverage
+            && self
+                .missing
+                .as_ref()
+                .is_none_or(|missing| *missing == answer.missing)
             && self.input_facts == fact_keys(&answer.facts)
     }
 }
@@ -113,7 +125,9 @@ mod tests {
                 dependencies: vec![],
             });
         }
+        answer.missing.push("细项暂无记录".into());
         let request = Request::new("有没有更具体的原因？", &answer);
+        assert_eq!(request.missing, ["细项暂无记录"]);
         for ids in [json!([]), json!([0]), json!([1, 3])] {
             let draft =
                 serde_json::from_value(json!({"text":"未登记哪一项标签有误。", "fact_ids":ids}))
@@ -127,6 +141,9 @@ mod tests {
         assert_eq!(explanation.text, "单据未登记哪一项标签有误。");
         answer.facts.reverse();
         assert!(explanation.matches(&answer));
+        let gap = answer.missing.pop().unwrap();
+        assert!(!explanation.matches(&answer));
+        answer.missing.push(gap);
         answer.coverage = "partial".into();
         assert!(!explanation.matches(&answer));
         answer.coverage = "complete".into();
