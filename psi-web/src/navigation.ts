@@ -1,6 +1,6 @@
 import { agentPreferencesPath } from './config'
 
-const workbenchPaths = new Set(['/', '/warehouse/inventory', '/warehouse', '/quality', '/purchasing/receipts', '/sales', '/finance', '/finance/operations', '/activation', '/password/reset', '/access/accounts', '/access/inventory-members', '/access/finance-members', '/agent', agentPreferencesPath])
+const workbenchPaths = new Set(['/', '/warehouse/inventory', '/warehouse', '/quality', '/purchasing/receipts', '/sales', '/finance', '/finance/operations', '/activation', '/password/reset', '/access', '/access/accounts', '/access/organizations', '/access/inventory-members', '/access/finance-members', '/agent', agentPreferencesPath])
 const scopedFilters = ['warehouse', 'sku', 'quality', 'order', 'receipt', 'purchase_return', 'shipment', 'sales_return', 'instruction', 'payout_order', 'conversation']
 let accepted = { href: location.href, index: 0 }
 

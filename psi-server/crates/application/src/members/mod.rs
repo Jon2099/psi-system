@@ -1,3 +1,4 @@
+pub mod platform;
 mod write;
 use crate::command::{Error, Result};
 use chrono::Utc;
@@ -298,9 +299,7 @@ pub fn role_options(actor: &Member, target: Option<&Member>, admins: i64) -> Vec
         .map(|(code, label)| {
             let has = target.is_some_and(|m| m.roles.iter().any(|r| r == code));
             let own = target.is_some_and(|m| m.member_id == actor.member_id);
-            let can_add = !has
-                && !own
-                && (*code != "enterprise_admin" || target.is_none_or(|m| actor.can_restore(m)));
+            let can_add = !has && !own && *code != "enterprise_admin";
             let can_remove = has
                 && target.is_some_and(|m| {
                     m.roles.len() > 1 && (*code != "enterprise_admin" || m.can_remove_admin(admins))

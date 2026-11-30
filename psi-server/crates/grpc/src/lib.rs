@@ -75,6 +75,39 @@ impl Accounts {
         })
     }
 
+    pub async fn organization_admin(&self, token: &str) -> Result<Option<User>, AuthError> {
+        if token.is_empty() || token.len() > 8192 {
+            return Err(AuthError::Invalid);
+        }
+        let response = match self
+            .client
+            .clone()
+            .authorize_organization_admin(rpc::AuthorizeOrganizationAdminRequest {
+                token: token.into(),
+            })
+            .await
+        {
+            Ok(response) => response.into_inner(),
+            Err(status) if status.code() == tonic::Code::PermissionDenied => return Ok(None),
+            Err(status) if status.code() == tonic::Code::Unauthenticated => {
+                return Err(AuthError::Invalid);
+            }
+            Err(_) => return Err(AuthError::Unavailable),
+        };
+        if response.issuer != self.issuer {
+            return Err(AuthError::Invalid);
+        }
+        let sub = Uuid::parse_str(&response.subject)
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or(AuthError::Invalid)?;
+        Ok(Some(User {
+            iss: response.issuer,
+            sub,
+            org_id: None,
+        }))
+    }
+
     pub async fn eligible_member(
         &self,
         issuer: &str,

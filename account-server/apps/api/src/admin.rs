@@ -16,9 +16,60 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
+pub const ORGANIZATION_SCOPE: &str = "organization.admin";
+
+pub const ADMIN_AUDIENCE: &str = "psi-account-admin";
+
+pub fn platform_scope(scope: &str) -> bool {
+    matches!(scope, "openid" | "offline_access" | ORGANIZATION_SCOPE)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    Platform,
+    AccountOperator,
+    Business,
+}
+
+impl Authority {
+    pub fn for_request(audience: &str, mut scopes: impl Iterator<Item = impl AsRef<str>>) -> Self {
+        if audience != ADMIN_AUDIENCE {
+            Self::Business
+        } else if scopes.any(|scope| scope.as_ref() == ORGANIZATION_SCOPE) {
+            Self::Platform
+        } else {
+            Self::AccountOperator
+        }
+    }
+
+    pub fn database_value(self) -> &'static str {
+        match self {
+            Self::Platform => "platform",
+            Self::AccountOperator => "account_operator",
+            Self::Business => "business",
+        }
+    }
+}
+
+pub async fn audience_allowed(
+    db: &mut PgConnection,
+    subject: Uuid,
+    authority: Authority,
+) -> Reply<bool> {
+    Ok(sqlx::query_scalar(
+        "select case when $2='business' then
+           not exists(select 1 from account_admin where account_id=$1 and revoked_at is null and authority='platform')
+         else exists(select 1 from account_admin where account_id=$1 and revoked_at is null and authority=$2) end",
+    ).bind(subject).bind(authority.database_value()).fetch_one(db).await?)
+}
+
 pub fn routes() -> Router<App> {
     Router::new()
         .route("/admin/v1/me/access", get(access))
+        .route(
+            "/admin/v1/organization-admin-candidate",
+            get(organization_admin_candidate),
+        )
         .route("/admin/v1/accounts", get(list).post(create))
         .route("/admin/v1/accounts/:sub", get(detail))
         .route("/admin/v1/accounts/:sub/status", put(status))
@@ -52,23 +103,26 @@ pub async fn authorize(
     headers: &HeaderMap,
     permissions: &[&str],
 ) -> Reply<AccessClaims> {
-    let claims = bearer(headers)
-        .and_then(|token| {
-            app.keys
-                .verify_access(token, &app.issuer, "psi-account-admin")
-        })
+    authorize_token(app, db, bearer(headers), permissions).await
+}
+
+pub async fn authorize_token(
+    app: &App,
+    db: &mut PgConnection,
+    token: Option<&str>,
+    permissions: &[&str],
+) -> Reply<AccessClaims> {
+    let claims = token
+        .and_then(|token| app.keys.verify_access(token, &app.issuer, ADMIN_AUDIENCE))
         .ok_or_else(|| Failure::api(401, "UNAUTHENTICATED"))?;
     if !crate::token::active(db, &claims).await? {
         return Err(Failure::api(401, "UNAUTHENTICATED"));
     }
-    let granted: bool = sqlx::query_scalar(
-        "select exists(select 1 from account_admin
-        where account_id=$1 and revoked_at is null)",
-    )
-    .bind(claims.sub)
-    .fetch_one(db)
-    .await?;
-    if !granted
+    let authority = Authority::for_request(&claims.aud, claims.scope.split_ascii_whitespace());
+    if (authority == Authority::Platform
+        && !permissions.is_empty()
+        && permissions != [ORGANIZATION_SCOPE])
+        || (authority == Authority::AccountOperator && permissions.contains(&ORGANIZATION_SCOPE))
         || (!permissions.is_empty()
             && !claims
                 .scope
@@ -84,17 +138,23 @@ async fn access(State(app): State<App>, headers: HeaderMap) -> Reply<Json<Value>
     let mut db = app.db.acquire().await?;
     let claims = authorize(&app, &mut db, &headers, &[]).await?;
     let mut capabilities = Vec::new();
+    let authority = Authority::for_request(&claims.aud, claims.scope.split_ascii_whitespace());
     for scope in claims.scope.split_ascii_whitespace() {
         match scope {
-            "account.read" => capabilities.push("account.directory.read"),
-            "account.admin" => capabilities.extend([
+            "account.read" if authority == Authority::AccountOperator => {
+                capabilities.push("account.directory.read")
+            }
+            "account.admin" if authority == Authority::AccountOperator => capabilities.extend([
                 "account.create",
                 "account.status.write",
                 "account.activation.issue",
                 "account.password_reset.issue",
                 "account.login_name.write",
             ]),
-            "client.write" => capabilities.push("client.write"),
+            "client.write" if authority == Authority::AccountOperator => {
+                capabilities.push("client.write")
+            }
+            ORGANIZATION_SCOPE => capabilities.push(ORGANIZATION_SCOPE),
             _ => {}
         }
     }
@@ -105,6 +165,30 @@ async fn access(State(app): State<App>, headers: HeaderMap) -> Reply<Json<Value>
     Ok(Json(
         json!({"issuer": app.issuer, "sub":claims.sub,"capabilities":capabilities,"read_at":read_at}),
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateFilter {
+    login_name: String,
+}
+
+async fn organization_admin_candidate(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(filter): Query<CandidateFilter>,
+) -> Reply<Json<Value>> {
+    let mut db = app.db.acquire().await?;
+    authorize(&app, &mut db, &headers, &[ORGANIZATION_SCOPE]).await?;
+    let (_, key) =
+        login_name(&filter.login_name).ok_or_else(|| Failure::api(400, "INVALID_FILTER"))?;
+    let target: Option<(Uuid, String)> = sqlx::query_as(
+        "select a.id,a.login_name from account a where a.login_key=$1
+        and a.status='active' and a.activated_at is not null
+        and not exists(select 1 from account_admin p where p.account_id=a.id and p.revoked_at is null and p.authority='platform')",
+    ).bind(key).fetch_optional(&mut *db).await?;
+    let (sub, login_name) = target.ok_or_else(not_found)?;
+    Ok(Json(json!({"sub":sub,"login_name":login_name})))
 }
 
 pub fn details(app: &App, account: &Account) -> Value {

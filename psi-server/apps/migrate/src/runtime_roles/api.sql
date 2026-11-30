@@ -14,7 +14,7 @@ GRANT SELECT ON organization,member,member_role,member_capability,warehouse,ware
     psi_archive.outbox,psi_archive.consumer_inbox TO __ROLE__;
 
 GRANT INSERT ON audit_event,command_result,consumer_inbox,count_result,count_scope,inbox_conflict,
-    inspection,inspection_disposition,lot,member,member_directory_ref,member_role,opening_import,
+    inspection,inspection_disposition,lot,member,member_directory_ref,member_role,opening_import,organization,
     opening_import_row,outbox,partner,posting,purchase_order,purchase_order_line,recall_case,
     recall_contact,recall_disposition,recall_exposure,recall_lot,recall_review,receipt_source,
     rejected_trade_correction,report_dirty,report_snapshot,report_snapshot_row,reservation,

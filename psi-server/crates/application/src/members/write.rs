@@ -139,6 +139,10 @@ where
         sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM command_result WHERE org_id=$1 AND actor_ref=$2 AND command_type='member.create' AND idem_key=$3)")
             .bind(cmd.org).bind(admin.member_id.to_string()).bind(cmd.key).fetch_one(&mut *conn).await?
     };
+    let assigns_admin = input.roles.iter().any(|role| role == "enterprise_admin");
+    if !known && assigns_admin {
+        return Err(Error::Denied);
+    }
     let eligible = if known { Ok(false) } else { verify().await };
     let (mut tx, admin) = begin(pool, &cmd, None).await?;
     let id = Uuid::now_v7();
@@ -148,6 +152,9 @@ where
     {
         saved(raw)?
     } else {
+        if assigns_admin {
+            return Err(Error::Denied);
+        }
         if !eligible? {
             return Err(Error::Invalid);
         }
@@ -213,10 +220,7 @@ async fn authorize(
                 return Err(Error::Denied);
             }
             if !target.admin() && roles.iter().any(|x| x == "enterprise_admin") {
-                if !admin.can_restore(target) {
-                    return Err(Error::Denied);
-                }
-                grantable(db, org, admin, &target.warehouse_ids).await?;
+                return Err(Error::Denied);
             }
         }
         Change::Warehouses(ids) => {

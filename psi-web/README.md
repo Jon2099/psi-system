@@ -13,7 +13,7 @@ npm test
 npm run build
 ```
 
-部署 `dist/` 到登记的 HTTPS 工作台站点。页面路由回退到 `index.html`。静态资源和 API 各自使用对应的网关路由。仓储作业使用 `/warehouse`，质量管理使用 `/quality`，财务办理使用 `/finance/operations`，企业和财务成员分别使用 `/access/inventory-members` 和 `/access/finance-members`。 [公网网关](../psi-server/docs/分布式部署与运行.md#公网-https-网关)
+部署 `dist/` 到登记的 HTTPS 工作台站点。页面路由回退到 `index.html`。静态资源和 API 各自使用对应的网关路由。仓储作业使用 `/warehouse`，质量管理使用 `/quality`，财务办理使用 `/finance/operations`，管理员从 `/access` 进入首个有权访问的后台。超级管理员使用 `/access/organizations` 新建企业、分配企业管理员或恢复管理入口。账号运维人员使用 `/access/accounts` 管理登录账号。企业管理员使用 `/access/inventory-members`，拥有当前企业财务管理权限的管理员可使用 `/access/finance-members`。 [公网网关](../psi-server/docs/分布式部署与运行.md#公网-https-网关)
 
 | 构建变量 | 默认值与用途 |
 | --- | --- |
@@ -21,7 +21,7 @@ npm run build
 | `VITE_OIDC_CLIENT_ID` | 默认 `psi-web`。登记为 OIDC 公共客户端，配置工作台站点上的完整回调和退出 URI。 |
 | `VITE_PSI_PATH` | 默认同源 `/api/v1`，由工作台网关转发到进销存的 `/api/v1`。 |
 | `VITE_FINANCE_PATH` | 可选同源路径，例如 `/finance/api/v1`。网关去掉 `/finance` 后转发到财务的 `/api/v1`。启用后为客户端增加 `finance-api` 受众。 |
-| `VITE_ACCOUNT_ADMIN_PATH`、`VITE_ACCOUNT_ADMIN_RESOURCE` | 管理接口默认使用同源 `/admin/v1`，资源默认是签发方的 `/resources/psi-account-admin`。为工作台公共客户端登记 `psi-account-admin` 受众。账号管理员从 `/access/accounts` 登录。普通成员即便使用同一客户端，也须通过账号中心的全局管理员检查。 |
+| `VITE_ACCOUNT_ADMIN_PATH`、`VITE_ACCOUNT_ADMIN_RESOURCE` | 管理接口默认使用同源 `/admin/v1`，资源默认是签发方的 `/resources/psi-account-admin`。为工作台公共客户端登记 `psi-account-admin` 受众。超级管理员从 `/access/organizations` 登录，账号运维人员从 `/access/accounts` 登录。账号中心按账号角色和 scope 校验授权。 |
 | `VITE_AGENT_PATH` | 可选同源路径，例如 `/agent/api/v1`。网关剥离 `/agent` 后转发，并在 API 配置同一公网前缀。 |
 | `VITE_AGENT_SCOPES`、`VITE_AGENT_RESOURCE` | 按已开启的源域登记只读 scopes 和 `agent-api` 资源 URI。客户端需登记为持钥模式，可加入 `offline_access` 以续期浏览器内存会话。 |
 | `VITE_PSI_RESOURCE`、`VITE_FINANCE_RESOURCE` | 默认使用签发方的 `/resources/psi-api` 和 `/resources/finance-api`。账号服务另有资源映射时填写已登记的 URI。 |

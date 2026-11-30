@@ -280,6 +280,15 @@ pub async fn token(
         }
         scopes.retain(|scope| requested.contains(scope.as_str()));
     }
+    let authority = crate::admin::Authority::for_request(&grant.audience, grant.scopes.iter());
+    if !crate::admin::audience_allowed(&mut tx, session.account_id, authority).await?
+        || crate::admin::Authority::for_request(&grant.audience, scopes.iter()) != authority
+    {
+        return Err(invalid_grant());
+    }
+    if authority == crate::admin::Authority::Platform {
+        scopes.retain(|scope| crate::admin::platform_scope(scope));
+    }
     let mut nonce = None;
     let mut previous = None;
     let at = now(&mut tx).await?;
@@ -459,6 +468,9 @@ pub async fn active(db: &mut PgConnection, claims: &AccessClaims) -> Reply<bool>
         join client_audience ca on ca.client_id=g.client_id and ca.audience=g.audience
         where g.id=$1 and s.id=$2 and a.id=$3 and c.client_id=$4 and g.audience=$5
         and a.status='active' and a.activated_at is not null and c.enabled and ca.enabled
+        and case when $8='business' then
+            not exists(select 1 from account_admin p where p.account_id=a.id and p.revoked_at is null and p.authority='platform')
+          else exists(select 1 from account_admin p where p.account_id=a.id and p.revoked_at is null and p.authority=$8) end
         and g.dpop_jkt is not distinct from $7 and g.revoked_at is null and s.revoked_at is null and s.expires_at>clock_timestamp())",
     )
     .bind(claims.grant_id)
@@ -468,6 +480,7 @@ pub async fn active(db: &mut PgConnection, claims: &AccessClaims) -> Reply<bool>
     .bind(&claims.aud)
     .bind(claims.exp)
     .bind(claims.cnf.as_ref().map(|c| c.jkt.as_str()))
+    .bind(crate::admin::Authority::for_request(&claims.aud, claims.scope.split_ascii_whitespace()).database_value())
     .fetch_one(db)
     .await?)
 }

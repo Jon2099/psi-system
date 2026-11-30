@@ -9,6 +9,7 @@ mod lot;
 pub mod mcp;
 mod members;
 mod opening;
+mod platform;
 mod purchase;
 mod recall;
 mod receipt;
@@ -415,6 +416,7 @@ pub fn router_with_metrics(
         .route_layer(middleware::from_fn_with_state(app.clone(), authenticate));
     Ok(Router::new()
         .nest("/api/v1", private)
+        .merge(platform::routes(&app))
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
         .route("/health/ready", get(ready))
         .layer(middleware::from_fn_with_state(metrics, trace_request))
@@ -709,7 +711,7 @@ async fn authenticate(
         .ok_or(Error::Unauthenticated)?;
     let user = app
         .accounts
-        .verify(token, req.method() != axum::http::Method::GET)
+        .verify(token, true)
         .await
         .map_err(|e| match e {
             AuthError::Invalid => Error::Unauthenticated,

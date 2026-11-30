@@ -93,13 +93,20 @@ function resource(domain: Authorization['domain']): string {
   return configured || `${issuers.account}/resources/${audiences[domain]}`
 }
 
-async function authorizationUrl(flow: Authorization, silent: boolean): Promise<URL> {
+function platformAuthorization(flow: Authorization): boolean {
+  return new URL(flow.returnPath, location.origin).pathname !== '/access/accounts'
+}
+
+async function authorizationUrl(flow: Authorization, silent: boolean, organizationAdmin = platformAuthorization(flow)): Promise<URL> {
   const server = await discovery()
   const url = new URL(server.authorization_endpoint!)
   const scopes = ['openid']
   if (flow.domain === 'agent') scopes.push(...agentScopes.split(/\s+/).filter(Boolean))
   else {
-    if (flow.domain === 'account') scopes.push('account.admin', 'account.read')
+    if (flow.domain === 'account') {
+      if (organizationAdmin) scopes.push('organization.admin')
+      else scopes.push('account.admin', 'account.read')
+    }
     if (flow.domain !== 'account' && server.scopes_supported?.includes(loginNameScope)) scopes.push(loginNameScope)
     if (import.meta.env.VITE_BUSINESS_REFRESH !== 'false' && server.scopes_supported?.includes('offline_access')) scopes.push('offline_access')
   }
@@ -311,9 +318,9 @@ export function authorizeAdditional(domain: Domain, signal: AbortSignal): Promis
   return popupAuthorization(transaction(domain), signal, exchange)
 }
 
-async function resumeCallback(flow: Authorization, grantId: string, signal: AbortSignal): Promise<URL> {
+async function resumeCallback(flow: Authorization, grantId: string, signal: AbortSignal, organizationAdmin = platformAuthorization(flow)): Promise<URL> {
   if (!uuid.test(grantId)) throw new AuthorizationResumeRejected()
-  const authorize = await authorizationUrl(flow, true)
+  const authorize = await authorizationUrl(flow, true, organizationAdmin)
   const body = authorize.searchParams
   body.set('grant_id', grantId)
   const endpoint = new URL(authorize)
@@ -339,7 +346,13 @@ export async function resumeBusiness(
   domain: Domain, grantId: string, expected: Identity, signal: AbortSignal,
 ): Promise<Credential> {
   const flow = transaction(domain)
-  const credential = await exchange(flow, await resumeCallback(flow, grantId, signal))
+  const callback = await resumeCallback(flow, grantId, signal).catch((cause: unknown) => {
+    if (domain === 'account' && cause instanceof AuthorizationResumeRejected && ['consent_required', 'access_denied'].includes(cause.message)) {
+      return resumeCallback(flow, grantId, signal, !platformAuthorization(flow))
+    }
+    throw cause
+  })
+  const credential = await exchange(flow, callback)
   signal.throwIfAborted()
   if (credential.subject !== expected.subject || credential.sessionId !== expected.sessionId) {
     throw new AuthorizationResumeRejected()

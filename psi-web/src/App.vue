@@ -4,6 +4,7 @@ import type { AgentCredential, Context } from './agent-api'
 import type { Access, Credential, Domain, Organization, Workspace } from './types'
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { allPages, ApiError, message, request } from './api'
+import { isAdminDenied } from './admin-directory'
 import { AgentApi, agentError } from './agent-api'
 import { AgentKeyUnavailable } from './agent-keys'
 import { businessReceiptStorage, claimBusinessReceipt, clearBusinessReceipts } from './business-receipts'
@@ -13,7 +14,8 @@ import { agentPath, agentPreferencesPath, serviceNames, servicePaths } from './c
 import { acceptLocation, clearScopedFilters, isWorkbenchPath, locationChanged, navigate, restoreAcceptedLocation } from './navigation'
 import AgentView from './AgentView.vue'
 import AccountPassword from './AccountPassword.vue'
-import { accountResources } from './account-operations'
+import AccountOperations from './AccountOperations.vue'
+import OrganizationOperations from './OrganizationOperations.vue'
 import { financeResources } from './finance-operations'
 import OperationsPanel from './OperationsPanel.vue'
 import { warehouseResources } from './stock-operations'
@@ -31,12 +33,26 @@ const directories = shallowRef<Partial<Record<Domain, Organization[]>>>({})
 const failure = shallowRef<Partial<Record<Domain, string>>>({})
 const loadingDomains = shallowRef<Domain[]>([])
 const orgId = ref(new URLSearchParams(location.search).get('org') || '')
+const accessPath = '/access'
 const accountAdminPath = '/access/accounts'
+const organizationAdminPath = '/access/organizations'
+const isAccountAdminPath = (path: string) => path === accountAdminPath || path === organizationAdminPath
+const organizationAdminPage = ref(location.pathname === organizationAdminPath)
+const inventoryMemberPath = '/access/inventory-members'
+const financeMemberPath = '/access/finance-members'
+const accessLanding = ref(location.pathname === accessPath)
+const adminNavOpen = ref(false)
 const passwordSetup = ref(location.pathname === '/activation' || location.pathname === '/password/reset')
 const resetPassword = ref(location.pathname === '/password/reset')
-const domain = ref<Domain>(location.pathname === accountAdminPath ? 'account'
-  : (location.pathname.startsWith('/finance') || location.pathname === '/access/finance-members') ? 'finance' : availableDomains[0] ?? 'psi')
-const visibleLoginDomains = computed<Domain[]>(() => domain.value === 'account' && servicePaths.account ? ['account'] : availableDomains)
+const domain = ref<Domain>(isAccountAdminPath(location.pathname) ? 'account'
+  : location.pathname === inventoryMemberPath ? 'psi'
+    : (location.pathname.startsWith('/finance') || location.pathname === financeMemberPath) ? 'finance' : availableDomains[0] ?? 'psi')
+const locationIsAccountDirectory = computed(() => inAccess.value && !accessLanding.value && domain.value === 'account' && !organizationAdminPage.value)
+const visibleLoginDomains = computed<Domain[]>(() => {
+  if (accessLanding.value) return authorizationDomains
+  if (inAccess.value) return servicePaths[domain.value] ? [domain.value] : []
+  return availableDomains
+})
 type AgentPage = 'conversation' | 'preferences'
 function currentAgentPage(): AgentPage | undefined {
   if (location.pathname === agentPreferencesPath) return 'preferences'
@@ -66,26 +82,32 @@ const agentNotice = ref('')
 const agentPending = ref(false)
 let agentScope = new AbortController()
 type PsiModule = 'inventory' | 'purchase' | 'sales' | 'members' | 'warehouse' | 'quality' | 'finance-operations'
-const psiPaths: Record<PsiModule, string> = { inventory: '/warehouse/inventory', purchase: '/purchasing/receipts', sales: '/sales', members: '/access/inventory-members', warehouse: '/warehouse', quality: '/quality', 'finance-operations': '/finance/operations' }
+const psiPaths: Record<PsiModule, string> = { inventory: '/warehouse/inventory', purchase: '/purchasing/receipts', sales: '/sales', members: inventoryMemberPath, warehouse: '/warehouse', quality: '/quality', 'finance-operations': '/finance/operations' }
 function currentPsiModule(): PsiModule {
   if (location.pathname === psiPaths.purchase) return 'purchase'
   if (location.pathname === psiPaths.sales) return 'sales'
   if (location.pathname === psiPaths.warehouse) return 'warehouse'
   if (location.pathname === psiPaths.quality) return 'quality'
   if (location.pathname === psiPaths['finance-operations']) return 'finance-operations'
-  if ([psiPaths.members, '/access/finance-members'].includes(location.pathname)) return 'members'
+  if ([psiPaths.members, financeMemberPath].includes(location.pathname)) return 'members'
   return 'inventory'
 }
 const psiModule = ref(currentPsiModule())
+const inAccess = computed(() => !missingPage.value && !agentPage.value && (
+  accessLanding.value || domain.value === 'account' || psiModule.value === 'members'
+))
+const accessHeading = computed(() => accessLanding.value ? '管理员后台' : domain.value === 'account' ? (organizationAdminPage.value ? '超级管理员后台' : '账号运维后台') : '企业管理员后台')
 const payoutOrder = ref(location.pathname === '/finance' ? new URLSearchParams(location.search).get('payout_order') || '' : '')
 const purchasePage = ref<InstanceType<typeof PurchaseReceipts>>()
 const financePage = ref<InstanceType<typeof FinanceAccess>>()
 const operationsPage = ref<InstanceType<typeof OperationsPanel>>()
 const memberPage = ref<InstanceType<typeof MemberOperations>>()
+const accountPage = ref<InstanceType<typeof AccountOperations>>()
+const organizationPage = ref<InstanceType<typeof OrganizationOperations>>()
 const salesPage = ref<InstanceType<typeof SalesFulfillment>>()
 
 function canLeave(): boolean {
-  return (purchasePage.value?.canLeave() ?? true) && (financePage.value?.canLeave() ?? true) && (salesPage.value?.canLeave() ?? true) && (memberPage.value?.canLeave() ?? true) && (operationsPage.value?.canLeave() ?? true)
+  return (purchasePage.value?.canLeave() ?? true) && (financePage.value?.canLeave() ?? true) && (salesPage.value?.canLeave() ?? true) && (memberPage.value?.canLeave() ?? true) && (accountPage.value?.canLeave() ?? true) && (organizationPage.value?.canLeave() ?? true) && (operationsPage.value?.canLeave() ?? true)
 }
 const notice = ref('')
 const pending = ref(false)
@@ -132,25 +154,71 @@ const purchaseAccess = computed(() => !!psiAccess.value?.capabilities.includes('
 const salesAccess = computed(() => !!psiAccess.value?.capabilities.includes('sales.read'))
 const warehouseAccess = computed(() => warehouseResources.some(section => psiAccess.value?.capabilities.includes(section.capability)))
 const qualityAccess = computed(() => !!psiAccess.value?.capabilities.includes('inspection.read'))
-const memberAccess = computed(() => !!psiAccess.value?.capabilities.includes('member.manage'))
-const accountPermissions = shallowRef<Access & { member_id: string }>()
+const memberAccess = computed(() => !!psiAccess.value?.capabilities.some(item => item === 'member.read' || item === 'member.manage'))
+const accountPermissions = shallowRef<{ sub: string, capabilities: string[] }>()
+const accountAccessPending = ref(false)
+const accountAccessError = ref('')
+const accountAccessRefresh = ref(0)
+const financeAccessPending = ref(false)
+const financeAccessError = ref('')
 const financePermissions = shallowRef<Access>()
-const accountAccess = computed(() => !!accountPermissions.value?.capabilities.includes('account.directory.read'))
+const accountDirectoryAccess = computed(() => !!accountPermissions.value?.capabilities.some(item => item === 'account.directory.read' || item === 'account.create'))
+const organizationAccess = computed(() => !!accountPermissions.value?.capabilities.includes('organization.admin'))
+const platformOnly = computed(() => organizationAccess.value || domain.value === 'account' && organizationAdminPage.value)
+watch(organizationAccess, allowed => {
+  if (allowed && !organizationAdminPage.value && !passwordSetup.value) openAccountAdmin(organizationAdminPath)
+})
+const accountAccess = computed(() => accountDirectoryAccess.value || organizationAccess.value)
 const financeMemberAccess = computed(() => !!financePermissions.value?.capabilities.includes('member.directory.read'))
 const financeOperationsAccess = computed(() => financeResources.some(section => financePermissions.value?.capabilities.includes(section.capability)))
 const financePaymentAccess = ref(false)
 const canOpenPurchasePayment = computed(() => financePaymentAccess.value && workspace.value?.domains.includes('psi'))
 const financeAccessRefresh = ref(0)
 
+const enterpriseAdminLinks = computed(() => [
+  ...(memberAccess.value ? [{ path: inventoryMemberPath, domain: 'psi' as const, label: '进销存成员' }] : []),
+  ...(financeMemberAccess.value ? [{ path: financeMemberPath, domain: 'finance' as const, label: '财务岗位' }] : []),
+])
+const accessPending = computed(() => accountAccessPending.value || psiAccessPending.value || financeAccessPending.value || !!loadingDomains.value.length)
+
+function recheckEnterpriseAdmin() {
+  if (domain.value === 'psi') {
+    psiAccess.value = undefined
+    psiAccessRefresh.value++
+  }
+  else {
+    financePermissions.value = undefined
+    financeAccessRefresh.value++
+  }
+}
+
+function enterpriseAdminHref(path: string): string {
+  const url = new URL(path, location.origin)
+  if (orgId.value) url.searchParams.set('org', orgId.value)
+  return url.pathname + url.search
+}
+
+watch([accessLanding, initialized, accessPending, accountAccess, enterpriseAdminLinks], () => {
+  if (!inAccess.value || !accessLanding.value || !initialized.value || accessPending.value) return
+  const source = accountAccess.value ? 'account' : enterpriseAdminLinks.value[0]?.domain
+  if (!source) return
+  accessLanding.value = false
+  organizationAdminPage.value = source === 'account' && !!organizationAccess.value && !accountDirectoryAccess.value
+  domain.value = source
+  psiModule.value = 'members'
+  updateUrl(false)
+})
+
 function updateUrl(clearFilters = true, mode: 'push' | 'replace' = 'replace'): void {
   const url = new URL(location.href)
   url.pathname = agentPage.value === 'preferences' ? agentPreferencesPath
     : agentPage.value === 'conversation' ? '/agent'
-    : domain.value === 'account' ? accountAdminPath
-    : domain.value === 'finance' ? (psiModule.value === 'members' ? '/access/finance-members'
+    : accessLanding.value ? accessPath
+    : domain.value === 'account' ? (organizationAdminPage.value ? organizationAdminPath : accountAdminPath)
+    : domain.value === 'finance' ? (psiModule.value === 'members' ? financeMemberPath
       : psiModule.value === 'finance-operations' ? psiPaths['finance-operations'] : '/finance')
       : psiPaths[psiModule.value]
-  if (orgId.value && domain.value !== 'account') url.searchParams.set('org', orgId.value)
+  if (orgId.value && (domain.value !== 'account' || accessLanding.value)) url.searchParams.set('org', orgId.value)
   else url.searchParams.delete('org')
   if (clearFilters) clearScopedFilters(url)
   if (agentPage.value && agentConversation.value) url.searchParams.set('conversation', agentConversation.value)
@@ -170,6 +238,7 @@ function restoreLocation(): void {
     return
   }
   acceptLocation()
+  adminNavOpen.value = false
   const nextAgentPage = currentAgentPage()
   if (!agentPage.value || !nextAgentPage) {
     scope.abort()
@@ -179,17 +248,19 @@ function restoreLocation(): void {
   passwordSetup.value = url.pathname === '/activation' || url.pathname === '/password/reset'
   resetPassword.value = url.pathname === '/password/reset'
   if (nextAgentPage || !isWorkbenchPath(url.pathname) || agentOverPurchase.value) agentPanel.value = undefined
-  if (url.pathname !== accountAdminPath && url.searchParams.get('org') !== (orgId.value || null)) {
+  if (!isAccountAdminPath(url.pathname) && url.searchParams.get('org') !== (orgId.value || null)) {
     clearScopedFilters(url)
     if (orgId.value) url.searchParams.set('org', orgId.value)
     else url.searchParams.delete('org')
     navigate(url)
   }
   missingPage.value = !isWorkbenchPath(url.pathname)
+  accessLanding.value = url.pathname === accessPath
+  organizationAdminPage.value = url.pathname === organizationAdminPath
   agentPage.value = nextAgentPage
   psiModule.value = currentPsiModule()
-  if (url.pathname === accountAdminPath) domain.value = 'account'
-  else if (url.pathname === '/finance' || url.pathname === '/access/finance-members' || url.pathname === psiPaths['finance-operations']) domain.value = 'finance'
+  if (isAccountAdminPath(url.pathname)) domain.value = 'account'
+  else if (url.pathname === '/finance' || url.pathname === financeMemberPath || url.pathname === psiPaths['finance-operations']) domain.value = 'finance'
   else if (url.pathname === psiPaths[psiModule.value]) domain.value = 'psi'
   else if (url.pathname === '/') domain.value = workspace.value?.domains[0] ?? availableDomains[0] ?? 'psi'
   payoutOrder.value = url.pathname === '/finance' ? url.searchParams.get('payout_order') || '' : ''
@@ -207,27 +278,40 @@ function selectOrg(id: string): void {
   const entry = organizations.value.find(o => o.id === id)
   payoutOrder.value = ''
   orgId.value = entry?.id || ''
-  if (entry?.domains.length && !entry.domains.includes(domain.value)) domain.value = entry.domains[0]
+  if (!inAccess.value && entry?.domains.length && !entry.domains.includes(domain.value)) domain.value = entry.domains[0]
   missingPage.value = false
   updateUrl()
 }
 
 function chooseDomain(value: Domain, module: PsiModule = 'inventory', order = '', source?: URL): void {
-  if (!source && !missingPage.value && !agentPage.value && domain.value === value && psiModule.value === module && payoutOrder.value === order) return
+  if (!source && !accessLanding.value && !missingPage.value && !agentPage.value && domain.value === value && psiModule.value === module && payoutOrder.value === order) return
   if (!canLeave()) return
+  adminNavOpen.value = false
   scope.abort()
   scope = new AbortController()
   missingPage.value = false
+  accessLanding.value = false
   agentPage.value = undefined
   if (agentOverPurchase.value) agentPanel.value = undefined
   domain.value = value
   psiModule.value = module
   payoutOrder.value = order
   if (source) {
+    organizationAdminPage.value = source.pathname === organizationAdminPath
     navigate(source, 'push')
     navigationRevision.value += 1
   }
   else updateUrl(true, 'push')
+}
+
+function openAccountAdmin(path: string) {
+  if (location.pathname !== path) chooseDomain('account', 'members', '', new URL(path, location.origin))
+}
+
+function openEnterpriseAdmin() {
+  if (inAccess.value && !accessLanding.value && domain.value !== 'account') return
+  const target = enterpriseAdminLinks.value[0]
+  if (target) chooseDomain(target.domain, 'members')
 }
 
 function openStockSource(href: string | undefined): void {
@@ -395,7 +479,7 @@ function dropDomain(source: Domain, explanation: string, rejectedMutation = fals
 }
 
 async function read<T>(source: Domain, org: string | undefined, path: string, signal: AbortSignal,
-  query?: Query, mutation?: Mutation, navigationScoped = true,
+  query?: Query, mutation?: Mutation, navigationScoped = true, gateway: Domain = source,
 ): Promise<T> {
   if (org && orgId.value !== org) throw new DOMException('Organization changed', 'AbortError')
   const credential = credentials.value[source]
@@ -405,7 +489,7 @@ async function read<T>(source: Domain, org: string | undefined, path: string, si
     await credential.renew?.(session.signal).catch(() => {})
     scoped.throwIfAborted()
     const token = credential.accessToken
-    const value = await request<T>(source, credential, path, org, scoped, query, mutation).catch(async error => {
+    const value = await request<T>(source, credential, path, org, scoped, query, mutation, gateway).catch(async error => {
       if (!(error instanceof ApiError && error.status === 401)) throw error
       if (credentials.value[source] !== credential) throw error
       scoped.throwIfAborted()
@@ -413,7 +497,7 @@ async function read<T>(source: Domain, org: string | undefined, path: string, si
       scoped.throwIfAborted()
       if (credentials.value[source] !== credential || credential.accessToken === token) throw error
       scheduleExpiry()
-      return request<T>(source, credential, path, org, scoped, query, mutation)
+      return request<T>(source, credential, path, org, scoped, query, mutation, gateway)
     })
     scoped.throwIfAborted()
     if (credentials.value[source] !== credential || (org && orgId.value !== org)) {
@@ -452,31 +536,44 @@ watch([() => workspace.value?.domains.includes('psi') ? orgId.value : '',
 watch([orgId, () => credentials.value.finance, () => workspace.value?.domains.includes('finance'), financeAccessRefresh],
   ([org, credential, enabled], _, onCleanup) => {
     financePaymentAccess.value = false
+    financeAccessPending.value = false
+    financeAccessError.value = ''
     if (!credential || !enabled || financePermissions.value?.org_id !== org) financePermissions.value = undefined
     if (!org || !credential || !enabled) return
+    financeAccessPending.value = true
     const request = new AbortController()
     onCleanup(() => request.abort())
-    void read<Access>('finance', org, 'me/access', request.signal).then(access => {
+    void read<Access>('finance', org, 'me/access', request.signal, undefined, undefined, false).then(access => {
       if (!request.signal.aborted) {
         financePaymentAccess.value = access.capabilities.includes('settlement.create')
         financePermissions.value = access
       }
     }).catch(error => {
-      if (!request.signal.aborted && error instanceof ApiError && [401, 403].includes(error.status)) financePermissions.value = undefined
+      if (!request.signal.aborted) {
+        if (isAdminDenied(error)) financePermissions.value = undefined
+        financeAccessError.value = message(error)
+      }
+    }).finally(() => {
+      if (!request.signal.aborted) financeAccessPending.value = false
     })
   }, { flush: 'sync', immediate: true })
 
-watch(() => credentials.value.account, (credential, _, onCleanup) => {
+watch([() => credentials.value.account, accountAccessRefresh], ([credential], _, onCleanup) => {
   accountPermissions.value = undefined
+  accountAccessError.value = ''
+  accountAccessPending.value = !!credential
   if (!credential) return
   const active = new AbortController()
   onCleanup(() => active.abort())
   void read<{ sub: string, capabilities: string[] }>('account', undefined, 'me/access', active.signal).then(value => {
-    if (!active.signal.aborted) accountPermissions.value = { org_id: '', roles: [], field_access: {}, member_id: value.sub, capabilities: value.capabilities }
+    if (!active.signal.aborted) accountPermissions.value = value
   }).catch(error => {
-    if (!active.signal.aborted) failure.value = { ...failure.value, account: message(error) }
+    if (!active.signal.aborted) accountAccessError.value = error instanceof ApiError && error.status === 403
+      ? '当前账号没有超级管理员权限。' : message(error)
+  }).finally(() => {
+    if (!active.signal.aborted) accountAccessPending.value = false
   })
-})
+}, { flush: 'sync' })
 
 async function openPurchasePayment(order: string): Promise<void> {
   if (!canOpenPurchasePayment.value || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(order)) return
@@ -520,7 +617,7 @@ async function loadDirectory(source: Domain): Promise<void> {
       : organizations.value[0]
     if (!initial) return
     orgId.value = initial.id
-    if (!initial.domains.includes(domain.value)) domain.value = initial.domains[0]
+    if (!inAccess.value && !initial.domains.includes(domain.value)) domain.value = initial.domains[0]
     updateUrl(false)
   }
   catch (error) {
@@ -690,6 +787,8 @@ onMounted(async () => {
     active.throwIfAborted()
     acceptLocation()
     missingPage.value = !isWorkbenchPath(location.pathname)
+    accessLanding.value = location.pathname === accessPath
+    organizationAdminPage.value = location.pathname === organizationAdminPath
     if (missingPage.value) return
     if (result) {
       rememberSession(result.domain)
@@ -708,7 +807,7 @@ onMounted(async () => {
       const remembered = grants ? null : rememberedDomain()
       if (grants) await restoreAuthorizations(grants, active)
       else if (remembered) {
-        const requested = location.pathname === '/' || agentPage.value ? remembered : domain.value
+        const requested = location.pathname === '/' || accessLanding.value || agentPage.value ? remembered : domain.value
         const source = servicePaths[requested] ? requested : availableDomains[0]
         if (source) await signIn(source, true, active)
       }
@@ -717,7 +816,7 @@ onMounted(async () => {
   catch {
     if (!active.aborted) {
       forgetSession()
-      if (callback && location.pathname === accountAdminPath) domain.value = 'account'
+      if (callback && isAccountAdminPath(location.pathname)) domain.value = 'account'
       if (hasPendingLogout()) logoutState.value = 'retry'
       else notice.value = '登录或退出确认未完成，请重新登录。'
     }
@@ -740,10 +839,10 @@ onUnmounted(() => {
   void clearAgent()
 })
 
-function scopedReader(source: Domain, navigationScoped = true) {
+function scopedReader(source: Domain, navigationScoped = true, gateway: Domain = source) {
   return computed(() => {
     const selected = source === 'account' ? undefined : orgId.value
-    return <T>(path: string, signal: AbortSignal, query?: Query) => read<T>(source, selected, path, signal, query, undefined, navigationScoped)
+    return <T>(path: string, signal: AbortSignal, query?: Query) => read<T>(source, selected, path, signal, query, undefined, navigationScoped, gateway)
   })
 }
 const readInventory = scopedReader('psi')
@@ -764,7 +863,7 @@ const agentPanelProps = computed(() => {
   }
 })
 const readFinance = scopedReader('finance')
-function scopedWriter(source: Domain) {
+function scopedWriter(source: Domain, gateway: Domain = source) {
   return computed(() => {
     const selected = source === 'account' ? undefined : orgId.value
     return async <T>(path: string, key: string, body: string, signal: AbortSignal, method: 'POST' | 'PUT' = 'POST'): Promise<T> => {
@@ -773,14 +872,14 @@ function scopedWriter(source: Domain) {
       const active = session.signal
       const storage = businessReceiptStorage()
       const receipt = storage ? await claimBusinessReceipt(
-        storage, [credential.subject, credential.sessionId, source, selected ?? '', method === 'POST' ? path : `PUT ${path}`], body, key,
+        storage, [credential.subject, credential.sessionId, source, ...(gateway === source ? [] : [gateway]), selected ?? '', method === 'POST' ? path : `PUT ${path}`], body, key,
       ).catch(() => undefined) : undefined
       if (active.aborted || signal.aborted || (selected !== undefined && orgId.value !== selected) || credentials.value[source] !== credential) {
         if (!receipt?.recovered) receipt?.settle()
         throw new DOMException('Authorization changed', 'AbortError')
       }
       try {
-        const result = await read<T>(source, selected, path, signal, undefined, { key: receipt?.key ?? key, body, method })
+        const result = await read<T>(source, selected, path, signal, undefined, { key: receipt?.key ?? key, body, method }, true, gateway)
         receipt?.settle()
         return result
       }
@@ -797,17 +896,19 @@ const writePurchase = scopedWriter('psi')
 const writeFinance = scopedWriter('finance')
 const readAccount = scopedReader('account')
 const writeAccount = scopedWriter('account')
+const readOrganizations = scopedReader('account', true, 'psi')
+const writeOrganizations = scopedWriter('account', 'psi')
 </script>
 
 <template>
   <AccountPassword v-if="passwordSetup" :reset="resetPassword" />
   <template v-else>
   <a href="#main" class="skip">跳到内容</a>
-  <div class="shell"  :class="{ 'signed-out': !signedIn }">
+  <div class="shell"  :class="{ 'signed-out': !signedIn, 'admin-shell': inAccess && signedIn }">
     <header class="topbar">
-      <a href="/" class="brand" aria-label="PSI 进销存工作台"><span class="mark" aria-hidden="true" /> PSI 进销存</a>
+      <a :href="platformOnly ? organizationAdminPath : '/'" class="brand" aria-label="PSI 进销存工作台"><span class="mark" aria-hidden="true" /> PSI 进销存</a>
       <div v-if="signedIn" class="context">
-        <div v-if="domain !== 'account'" class="organization-picker">
+        <div v-if="!platformOnly && (domain !== 'account' || accessLanding)" class="organization-picker">
           <label for="organization">当前企业</label>
           <select id="organization" aria-label="当前企业" :value="orgId" @change="selectOrg(($event.target as HTMLSelectElement).value)">
             <option value="" disabled>请选择企业</option>
@@ -816,8 +917,8 @@ const writeAccount = scopedWriter('account')
             </option>
           </select>
         </div>
-        <span v-if="domain !== 'account'" class="topbar-divider" aria-hidden="true" />
-        <button v-if="agentPath && workspace" type="button" class="agent-entry quiet" :aria-current="agentPage ? 'page' : undefined" @click="openAgentPage()">
+        <span v-if="!platformOnly && (domain !== 'account' || accessLanding)" class="topbar-divider" aria-hidden="true" />
+        <button v-if="!platformOnly && agentPath && workspace" type="button" class="agent-entry quiet" :aria-current="agentPage ? 'page' : undefined" @click="openAgentPage()">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>
           <span>经营对话</span>
         </button>
@@ -829,7 +930,13 @@ const writeAccount = scopedWriter('account')
       </div>
     </header>
     <aside class="sidebar" aria-label="模块">
-      <nav v-if="signedIn" aria-label="业务模块">
+      <button v-if="signedIn && inAccess" type="button" class="admin-nav-toggle"
+        :aria-expanded="adminNavOpen" aria-controls="workbench-modules" @click="adminNavOpen = !adminNavOpen">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+        工作台模块
+      </button>
+      <nav v-if="signedIn" id="workbench-modules" :class="{ 'admin-nav-open': adminNavOpen }" aria-label="业务模块">
+        <template v-if="!platformOnly">
         <button v-if="inventoryAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && psiModule === 'inventory' ? 'page' : undefined" @click="chooseDomain('psi')">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5M12 22V12" /></svg>
           <span>库存余额</span>
@@ -848,18 +955,25 @@ const writeAccount = scopedWriter('account')
         </button>
         <button v-if="financeOperationsAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'finance' && psiModule === 'finance-operations' ? 'page' : undefined"
           @click="chooseDomain('finance', 'finance-operations')">财务办理</button>
-        <button v-if="accountAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'account' ? 'page' : undefined"
-          @click="chooseDomain('account')">账号管理</button>
+
         <button v-if="warehouseAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && psiModule === 'warehouse' ? 'page' : undefined"
           @click="chooseDomain('psi', 'warehouse')">仓储作业</button>
         <button v-if="qualityAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && psiModule === 'quality' ? 'page' : undefined"
           @click="chooseDomain('psi', 'quality')">质量管理</button>
-        <button v-if="memberAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && psiModule === 'members' ? 'page' : undefined"
-          @click="chooseDomain('psi', 'members')">企业成员</button>
-        <button v-if="financeMemberAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'finance' && psiModule === 'members' ? 'page' : undefined"
-          @click="chooseDomain('finance', 'members')">财务成员</button>
+
+        <button v-if="enterpriseAdminLinks.length || inAccess && !accessLanding && domain !== 'account'" type="button"
+          :aria-current="inAccess && !accessLanding && domain !== 'account' ? 'page' : undefined" @click="openEnterpriseAdmin">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M9 8h6m-6 4h6m-6 4h6" /></svg>
+          <span>企业管理员</span>
+        </button>
+        </template>
+        <button v-if="accountAccess || inAccess && domain === 'account' && !accessLanding" type="button"
+          :aria-current="inAccess && !accessLanding && domain === 'account' ? 'page' : undefined" @click="openAccountAdmin(accountDirectoryAccess ? accountAdminPath : organizationAdminPath)">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s7-3 7-10V5l-7-3-7 3v7c0 7 7 10 7 10z" /><path d="m9 12 2 2 4-4" /></svg>
+          <span>{{ platformOnly ? '超级管理员' : '账号运维' }}</span>
+        </button>
       </nav>
-      <div v-if="signedIn && availableDomains.some(item => !credentials[item])" class="connections">
+      <div v-if="signedIn && !platformOnly && availableDomains.some(item => !credentials[item])" class="connections">
         <button v-for="item in availableDomains.filter(value => !credentials[value])" :key="item" type="button" :disabled="pending" @click="login(item)">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3" /></svg>
           <span>授权{{ serviceNames[item] }}</span>
@@ -868,7 +982,7 @@ const writeAccount = scopedWriter('account')
     </aside>
     <main id="main" class="sheet" tabindex="-1">
       <p v-if="notice && (signedIn || missingPage)" role="status" class="notice">{{ notice }}</p>
-      <p v-for="item in authorizationDomains.filter(value => failure[value])" :key="item" role="status" class="notice">
+      <p v-for="item in authorizationDomains.filter(value => (!platformOnly || value === 'account') && failure[value])" :key="item" role="status" class="notice">
         {{ serviceNames[item] }} · {{ failure[item] }}
         <button v-if="credentials[item] && item !== 'account'" type="button" @click="loadDirectory(item)">重试</button>
       </p>
@@ -881,14 +995,14 @@ const writeAccount = scopedWriter('account')
         <div class="welcome-badge" aria-hidden="true">
           <svg class="welcome-icon" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5M12 22V12" /></svg>
         </div>
-        <h1>{{ domain === 'account' ? '账号管理' : availableDomains.includes('psi') ? '进销存工作台' : '财务工作台' }}</h1>
+        <h1>{{ inAccess ? accessHeading : availableDomains.includes('psi') ? '进销存工作台' : '财务工作台' }}</h1>
         <p v-if="logoutState === 'redirecting'" role="status" class="loading-bar">
           <span class="spinner" aria-hidden="true" />正在转到账号中心确认退出…
         </p>
         <p v-else-if="logoutState === 'retry'" role="status" class="notice welcome-notice">
           工作台已退出。账号中心退出仍需确认。
         </p>
-        <p v-else>{{ initialized ? '登录后访问所属企业的库存、采购与财务业务。' : '正在检查登录会话…' }}</p>
+        <p v-else>{{ initialized ? (inAccess ? '登录后核对当前账号的管理权限。' : '登录后访问所属企业的库存、采购与财务业务。') : '正在检查登录会话…' }}</p>
         <p v-if="notice && !logoutState" role="status" class="notice welcome-notice">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 8v5M12 16h.01" /></svg>
           <span>{{ notice }}</span>
@@ -901,20 +1015,75 @@ const writeAccount = scopedWriter('account')
             class="welcome-cta" :class="{ primary: index === 0 }" @click="login(item)">
             <svg v-if="item === 'psi'" class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5M12 22V12" /></svg>
             <svg v-else class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M2 10h20" /></svg>
-            <span>登录{{ serviceNames[item] }}</span>
+            <span>{{ item === 'account' ? (locationIsAccountDirectory ? '登录账号运维后台' : '登录超级管理员后台') : '登录' + serviceNames[item] }}</span>
           </button>
         </div>
         <p v-else-if="!initialized && !logoutState" class="loading-bar"><span class="spinner" aria-hidden="true" />请稍候</p>
-        <p class="welcome-foot">经由统一账号中心认证 · 仅读取当前授权企业</p>
+        <p class="welcome-foot">经由统一账号中心认证 <a v-if="!inAccess && initialized && !logoutState" :href="accessPath">管理员后台</a></p>
       </div>
-      <template v-else-if="domain === 'account' && !agentPage">
-        <OperationsPanel v-if="accountPermissions && accountAccess" ref="operationsPage"
-          :resources="accountResources" title="账号管理" :access="accountPermissions" :read="readAccount" :write="writeAccount" />
-        <div v-else class="welcome">
-          <h1>账号管理</h1>
-          <p v-if="credentials.account">{{ accountPermissions ? '当前账号没有查看账号目录的权限。' : '正在核对账号管理权限。' }}</p>
-          <button v-else-if="servicePaths.account" type="button" :disabled="pending" @click="login('account')">授权账号管理</button>
+      <template v-else-if="inAccess">
+        <div v-if="accessLanding" class="welcome">
+          <h1>管理员后台</h1>
+          <p v-if="accessPending" role="status">正在核对管理权限…</p>
+          <p v-else>{{ accountAccessError || psiAccessError || financeAccessError || '当前账号没有可用的管理权限。' }}</p>
+          <div v-if="!accessPending" class="actions admin-entry-actions">
+            <a v-if="servicePaths.account && !credentials.account" :href="organizationAdminPath" @click.prevent="openAccountAdmin(organizationAdminPath)">进入超级管理员后台</a>
+            <button v-if="credentials.account" type="button" @click="accountAccessRefresh++">刷新账号权限</button>
+            <button v-if="workspace && (credentials.psi || credentials.finance)" type="button" @click="psiAccessRefresh++; financeAccessRefresh++">刷新企业权限</button>
+          </div>
         </div>
+        <template v-else-if="domain === 'account'">
+          <OrganizationOperations v-if="organizationAdminPage && organizationAccess && servicePaths.psi"
+            :key="navigationRevision" ref="organizationPage" :read="readOrganizations" :write="writeOrganizations"
+            :lookup="readAccount"
+            @recheck="accountAccessRefresh++" />
+          <AccountOperations v-else-if="!organizationAdminPage && accountDirectoryAccess && accountPermissions" :key="navigationRevision" ref="accountPage"
+            :capabilities="accountPermissions.capabilities" :actor="accountPermissions.sub" :read="readAccount" :write="writeAccount" @recheck="accountAccessRefresh++" />
+          <div v-else class="welcome">
+            <h1>{{ organizationAdminPage ? '企业管理' : '账号运维后台' }}</h1>
+            <template v-if="organizationAdminPage && accountPermissions">
+              <p>{{ servicePaths.psi ? '企业管理需要单独授权。' : '当前工作台尚未启用进销存服务。' }}</p>
+              <button v-if="servicePaths.psi" type="button" :disabled="pending" @click="login('account')">授权企业管理</button>
+            </template>
+            <template v-else>
+            <p v-if="accountAccessPending" role="status">正在核对全局账号管理权限…</p>
+            <p v-else role="status">{{ accountAccessError || (servicePaths.account
+              ? (organizationAdminPage ? '请授权访问企业管理。' : '请授权访问账号运维。') : '当前工作台尚未启用管理员服务。') }}</p>
+            <button v-if="credentials.account && !accountAccessPending" type="button" @click="accountAccessRefresh++">重新核对权限</button>
+            <button v-else-if="!credentials.account && servicePaths.account" type="button" :disabled="pending" @click="login('account')">{{ organizationAdminPage ? '授权企业管理' : '授权账号运维' }}</button>
+            </template>
+          </div>
+        </template>
+        <template v-else>
+          <nav v-if="enterpriseAdminLinks.length" class="admin-tabs" aria-label="企业管理员后台">
+            <a v-for="item in enterpriseAdminLinks" :key="item.path" :href="enterpriseAdminHref(item.path)"
+              :aria-current="domain === item.domain ? 'page' : undefined"
+              @click.prevent="chooseDomain(item.domain, 'members')">{{ item.label }}</a>
+          </nav>
+          <MemberOperations v-if="workspace && (domain === 'psi' ? memberAccess : financeMemberAccess)"
+            :key="`${domain}:${orgId}:${navigationRevision}:${domain === 'psi' ? psiAccessRefresh : financeAccessRefresh}`" ref="memberPage" :domain="domain"
+            :organization="workspace.name" :access="(domain === 'psi' ? psiAccess : financePermissions)?.capabilities ?? []"
+            :actor="(domain === 'psi' ? psiAccess : financePermissions)?.member_id"
+            :read="domain === 'psi' ? readInventory : readFinance" :write="domain === 'psi' ? writePurchase : writeFinance"
+            @recheck="recheckEnterpriseAdmin" />
+          <div v-else class="welcome">
+            <h1>企业管理员后台</h1>
+            <p v-if="domain === 'psi' ? psiAccessPending : financeAccessPending" role="status">正在核对当前企业的管理权限…</p>
+            <p v-else-if="!servicePaths[domain]">当前工作台尚未启用{{ serviceNames[domain] }}服务。</p>
+            <template v-else-if="!credentials[domain]">
+              <p>请授权{{ serviceNames[domain] }}后核对企业管理权限。</p>
+              <button type="button" :disabled="pending" @click="login(domain)">授权{{ serviceNames[domain] }}</button>
+            </template>
+            <template v-else-if="!workspace">
+              <p v-if="loadingDomains.length" role="status">正在读取所属企业…</p>
+              <p v-else>请选择当前账号有权访问的企业。</p>
+            </template>
+            <template v-else>
+              <p role="status">{{ (domain === 'psi' ? psiAccessError : financeAccessError) || '当前岗位没有此企业的成员管理权限。' }}</p>
+              <button type="button" @click="recheckEnterpriseAdmin">重新核对权限</button>
+            </template>
+          </div>
+        </template>
       </template>
       <template v-else>
         <p v-if="loadingDomains.length" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在加载所属企业…</p>
@@ -941,9 +1110,7 @@ const writeAccount = scopedWriter('account')
                 :key="`${psiModule}:${orgId}:${navigationRevision}`" ref="operationsPage"
                 :resources="psiModule === 'warehouse' ? warehouseResources : qualityResources" :title="psiModule === 'warehouse' ? '仓储作业' : '质量管理'"
                 :access="psiAccess" :read="readInventory" :write="writePurchase" />
-              <MemberOperations v-else-if="psiModule === 'members' && domain !== 'account' && (domain === 'psi' ? memberAccess : financeMemberAccess)"
-                :key="`${domain}:${orgId}:${navigationRevision}`" ref="memberPage" :domain="domain"
-                :read="domain === 'psi' ? readInventory : readFinance" :write="domain === 'psi' ? writePurchase : writeFinance" />
+
               <PurchaseReceipts v-else-if="purchaseAccess && domain === 'psi' && psiModule === 'purchase'"
                 :key="`${orgId}:${navigationRevision}`" ref="purchasePage" :read="readInventory" :write="writePurchase"
                 :organization-name="workspace?.name" :agent-enabled="!!agentPath" :assistant-open="agentOverPurchase"
@@ -973,9 +1140,6 @@ const writeAccount = scopedWriter('account')
                 <h1>{{ failure[domain] ? '请重新授权' : '请授权' }}{{ serviceNames[domain] }}</h1>
                 <p>当前企业为{{ workspace.name }}。授权后可继续访问{{ serviceNames[domain] }}。</p>
                 <button type="button" :disabled="pending" @click="login(domain)">{{ failure[domain] ? '重新授权' : '授权' }}{{ serviceNames[domain] }}</button>
-              </div>
-              <div v-else-if="psiModule === 'members' && workspace" class="welcome">
-                <h1>成员管理</h1><p>当前岗位没有成员管理权限。</p>
               </div>
               <div v-else-if="!loadingDomains.length" class="welcome">
                 <h1>{{ organizations.length ? '选择企业' : '尚无可用企业' }}</h1>

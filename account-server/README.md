@@ -4,9 +4,13 @@ Rust 工作区实现账号生命周期、OIDC 单点登录、客户端与受众�
 
 ## 首次启动
 
-完整启动本地部署时，Flyway 迁移成功后，`account-bootstrap` 从环境变量 `ACCOUNT_INITIAL_ADMIN_PASSWORD` 读取初始密码，创建并激活账号 `admin`、授予账号管理权限并写入审计。初始化成功后账号 API 才启动。已有管理员记录（包括已撤回的记录）时直接跳过，再次启动会沿用账号当前的密码。
+完整启动本地部署时，Flyway 迁移成功后，`account-bootstrap` 从环境变量 `ACCOUNT_INITIAL_ADMIN_PASSWORD` 读取初始密码，创建并激活账号 `admin`、授予平台超级管理员角色并写入审计。初始化成功后账号 API 才启动。已有管理员记录（包括已撤回的记录）时直接跳过，再次启动会沿用账号当前的密码。
 
-部署脚本会在 Docker 宿主机的 `本地部署/.local/compose.env` 中生成随机初始密码。如需指定密码，可在首次完整启动前编辑环境文件。也可以在 Docker 宿主机导出同名变量，Compose 在本次启动中优先使用导出的值，文件中保留原默认值。密码长度为 12–128 个字符，须通过现有的弱密码和泄露密码检查。空库上密码缺失或不合格时，初始化任务报错退出，修正后重新启动即可。独立运行账号 API 时，可在迁移后以相同的初始化任务执行 `account-api ensure-initial-admin`，向任务提供初始密码、`ACCOUNT_NAME_HMAC_KEY` 和 `ACCOUNT_MAINTENANCE_DATABASE_URL`。
+部署脚本会在 Docker 宿主机的 `本地部署/.local/compose.env` 中生成随机初始密码。如需指定密码，可在首次完整启动前编辑环境文件。也可以在 Docker 宿主机导出同名变量，Compose 在本次启动中优先使用导出的值，文件中保留原默认值。密码长度为 12–128 个字符，须通过现有的弱密码和泄露密码检查。空库上密码缺失或不合格时，初始化任务报错退出，修正后重新启动即可。
+
+初始管理员拥有平台角色，可新建企业并绑定企业管理员。平台账号的浏览器授权限于 `organization.admin`。需要维护登录账号时，通过运维命令 `account-api grant-account-operator SUBJECT` 向独立账号授予账号运维角色，该账号使用工作台 `/access/accounts`。角色变更会撤销原会话。
+
+独立运行账号 API 时，可在迁移后以相同的初始化任务执行 `account-api ensure-initial-admin`，向任务提供初始密码、`ACCOUNT_NAME_HMAC_KEY` 和 `ACCOUNT_MAINTENANCE_DATABASE_URL`。
 
 管理前端还需要登记自己的客户端。通过 SSH 部署时，在宿主机的 `~/psi-system-local` 目录执行，回调和退出地址替换为实际地址。
 

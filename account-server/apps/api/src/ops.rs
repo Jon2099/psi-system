@@ -223,44 +223,63 @@ pub async fn run(command: &str, args: Vec<String>) -> Result<()> {
             tx.commit().await?;
             println!("{}", json!({"sub":sub,"version":row.version+1}));
         }
-        "grant-admin" | "revoke-admin" if args.len() == 1 => {
+        "grant-admin" | "revoke-admin" | "grant-account-operator" | "revoke-account-operator"
+            if args.len() == 1 =>
+        {
             let sub: Uuid = first.parse()?;
             let mut tx = db.begin().await?;
             let row = account(&mut tx, sub, true)
                 .await?
                 .context("account not found")?;
-            let grant = command == "grant-admin";
+            let grant = command.starts_with("grant-");
+            let authority = if command.ends_with("account-operator") {
+                admin::Authority::AccountOperator
+            } else {
+                admin::Authority::Platform
+            }
+            .database_value();
+            let current: Option<String> = sqlx::query_scalar(
+                "select authority from account_admin where account_id=$1 and revoked_at is null",
+            )
+            .bind(sub)
+            .fetch_optional(&mut *tx)
+            .await?;
+            ensure!(
+                current.as_deref().is_none_or(|role| role == authority),
+                "revoke the current administrator role first"
+            );
             let modified = if grant {
                 ensure!(
                     row.status == "active" && row.activated_at.is_some(),
                     "account must be active and activated"
                 );
                 sqlx::query(
-                    "insert into account_admin(account_id) values($1) on conflict(account_id)
-                    do update set revoked_at=null,granted_at=clock_timestamp(),granted_by=null
+                    "insert into account_admin(account_id,authority) values($1,$2) on conflict(account_id)
+                    do update set authority=$2,revoked_at=null,granted_at=clock_timestamp(),granted_by=null
                     where account_admin.revoked_at is not null",
                 )
-                .bind(sub)
+                .bind(sub).bind(authority)
                 .execute(&mut *tx)
                 .await?
             } else {
-                sqlx::query("update account_admin set revoked_at=clock_timestamp() where account_id=$1 and revoked_at is null")
-                    .bind(sub).execute(&mut *tx).await?
+                sqlx::query("update account_admin set revoked_at=clock_timestamp() where account_id=$1 and revoked_at is null and authority=$2")
+                    .bind(sub).bind(authority).execute(&mut *tx).await?
             };
             if modified.rows_affected() > 0 {
-                if !grant {
-                    revoke_sessions(&mut tx, sub, None, None).await?;
-                }
-                Audit::new(
+                revoke_sessions(&mut tx, sub, None, None).await?;
+                let mut audit = Audit::new(
                     if grant { "admin_grant" } else { "admin_revoke" },
                     None,
                     Some(sub),
-                )
-                .insert(&mut tx)
-                .await?;
+                );
+                audit.detail = json!({"authority":authority});
+                audit.insert(&mut tx).await?;
             }
             tx.commit().await?;
-            println!("{}", json!({"sub":sub,"granted":grant}));
+            println!(
+                "{}",
+                json!({"sub":sub,"granted":grant,"authority":authority})
+            );
         }
         "configure-agent-dpop" if args.len() == 2 => {
             let mode = &args[1];

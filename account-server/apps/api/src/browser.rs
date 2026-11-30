@@ -405,11 +405,19 @@ async fn valid_redirect(
 
 fn known_scopes(input: &str, audience: &str) -> Option<Vec<String>> {
     let scopes: std::collections::BTreeSet<_> = input.split_ascii_whitespace().collect();
-    (scopes.contains("openid")
+    let separated = !scopes.contains(crate::admin::ORGANIZATION_SCOPE)
+        || scopes
+            .iter()
+            .all(|scope| crate::admin::platform_scope(scope));
+    (separated
+        && scopes.contains("openid")
         && scopes.iter().all(|scope| match *scope {
             "openid" | "offline_access" => true,
             LOGIN_NAME_SCOPE => login_name_audience(audience),
-            "account.admin" | "account.read" | "client.write" => audience == "psi-account-admin",
+            "account.admin"
+            | "account.read"
+            | "client.write"
+            | crate::admin::ORGANIZATION_SCOPE => audience == "psi-account-admin",
             scope => audience == crate::delegation::ROOT && crate::delegation::read_scope(scope),
         }))
     .then(|| scopes.into_iter().map(str::to_owned).collect())
@@ -423,6 +431,29 @@ fn page_css_is_safe_for_inline_csp_hash() {
 
 #[cfg(test)]
 #[test]
+fn organization_admin_scope_is_limited_to_account_admin() {
+    let requested = "openid organization.admin";
+    assert!(known_scopes(requested, "psi-account-admin").is_some());
+    assert!(
+        known_scopes(
+            "openid organization.admin account.admin",
+            "psi-account-admin"
+        )
+        .is_none()
+    );
+    assert!(
+        known_scopes(
+            "openid organization.admin account.read",
+            "psi-account-admin"
+        )
+        .is_none()
+    );
+    for audience in ["psi-api", "finance-api", crate::delegation::ROOT] {
+        assert!(known_scopes(requested, audience).is_none());
+    }
+}
+
+#[test]
 fn login_name_scope_is_limited_to_business_sign_in() {
     let request = format!("openid {LOGIN_NAME_SCOPE}");
     for audience in ["psi-api", "finance-api"] {
@@ -434,16 +465,13 @@ fn login_name_scope_is_limited_to_business_sign_in() {
     }
 }
 
-async fn check_admin(db: &mut PgConnection, session: &Session, audience: &str) -> Reply<bool> {
-    if audience != "psi-account-admin" {
-        return Ok(true);
-    }
-    Ok(sqlx::query_scalar(
-        "select exists(select 1 from account_admin where account_id=$1 and revoked_at is null)",
-    )
-    .bind(session.account_id)
-    .fetch_one(db)
-    .await?)
+async fn check_audience(
+    db: &mut PgConnection,
+    session: &Session,
+    request: &Authorization,
+) -> Reply<bool> {
+    let authority = crate::admin::Authority::for_request(&request.audience, request.scopes.iter());
+    crate::admin::audience_allowed(db, session.account_id, authority).await
 }
 
 async fn consent_needed(
@@ -526,6 +554,7 @@ fn scope_label(scope: &str) -> &str {
         "offline_access" => "会话续期",
         LOGIN_NAME_SCOPE => "显示登录名",
         "account.admin" => "管理账号",
+        crate::admin::ORGANIZATION_SCOPE => "绑定和恢复企业管理员",
         "account.read" => "查看账号目录",
         "client.write" => "管理应用接入配置",
         "account.self.read" => "查看本人账号状态",
@@ -830,7 +859,7 @@ async fn authorize_request(
     let response = if let Some(s) = active.as_ref().filter(|_| !force)
         && let Some(session) = lock_session(&mut tx, s.id).await?
     {
-        if !check_admin(&mut tx, &session, &request.audience).await? {
+        if !check_audience(&mut tx, &session, &request).await? {
             return authorization_response(&app, &request, resume, "error", "access_denied");
         }
         let needs_consent = if let Some(grant) = resume {
@@ -976,7 +1005,7 @@ pub async fn login(
     let mut audit = Audit::new("login", Some(account_id), Some(account_id));
     audit.target = Some(("login_session", &session_id));
     audit.insert(&mut tx).await?;
-    let response = if !check_admin(&mut tx, &session, &request.audience).await? {
+    let response = if !check_audience(&mut tx, &session, &request).await? {
         callback(
             &app,
             &request,
@@ -1043,13 +1072,12 @@ async fn confirm_consent(app: &App, headers: &HeaderMap, form: &ConsentForm) -> 
         .ok_or_else(stale)?;
     let session = lock_session(&mut tx, current.id).await?.ok_or_else(stale)?;
     consume(&mut tx, &form.interaction).await?;
-    let response =
-        if form.decision == "allow" && check_admin(&mut tx, &session, &auth.audience).await? {
-            let code = issue_code(&mut tx, &auth, &session).await?;
-            callback(app, &auth, "code", &code, StatusCode::SEE_OTHER)?
-        } else {
-            callback(app, &auth, "error", "access_denied", StatusCode::SEE_OTHER)?
-        };
+    let response = if form.decision == "allow" && check_audience(&mut tx, &session, &auth).await? {
+        let code = issue_code(&mut tx, &auth, &session).await?;
+        callback(app, &auth, "code", &code, StatusCode::SEE_OTHER)?
+    } else {
+        callback(app, &auth, "error", "access_denied", StatusCode::SEE_OTHER)?
+    };
     tx.commit().await?;
     complete_form_navigation(headers, response)
 }

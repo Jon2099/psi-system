@@ -19,6 +19,7 @@ export interface Page<T> {
 }
 
 export interface Access {
+  member_id?: string
   org_id: string
   roles: string[]
   capabilities: string[]

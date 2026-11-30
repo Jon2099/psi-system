@@ -80,7 +80,7 @@ struct Credential {
 async fn enabled(app: &App, sub: Uuid) -> Result<bool, McpError> {
     let _permit = app.ticket_read_slots.try_acquire().map_err(|_| failure())?;
     sqlx::query_scalar(
-        "select exists(select 1 from account_admin where account_id=$1 and revoked_at is null)",
+        "select exists(select 1 from account_admin where account_id=$1 and revoked_at is null and authority='account_operator')",
     )
     .bind(sub)
     .fetch_one(&app.db)
@@ -293,7 +293,7 @@ impl ServerHandler for McpState {
             .filter(|active| active.id == ticket.id)
             .ok_or_else(denied)?;
         if request.name == DIRECTORY_TOOL {
-            let enabled: bool = sqlx::query_scalar("select exists(select 1 from account_admin where account_id=$1 and revoked_at is null)")
+            let enabled: bool = sqlx::query_scalar("select exists(select 1 from account_admin where account_id=$1 and revoked_at is null and authority='account_operator')")
                 .bind(ticket.subject).fetch_one(&mut *tx).await.map_err(|_|failure())?;
             if !enabled {
                 return Err(denied());

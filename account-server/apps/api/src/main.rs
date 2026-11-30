@@ -492,7 +492,7 @@ async fn discovery(axum::extract::State(app): axum::extract::State<App>) -> Json
         "subject_types_supported":["public"], "id_token_signing_alg_values_supported":["RS256"],
         "token_endpoint_auth_methods_supported":["none","client_secret_basic","client_secret_post"],
         "revocation_endpoint_auth_methods_supported":["none","client_secret_basic","client_secret_post"],
-        "scopes_supported":["openid","offline_access","account.admin","account.read","client.write",token::LOGIN_NAME_SCOPE],
+        "scopes_supported":["openid","offline_access","account.admin","account.read","client.write",crate::admin::ORGANIZATION_SCOPE,token::LOGIN_NAME_SCOPE],
         "claims_supported":["iss","sub","aud","exp","iat","auth_time","nonce","sid","preferred_username"],
         "dpop_signing_alg_values_supported":["ES256"],
         "code_challenge_methods_supported":["S256"]

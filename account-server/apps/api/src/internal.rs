@@ -164,6 +164,39 @@ fn audiences(caller: &str) -> &'static [&'static str] {
 
 #[tonic::async_trait]
 impl rpc::token_service_server::TokenService for Service {
+    async fn authorize_organization_admin(
+        &self,
+        request: Request<rpc::AuthorizeOrganizationAdminRequest>,
+    ) -> Result<Response<rpc::AuthorizeOrganizationAdminResponse>, Status> {
+        if self.caller(&request)? != "psi-server" {
+            return Err(Status::permission_denied("METHOD_NOT_ALLOWED"));
+        }
+        let token = request.into_inner().token;
+        if token.is_empty() || token.len() > 8192 {
+            return Err(Status::unauthenticated("UNAUTHENTICATED"));
+        }
+        let mut db = self.app.db.acquire().await.map_err(db_status)?;
+        let claims = crate::admin::authorize_token(
+            &self.app,
+            &mut db,
+            Some(&token),
+            &[crate::admin::ORGANIZATION_SCOPE],
+        )
+        .await
+        .map_err(|error| match error.0 {
+            axum::http::StatusCode::UNAUTHORIZED => Status::unauthenticated("UNAUTHENTICATED"),
+            axum::http::StatusCode::FORBIDDEN => Status::permission_denied("FORBIDDEN"),
+            _ => failure_status(error),
+        })?;
+        if claims.cnf.is_some() || claims.org_id.is_some() {
+            return Err(Status::unauthenticated("UNAUTHENTICATED"));
+        }
+        Ok(Response::new(rpc::AuthorizeOrganizationAdminResponse {
+            issuer: claims.iss,
+            subject: claims.sub.to_string(),
+        }))
+    }
+
     async fn get_verification_keys(
         &self,
         request: Request<rpc::GetVerificationKeysRequest>,
@@ -330,7 +363,8 @@ impl rpc::subject_directory_service_server::SubjectDirectoryService for Service 
         let eligible = req.issuer == self.app.issuer
             && sqlx::query_scalar::<_, bool>(
                 "select exists(
-            select 1 from account where id=$1 and status='active' and activated_at is not null)",
+            select 1 from account a where a.id=$1 and a.status='active' and a.activated_at is not null
+            and not exists(select 1 from account_admin p where p.account_id=a.id and p.revoked_at is null and p.authority='platform'))",
             )
             .bind(subject)
             .fetch_one(&self.app.db)

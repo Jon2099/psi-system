@@ -234,7 +234,37 @@ async fn authority_boundaries_replay_and_audit(db: PgPool) {
 #[sqlx::test(migrations = "../../migrations")]
 async fn concurrent_last_admin_and_bind_race(db: PgPool) {
     setup(&db).await;
-    let second = new_member(&db, 7, &["enterprise_admin"]).await;
+    use psi_application::members::platform::{self, Binding, BindingMode, Check};
+    assert!(matches!(
+        members::create(
+            &db,
+            cmd(3, "reserved"),
+            input(7, &["enterprise_admin"]),
+            || async { panic!("reserved role must be rejected before verifying the target") }
+        )
+        .await,
+        Err(Error::Denied)
+    ));
+    let admins = platform::admin_bindings(&mut *db.acquire().await.unwrap(), u(1))
+        .await
+        .unwrap();
+    let reply = platform::bind(
+        &db,
+        cmd(100, "platform-second"),
+        Binding {
+            subject: u(7),
+            mode: BindingMode::Additional,
+            reason: "追加管理员".into(),
+        },
+        Ok(Check {
+            admins,
+            mode: Some(BindingMode::Additional),
+            target_eligible: true,
+        }),
+    )
+    .await
+    .unwrap();
+    let second = serde_json::from_value(reply["member_id"].clone()).unwrap();
     let (first, other) = tokio::join!(
         members::update(&db, cmd(3, "off"), u(2), 1, "交接", Change::Status(false)),
         members::update(&db, cmd(7, "off"), second, 1, "交接", Change::Status(false))
@@ -264,4 +294,226 @@ async fn concurrent_last_admin_and_bind_race(db: PgPool) {
     ));
     let mut conn = db.acquire().await.unwrap();
     assert_eq!(members::active_admins(&mut conn, u(1)).await.unwrap(), 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn platform_binding_serializes_and_preserves_existing_grants(db: PgPool) {
+    use psi_application::members::platform::{self, Binding, BindingMode, Check};
+
+    assert!(
+        serde_json::from_value::<Binding>(serde_json::json!({
+            "subject": u(7), "mode": "first", "reason": "设置企业管理员", "roles": ["cashier"]
+        }))
+        .is_err()
+    );
+    setup(&db).await;
+    let target = new_member(&db, 7, &["purchaser"]).await;
+    sqlx::query("INSERT INTO warehouse_grant(org_id,member_id,warehouse_id) VALUES($1,$2,$3)")
+        .bind(u(1))
+        .bind(target)
+        .bind(u(16))
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM member_role WHERE org_id=$1 AND role_code='enterprise_admin'")
+        .bind(u(1))
+        .execute(&db)
+        .await
+        .unwrap();
+    let input = |n, mode| Binding {
+        subject: u(n),
+        mode,
+        reason: "设置企业管理员".into(),
+    };
+    let first = || {
+        Ok(Check {
+            admins: vec![],
+            mode: Some(BindingMode::First),
+            target_eligible: true,
+        })
+    };
+    assert!(matches!(
+        platform::bind(
+            &db,
+            cmd(100, "ineligible"),
+            input(7, BindingMode::First),
+            Ok(Check {
+                target_eligible: false,
+                ..first().unwrap()
+            })
+        )
+        .await,
+        Err(Error::Invalid)
+    ));
+
+    let reply = platform::bind(
+        &db,
+        cmd(100, "first"),
+        input(7, BindingMode::First),
+        first(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["member_id"], serde_json::json!(target));
+    // A retry must return the original result even if the directory preflight is unavailable.
+    assert_eq!(
+        platform::bind(
+            &db,
+            cmd(100, "first"),
+            input(7, BindingMode::First),
+            Err(Error::SubjectUnavailable)
+        )
+        .await
+        .unwrap(),
+        reply
+    );
+    assert!(matches!(
+        platform::bind(
+            &db,
+            cmd(100, "competing"),
+            input(8, BindingMode::First),
+            first()
+        )
+        .await,
+        Err(Error::State)
+    ));
+    let original = members::get(&mut *db.acquire().await.unwrap(), u(1), target)
+        .await
+        .unwrap();
+    assert_eq!(original.roles, vec!["enterprise_admin", "purchaser"]);
+    assert_eq!(original.warehouse_ids, vec![u(16)]);
+    assert!(!original.cost_access);
+
+    let active = platform::admin_bindings(&mut *db.acquire().await.unwrap(), u(1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        platform::bind(
+            &db,
+            cmd(100, "managed"),
+            input(8, BindingMode::Recovery),
+            Ok(Check {
+                admins: active,
+                mode: Some(BindingMode::Additional),
+                target_eligible: true
+            })
+        )
+        .await,
+        Err(Error::State)
+    ));
+    sqlx::query("UPDATE member SET enabled=false,version=version+1 WHERE org_id=$1 AND id=$2")
+        .bind(u(1))
+        .bind(target)
+        .execute(&db)
+        .await
+        .unwrap();
+    let admins = platform::admin_bindings(&mut *db.acquire().await.unwrap(), u(1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        platform::bind(
+            &db,
+            cmd(100, "disabled"),
+            input(7, BindingMode::Recovery),
+            Ok(Check {
+                admins,
+                mode: Some(BindingMode::Recovery),
+                target_eligible: true
+            })
+        )
+        .await,
+        Err(Error::State)
+    ));
+    let admins = platform::admin_bindings(&mut *db.acquire().await.unwrap(), u(1))
+        .await
+        .unwrap();
+    let answer = platform::bind(
+        &db,
+        cmd(100, "recovery"),
+        input(8, BindingMode::Recovery),
+        Ok(Check {
+            admins,
+            mode: Some(BindingMode::Recovery),
+            target_eligible: true,
+        }),
+    )
+    .await
+    .unwrap();
+    let id = serde_json::from_value(answer["member_id"].clone()).unwrap();
+    let recovered = members::get(&mut *db.acquire().await.unwrap(), u(1), id)
+        .await
+        .unwrap();
+    assert_eq!(recovered.roles, vec!["enterprise_admin"]);
+    assert!(recovered.warehouse_ids.is_empty());
+    assert!(!recovered.cost_access);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_event
+        WHERE org_id=$1 AND action='platform.organization.admin.bind' AND reason='设置企业管理员'"
+        )
+        .bind(u(1))
+        .fetch_one(&db)
+        .await
+        .unwrap(),
+        2
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn platform_create_organization_has_stable_receipt_and_audit(db: PgPool) {
+    use psi_application::members::platform::{self, CreateOrganization};
+    let input = |name: &str, timezone: &str| CreateOrganization {
+        org_id: u(1),
+        name: name.into(),
+        timezone: timezone.into(),
+        reason: "新企业开通".into(),
+    };
+    assert!(matches!(
+        platform::create_organization(&db, cmd(100, "failed"), input("测试企业", "unknown-zone"))
+            .await,
+        Err(Error::Invalid)
+    ));
+    let result = platform::create_organization(
+        &db,
+        cmd(100, "create"),
+        input(" 测试企业 ", "Asia/Shanghai"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result,
+        platform::create_organization(&db, cmd(100, "create"), input("测试企业", "Asia/Shanghai"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(result["admin_bindings"], 0);
+    assert!(matches!(
+        platform::create_organization(&db, cmd(100, "create"), input("别的名称", "Asia/Shanghai"))
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        platform::create_organization(
+            &db,
+            cmd(101, "collision"),
+            input("覆盖旧企业", "Asia/Shanghai")
+        )
+        .await,
+        Err(Error::State)
+    ));
+    assert_eq!(
+        platform::organization(&db, u(1)).await.unwrap().name,
+        "测试企业"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_event WHERE org_id=$1
+        AND action='platform.organization.create' AND reason='新企业开通'"
+        )
+        .bind(u(1))
+        .fetch_one(&db)
+        .await
+        .unwrap(),
+        1
+    );
 }

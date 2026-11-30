@@ -8,6 +8,7 @@ service TokenService {
   rpc Exchange(ExchangeRequest) returns (ExchangeResponse);
   rpc ExchangeVerified(ExchangeVerifiedRequest) returns (ExchangeResponse);
   rpc Revoke(RevokeRequest) returns (RevokeResponse);
+  rpc AuthorizeOrganizationAdmin(AuthorizeOrganizationAdminRequest) returns (AuthorizeOrganizationAdminResponse);
 }
 
 message GetVerificationKeysRequest {}
@@ -72,6 +73,15 @@ message RevokeRequest {
 }
 
 message RevokeResponse {}
+
+message AuthorizeOrganizationAdminRequest {
+  string token = 1;
+}
+
+message AuthorizeOrganizationAdminResponse {
+  string issuer = 1;
+  string subject = 2;
+}
 
 service SubjectDirectoryService {
   rpc ValidateMemberSubject(ValidateMemberSubjectRequest) returns (ValidateMemberSubjectResponse);

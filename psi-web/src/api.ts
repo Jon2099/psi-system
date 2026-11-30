@@ -37,9 +37,10 @@ export async function request<T>(
   signal: AbortSignal,
   query?: Query,
   mutation?: Mutation,
+  gateway: Domain = domain,
 ): Promise<T> {
   if (credential.expiresAt <= Date.now()) throw new ApiError(401)
-  const base = servicePaths[domain]
+  const base = servicePaths[gateway]
   if (!base?.startsWith('/') || base.startsWith('//')) throw new Error('业务地址需要配置同源网关路径')
   const url = new URL(`${base.replace(/\/$/, '')}/${path}`, location.origin)
   if (url.origin !== location.origin) throw new Error('业务网关地址必须同源')

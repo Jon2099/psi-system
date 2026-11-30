@@ -176,6 +176,7 @@ pub async fn active(
         join client_audience ca on ca.client_id=g.client_id and ca.audience=g.audience
         where t.token_digest=$1 and t.target_aud=$2 and g.audience='agent-api'
             and a.status='active' and a.activated_at is not null and c.enabled and ca.enabled
+            and not exists(select 1 from account_admin p where p.account_id=a.id and p.revoked_at is null and p.authority='platform')
             and g.revoked_at is null and s.revoked_at is null and s.expires_at>statement_timestamp()
             and (t.parent_id is null or exists(select 1 from delegated_token p
                 where p.id=t.parent_id and p.grant_id=t.grant_id and p.parent_id is null
