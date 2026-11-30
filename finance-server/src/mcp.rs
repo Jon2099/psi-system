@@ -68,14 +68,16 @@ const TOOLS: &[FinanceTool] = &[
     FinanceTool {
         name: "finance_open_items",
         scope: "finance.items.read",
-        description: "查询应收应付往来",
+        description: "查询应收应付往来，可对完整匹配范围执行金额统计",
         resource: Resource::Open,
         fields: &[
             "book",
             "partner_id",
             "posting_id",
             "currency",
+            "direction",
             "outstanding",
+            "aggregate",
             "as_of",
             "cursor",
             "limit",
@@ -151,6 +153,12 @@ impl FinanceTool {
                             json!({"type":"boolean"})
                         }
                         "book" => json!({"type":"string","enum":["customer","supplier"]}),
+                        "direction" => json!({"type":"string","enum":["debit","credit"]}),
+                        "aggregate" => json!({"type":"object","additionalProperties":false,
+                        "required":["operation","field"],"properties":{
+                            "operation":{"enum":["sum","count","min","max"]},
+                            "field":{"enum":["original_minor","applied_minor","unapplied_minor"]}
+                        }}),
                         "item_id" | "allocation_id" | "instruction_id" | "member_id"
                         | "partner_id" | "posting_id" | "settlement_id" => {
                             json!({"type":"string","format":"uuid"})
@@ -165,6 +173,10 @@ impl FinanceTool {
         let mut schema = json!({"type":"object","additionalProperties":false,"properties":properties,"required":self.required});
         if matches!(self.resource, Resource::Allocation) {
             schema["oneOf"] = json!([{"required":["item_id"]},{"required":["allocation_id"]}]);
+        }
+        if matches!(self.resource, Resource::Open) {
+            schema["if"] = json!({"required":["aggregate"]});
+            schema["then"] = json!({"required":["direction"],"not":{"anyOf":[{"required":["cursor"]},{"required":["limit"]}]}});
         }
         Tool::new(
             self.name,
@@ -303,6 +315,11 @@ impl ServerHandler for Mcp {
             .remove("include_refund_balance")
             .map(|value| value.as_bool().ok_or_else(invalid))
             .transpose()?;
+        let aggregate_scope = args.contains_key("aggregate").then(|| json!(&args));
+        let aggregate = args
+            .remove("aggregate")
+            .map(|value| serde_json::from_value(value).map_err(|_| invalid()))
+            .transpose()?;
         let mut params = Params::new();
         for (name, value) in args {
             let text = match name.as_str() {
@@ -332,6 +349,13 @@ impl ServerHandler for Mcp {
         }
         let mut payload = if tool.name == "finance_self_organization" {
             json!({"org_id":cred.org,"active":true})
+        } else if let Some(aggregate) = aggregate {
+            let mut payload =
+                read::aggregate_open_items(&self.0, &mut tx, &actor, params, aggregate)
+                    .await
+                    .map_err(mcp_error)?;
+            payload["scope"] = aggregate_scope.expect("aggregate scope was captured");
+            payload
         } else {
             read::resource(&self.0, &mut tx, &actor, tool.resource, target, params)
                 .await

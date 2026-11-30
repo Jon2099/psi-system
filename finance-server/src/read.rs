@@ -384,13 +384,95 @@ async fn snapshot(conn: &mut PgConnection, org: Uuid, cutoff: DateTime<Utc>) -> 
         .ok_or_else(|| Error::invalid("HISTORY_NOT_COVERED"))
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) struct OpenItemsAggregate {
+    operation: AggregateOperation,
+    field: OpenAmount,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AggregateOperation {
+    Sum,
+    Count,
+    Min,
+    Max,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OpenAmount {
+    OriginalMinor,
+    AppliedMinor,
+    UnappliedMinor,
+}
+
+impl OpenItemsAggregate {
+    fn select(self) -> String {
+        use AggregateOperation::*;
+        let field = match self.field {
+            OpenAmount::OriginalMinor => "original_minor",
+            OpenAmount::AppliedMinor => "applied_minor",
+            OpenAmount::UnappliedMinor => "unapplied_minor",
+        };
+        let value = format!("(data->>'{field}')::numeric");
+        let expression = match self.operation {
+            Sum => format!("coalesce(sum({value}), 0)"),
+            Count => "count(*)".into(),
+            Min => format!("min({value})"),
+            Max => format!("max({value})"),
+        };
+        format!(
+            "SELECT jsonb_build_object('currency','CNY','item_count',count(*),'value',({expression})::text) FROM "
+        )
+    }
+}
+
 pub async fn resource(
     app: &App,
     conn: &mut PgConnection,
     actor: &Actor,
     resource: Resource,
     id: Option<Uuid>,
+    params: Params,
+) -> Result<Value> {
+    read_resource(app, conn, actor, resource, id, params, None).await
+}
+
+pub(crate) async fn aggregate_open_items(
+    app: &App,
+    conn: &mut PgConnection,
+    actor: &Actor,
+    params: Params,
+    aggregate: OpenItemsAggregate,
+) -> Result<Value> {
+    if params.contains_key("limit")
+        || params.contains_key("cursor")
+        || !params.contains_key("direction")
+    {
+        return Err(Error::bad("INVALID_FILTER"));
+    }
+    read_resource(
+        app,
+        conn,
+        actor,
+        Resource::Open,
+        None,
+        params,
+        Some(aggregate),
+    )
+    .await
+}
+
+async fn read_resource(
+    app: &App,
+    conn: &mut PgConnection,
+    actor: &Actor,
+    resource: Resource,
+    id: Option<Uuid>,
     mut params: Params,
+    aggregate: Option<OpenItemsAggregate>,
 ) -> Result<Value> {
     actor.require(resource.read_roles())?;
     let detail = id.is_some();
@@ -446,7 +528,9 @@ pub async fn resource(
         historical.as_ref().map(|s| s.snapshot_id)
     ]);
     let after: Option<Uuid> = decode(app, &scope, cursor)?;
-    let mut query = QueryBuilder::<Postgres>::new("SELECT id,data FROM ");
+    let mut query = QueryBuilder::<Postgres>::new(
+        aggregate.map_or_else(|| "SELECT id,data FROM ".into(), OpenItemsAggregate::select),
+    );
     if let Some(Snapshot {
         projected:
             Projection {
@@ -556,34 +640,39 @@ pub async fn resource(
             }
         };
     }
-    query
-        .push(" ORDER BY id LIMIT ")
-        .push_bind(if detail { 1 } else { limit + 1 });
-    let rows: Vec<(Uuid, Value)> = query.build_query_as().fetch_all(&mut *conn).await?;
-    let more = rows.len() > limit as usize;
-    let mut items = Vec::with_capacity(rows.len());
-    let mut last = None;
-    for (id, mut data) in rows.into_iter().take(limit as usize) {
-        enrich(
-            app,
-            conn,
-            actor,
-            resource,
-            detail.then_some(id),
-            channel,
-            &mut data,
-        )
-        .await?;
-        last = Some(id);
-        items.push(data);
-    }
-    if matches!(resource, Resource::Open) && cutoff.is_none() {
-        enrich_posting_partners(app, actor.org, &mut items).await;
-    }
-    let mut response = if detail {
-        missing(items.pop())?
+    let mut response = if aggregate.is_some() {
+        let summary: Value = query.build_query_scalar().fetch_one(&mut *conn).await?;
+        json!({"summary":summary,"read_at":Utc::now()})
     } else {
-        json!({"items":items,"next_cursor":last.filter(|_|more).map(|id|encode(app,scope,id.to_string())),"read_at":Utc::now()})
+        query
+            .push(" ORDER BY id LIMIT ")
+            .push_bind(if detail { 1 } else { limit + 1 });
+        let rows: Vec<(Uuid, Value)> = query.build_query_as().fetch_all(&mut *conn).await?;
+        let more = rows.len() > limit as usize;
+        let mut items = Vec::with_capacity(rows.len());
+        let mut last = None;
+        for (id, mut data) in rows.into_iter().take(limit as usize) {
+            enrich(
+                app,
+                conn,
+                actor,
+                resource,
+                detail.then_some(id),
+                channel,
+                &mut data,
+            )
+            .await?;
+            last = Some(id);
+            items.push(data);
+        }
+        if matches!(resource, Resource::Open) && cutoff.is_none() {
+            enrich_posting_partners(app, actor.org, &mut items).await;
+        }
+        if detail {
+            missing(items.pop())?
+        } else {
+            json!({"items":items,"next_cursor":last.filter(|_|more).map(|id|encode(app,scope,id.to_string())),"read_at":Utc::now()})
+        }
     };
     if historical.is_some() || matches!(resource, Resource::Open | Resource::Allocation) {
         response["mode"] = json!(if historical.is_some() {

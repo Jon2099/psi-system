@@ -217,7 +217,7 @@ const detailLabels: Record<string, string> = {
   partner_name: '往来单位', partner_id: '往来单位编号', original_item_id: '原往来行',
   settlement_id: '付款凭证', reverses_allocation_id: '原核销记录', entry_type: '凭证类型',
   original_minor: '原额（元）', applied_minor: '已核销（元）', unapplied_minor: '未核销（元）',
-  amount_minor: '金额（元）', source: '资金来源', direction: '方向', status: '状态',
+  amount_minor: '金额（元）', item_count: '往来笔数', source: '资金来源', direction: '方向', status: '状态',
   debit: '借方依据', credit: '贷方依据',
 }
 const financeValues: Record<string, string> = {

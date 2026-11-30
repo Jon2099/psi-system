@@ -46,7 +46,7 @@ python3 agent_setup.py \
 
 ### 模型路由与提示词
 
-常见的经营提问会直接走确定性规则规划，其余问法再交给模型做意图分类。模型只返回意图类别，具体的筛选条件与数据凭证仍由程序落实。
+配置模型后，经营对话会根据问题选择业务意图，并按指标目录决定是否汇总、计数或取极值。程序校验指标与操作，按本轮确认的条件查询授权数据并核验凭证。应收、应付、库存成本和净报损成本复用这套流程。使用已有来源新增指标时，可在目录中登记业务口径及字段映射。[统计指标目录](agent-service/config/analysis-metrics.json)
 
 本地部署时，可以用 `AGENT_MODELS_JSON` 直接指定候选模型列表，每项填写 `url`（兼容 Chat Completions 的完整 HTTPS 路径）、`model`、`key_env`、允许调用的企业 UUID 数组 `organizations`，以及可选的 `alias`。Compose 环境下也支持通过 `PSI_AGENT_MODELS_FILE=/run/psi/models.json` 挂载配置文件，凭据既可用 `key_env`，也可写成 `"key_file": "/run/psi/model-key"`；如需专用 CA，配置 `AGENT_MODEL_CA_FILE`（Compose 为 `PSI_AGENT_MODEL_CA_FILE`）。主备切换顺序与尝试预算通过递增 `PSI_AGENT / worker.runtime.toml` 版本来发布，已经开始的运行沿用当时落盘的配置。
 

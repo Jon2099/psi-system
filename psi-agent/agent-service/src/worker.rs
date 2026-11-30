@@ -698,7 +698,14 @@ impl Worker {
             }
             report.check_loss_detail(&data, run.org_id)?
         } else {
-            business::check_result(call, &data, window, run.org_id, plan.intent)?
+            business::check_planned_result(
+                call,
+                &data,
+                window,
+                run.org_id,
+                plan.intent,
+                plan.analysis.as_ref(),
+            )?
         };
         if let Some(role) = role {
             rendered.0.period_role = Some(role);
@@ -722,8 +729,14 @@ impl Worker {
         plan: &Plan,
         mut data: Value,
     ) -> Result<Value, Error> {
-        let (evidence, _, _) =
-            business::check_result(call, &data, plan.period(call).0, run.org_id, plan.intent)?;
+        let (evidence, _, _) = business::check_planned_result(
+            call,
+            &data,
+            plan.period(call).0,
+            run.org_id,
+            plan.intent,
+            plan.analysis.as_ref(),
+        )?;
         let page = Call {
             tool: Tool::InventoryEvidencePage,
             args: json!({"evidence_ref":evidence.snapshot,"limit":1}),
@@ -859,10 +872,13 @@ impl Worker {
             && reply_to.is_none()
             && loss_request.is_none()
             && self.models.configured(run.org_id);
-        let decision = if interpreting {
-            self.models.infer(&self.db, run, &history).await?
+        let (decision, analysis) = if interpreting {
+            let metrics = (run.contract_version >= db::ANALYSIS_CONTRACT)
+                .then(|| business::analysis::catalog(&credential.scopes));
+            let output = self.models.infer(&self.db, run, &history, metrics).await?;
+            (output.intent, output.analysis)
         } else {
-            None
+            (None, None)
         };
         let assistant = match decision {
             Some(IntentDecision::Assistant(intent)) => Some(intent),
@@ -1174,6 +1190,9 @@ impl Worker {
         if run.contract_version >= db::OUTSTANDING_ITEMS_CONTRACT {
             plan.filter_outstanding(&input.text, prior);
         }
+        if run.contract_version >= db::ANALYSIS_CONTRACT {
+            business::analysis::apply(&mut plan, analysis.as_ref(), prior, &credential.scopes);
+        }
         plan.based_on_run_id = resume_from;
         if task_versions
             && (plan.uses_previous || resume_from.is_some())
@@ -1248,7 +1267,10 @@ impl Worker {
                 .pop()
                 .filter(|item| item.offer(review).is_some())
                 .ok_or(Error::Conflict("HISTORY_REFERENCE_UNAVAILABLE"))?;
-            return Ok((Self::resume_inventory(run, input, source)?, Some(revision)));
+            return Ok((
+                Self::resume_inventory(run, input, source, &history.credential.scopes)?,
+                Some(revision),
+            ));
         }
 
         let mut complete = sources.len() <= recall::SEARCH_LIMIT;
@@ -1281,7 +1303,7 @@ impl Worker {
             complete,
         ) {
             version_recall::Recall::Selected((source, _, _)) => {
-                Self::resume_inventory(run, input, source)?
+                Self::resume_inventory(run, input, source, &history.credential.scopes)?
             }
             version_recall::Recall::Clarify(options) => Plan::history_clarification(
                 input.context,
@@ -1344,7 +1366,8 @@ impl Worker {
             policy: review.version(),
             conflict: "CLARIFICATION_CHANGED",
         };
-        let mut plan = Self::resume_inventory(history.run, input, source)?;
+        let mut plan =
+            Self::resume_inventory(history.run, input, source, &history.credential.scopes)?;
         plan.condition_sources.extend(pending_sources);
         Ok((plan, Some(revision)))
     }
@@ -1353,6 +1376,7 @@ impl Worker {
         run: &Run,
         mut input: Input,
         source: recall::Source,
+        scopes: &[String],
     ) -> Result<Plan, Error> {
         input.text = "沿用这一轮查询".into();
         input.reply_to_run_id = None;
@@ -1366,6 +1390,9 @@ impl Worker {
             run.previous_accounting_period.as_ref(),
         )?;
         let mut plan = business::plan(&input, Some(&source.plan.0), None, calendar, None);
+        if run.contract_version >= db::ANALYSIS_CONTRACT {
+            business::analysis::apply(&mut plan, None, Some(&source.plan.0), scopes);
+        }
         if run.contract_version >= db::TASK_VERSION_CONTRACT {
             plan.bind_task(run.id, Some((source.id, &source.plan.0)));
         } else {

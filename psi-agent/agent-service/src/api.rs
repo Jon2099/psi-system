@@ -1680,41 +1680,52 @@ async fn evidence(
                 .recheck_evidence(&user, run, item, &evidence, &content, &mut BTreeMap::new())
                 .await?;
             let payload = current.get("data").unwrap_or(&current);
-            let settlement = item.call.tool == Tool::FinanceSettlementEvidence;
-            let simulated = settlement && payload["simulated"] == true;
-            let rows = if settlement {
-                std::slice::from_ref(payload)
+            let projected = if item.call.args.get("aggregate").is_some() {
+                let summary = &payload["summary"];
+                let mut row = json!({"item_count":summary["item_count"],"direction":item.call.args["direction"]});
+                if item.call.args["aggregate"]["operation"] != "count"
+                    && !summary["value"].is_null()
+                {
+                    row["amount_minor"] = summary["value"].clone();
+                }
+                vec![row]
             } else {
-                payload["items"]
-                    .as_array()
-                    .ok_or(Error::Unavailable)?
-                    .as_slice()
-            };
-            let projected = rows
-                .iter()
-                .map(|row| {
-                    Value::Object(
-                        row.as_object()
-                            .into_iter()
-                            .flatten()
-                            .filter(|(key, _)| {
-                                let open_item_identity = item.call.tool == Tool::FinanceOpenItems
-                                    && matches!(
-                                        key.as_str(),
-                                        "partner_id" | "partner_name" | "doc_no"
-                                    );
-                                (fields.contains(&key.as_str()) || open_item_identity)
-                                    && (!simulated
-                                        || !matches!(
+                let settlement = item.call.tool == Tool::FinanceSettlementEvidence;
+                let simulated = settlement && payload["simulated"] == true;
+                let rows = if settlement {
+                    std::slice::from_ref(payload)
+                } else {
+                    payload["items"]
+                        .as_array()
+                        .ok_or(Error::Unavailable)?
+                        .as_slice()
+                };
+                rows.iter()
+                    .map(|row| {
+                        Value::Object(
+                            row.as_object()
+                                .into_iter()
+                                .flatten()
+                                .filter(|(key, _)| {
+                                    let open_item_identity = item.call.tool
+                                        == Tool::FinanceOpenItems
+                                        && matches!(
                                             key.as_str(),
-                                            "amount_minor" | "applied_minor"
-                                        ))
-                            })
-                            .map(|(key, value)| (key.clone(), value.clone()))
-                            .collect(),
-                    )
-                })
-                .collect();
+                                            "partner_id" | "partner_name" | "doc_no"
+                                        );
+                                    (fields.contains(&key.as_str()) || open_item_identity)
+                                        && (!simulated
+                                            || !matches!(
+                                                key.as_str(),
+                                                "amount_minor" | "applied_minor"
+                                            ))
+                                })
+                                .map(|(key, value)| (key.clone(), value.clone()))
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            };
             let (items, restricted) = content.evidence_rows(projected)?;
             json!({"source":item.call.tool.source(),"evidence_id":id,"read_at":item.read_at,
                 "coverage":current["coverage"],"items":items,"next_cursor":null,"cutoff":item.cutoff,

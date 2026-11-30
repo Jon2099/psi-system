@@ -11,7 +11,7 @@
 
 | 工具 | 参数 | 返回字段与数据依据 |
 | --- | --- | --- |
-| `finance_open_items` | `book`（`customer` / `supplier`）必填；`partner_id`、`posting_id`、`currency`、`as_of`、`cursor`、`limit` 可选 | 返回往来行 ID、借贷方向、来源过账号及执行行 ID、到期日、原金额、累计已核销额和未核销额；<br>查实时状态时还会附带在途占用、可分配额和当前版本号。<br>底层调用财务内部应用服务（与 `GET /api/v1/open-items` 共用授权和读模型），不经过 `finance-api` HTTP 入口。<br>如果需要按往来单位或币种出汇总数，由源端对全量匹配行求和。 |
+| `finance_open_items` | `book`（`customer` / `supplier`）必填。可选往来单位、来源过账号、币种、借贷方向、未核销状态和历史截止点。明细模式可传游标和页大小，统计模式传 `aggregate` | 明细返回往来行、来源、到期日和金额。实时明细还包含在途占用、可分配额和版本。统计对当前授权范围内全部匹配行计算，同样支持实时和历史读取。 |
 | `finance_allocation_trace` | `item_id` 或 `allocation_id` 二选一；`as_of`、`cursor` 可选 | 新增的核销明细读模型，列出借方行、贷方行、正向核销金额、反向记录所关联的原核销 ID、登记时间和来源类型，并按调用者权限返回能看到的对手方引用。<br>如果是线上资金凭证且调用者有权限看，会带上 `instruction_id`；银行线下凭证则标为 `bank`。 |
 | `finance_settlement_evidence` | `settlement_id` 必填，`as_of` 可选 | 返回资金凭证来源、方向、入账状态、凭证金额和已核销额。传入截止点时，读取同一财务快照中已入账的凭证。银行流水号与原始凭证引用留在财务域。 |
 | `finance_instruction_status` | `instruction_id` 必填 | 调用财务内部应用服务（与 `GET /api/v1/fund-instructions/{id}` 共用授权和读模型），列出资金指令的类型、审批和执行状态、授权金额及币种。<br>如果财务本地已经收到结果并生成了资金凭证，再由凭证读模型补齐 `settlement_id`、已核销金额和更新时间。 |
@@ -27,7 +27,7 @@
 - 未签发的截止点在逻辑复制投影覆盖后首次签发。往来项、核销页和资金凭证返回同一 `snapshot_id`。追赶期间返回 `HISTORY_PROJECTION_PENDING`，更早的无证据区间返回 `HISTORY_NOT_COVERED`。旧快照缺少资金凭证时，仍可核对往来余额和已记账的核销金额。[签发历史快照](../README.md#历史余额与维护)
 - 历史结果里不会出现“在途占用”“可分配额”和“当前版本号”，因为这些实时状态没法从历史分录里反推出来。
 - 客户账、供应商账、借贷方向和币种各自独立汇总，不会混加。
-- 分页接口只返回当页明细；如果确实算出了全量汇总，会用独立的 `totals` 字段标清楚统计范围。
+- 统计模式要求指定 `direction`，且参数中省略 `cursor` 和 `limit`。用 `aggregate.operation` 选择 `sum`、`count`、`min` 或 `max`，用 `aggregate.field` 选择 `original_minor`、`applied_minor` 或 `unapplied_minor`。响应的 `scope` 记录查询参数，`summary` 返回币种、匹配行数及统计值。金额以分的整数字符串返回。空集的合计为零，最小值和最大值为 `null`。
 
 ## 示例与跨域状态
 

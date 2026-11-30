@@ -3,7 +3,7 @@ mod provider;
 
 use crate::{
     api::Error,
-    business::{Intent, ReferenceKind},
+    business::{Intent, ReferenceKind, analysis},
     configuration::{Feed, Topic},
     db::{self, Run},
     history::{History, ModelHistory},
@@ -19,7 +19,7 @@ use psi_agent_framework::{
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, RwLock},
@@ -84,9 +84,10 @@ const PROBE_TICK_MS: u64 = 100;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct IntentOutput {
+pub(crate) struct IntentOutput {
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    intent: Option<IntentDecision>,
+    pub(crate) intent: Option<IntentDecision>,
+    pub(crate) analysis: Option<analysis::Request>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -350,7 +351,7 @@ struct RouteConfig {
     disabled: BTreeSet<String>,
 }
 
-type Reply = Response<Option<IntentDecision>>;
+type Reply = Response<IntentOutput>;
 
 struct Attempt {
     target: Arc<Candidate>,
@@ -367,6 +368,7 @@ struct IntentPort<'a, 'history> {
     run: &'a Run,
     history: &'a History<'history>,
     route: &'a Routing,
+    metrics: Option<Value>,
 }
 
 impl Models {
@@ -676,7 +678,8 @@ impl Models {
         db_conn: &sqlx::PgPool,
         run: &Run,
         history: &History<'_>,
-    ) -> Result<Option<IntentDecision>, Error> {
+        metrics: Option<Value>,
+    ) -> Result<IntentOutput, Error> {
         let saved = run.model_route.as_deref().ok_or(Error::Model)?;
         let mut remaining = saved.order.clone();
         if run.lease_epoch > 1 {
@@ -689,6 +692,7 @@ impl Models {
             run,
             history,
             route: saved,
+            metrics,
         };
         model::infer(
             &remaining,
@@ -835,7 +839,7 @@ impl Models {
             timeout,
             self.ask(
                 target,
-                self.model_body(target, "查看上周库存", None, &ModelHistory::default()),
+                self.model_body(target, "查看上周库存", None, &ModelHistory::default(), None),
                 None,
             ),
         )
@@ -852,7 +856,11 @@ impl Models {
         let now = Instant::now();
         match result {
             Ok(Ok(Reply {
-                decision: Some(IntentDecision::Business(Intent::Inventory)),
+                decision:
+                    IntentOutput {
+                        intent: Some(IntentDecision::Business(Intent::Inventory)),
+                        ..
+                    },
                 ..
             })) => {
                 health.recovered = health.recovered.saturating_add(1);
@@ -891,11 +899,17 @@ impl Models {
         text: &str,
         reference_kind: Option<ReferenceKind>,
         history: &ModelHistory,
+        metrics: Option<&Value>,
     ) -> String {
         let mut data = serde_json::to_value(history).expect("serializable model history");
         data["current_question"] = json!(text);
         if let Some(kind) = reference_kind {
             data["reference_kind"] = json!(kind);
+        }
+        if let Some(metrics) =
+            metrics.filter(|metrics| metrics.as_object().is_some_and(|map| !map.is_empty()))
+        {
+            data["analysis_metrics"] = metrics.clone();
         }
         // Byte-fallback tokenizers never produce more tokens than the byte count of their text payload.
         target.provider.encode_chat(
@@ -971,7 +985,7 @@ impl Models {
             serde_json::from_str(message["content"].as_str().ok_or(invalid_output)?)
                 .map_err(|_| invalid_output)?;
         Ok(Response {
-            decision: output.intent,
+            decision: output,
             usage,
         })
     }
@@ -979,7 +993,7 @@ impl Models {
 
 impl ModelPort for IntentPort<'_, '_> {
     type Prepared = Attempt;
-    type Decision = Option<IntentDecision>;
+    type Decision = IntentOutput;
     type Error = Error;
 
     async fn prepare(&self, alias: &str, deadline: Deadline) -> Result<Option<Attempt>, Error> {
@@ -1026,7 +1040,13 @@ impl ModelPort for IntentPort<'_, '_> {
             .history
             .prepare(budget, deadline, |content| {
                 self.models
-                    .model_body(&target, &self.run.input.text, reference_kind, content)
+                    .model_body(
+                        &target,
+                        &self.run.input.text,
+                        reference_kind,
+                        content,
+                        self.metrics.as_ref(),
+                    )
                     .len()
                     + 32
             })
@@ -1039,6 +1059,7 @@ impl ModelPort for IntentPort<'_, '_> {
             &self.run.input.text,
             reference_kind,
             &prepared.context,
+            self.metrics.as_ref(),
         );
         if body.len() + 32 > budget.input_limit() {
             return Ok(None);
@@ -1551,6 +1572,7 @@ mod tests {
                     question,
                     reference_kind,
                     &ModelHistory::default(),
+                    None,
                 );
                 let reply = tokio::time::timeout(
                     timeout,
@@ -1559,7 +1581,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("{name}/{case}: provider timed out"))
                 .unwrap_or_else(|error| panic!("{name}/{case}: {error:?}"));
-                assert_eq!(reply.decision, expected, "{name}/{case}");
+                assert_eq!(reply.decision.intent, expected, "{name}/{case}");
                 let input = reply.usage.input.unwrap_or_default();
                 let output = reply.usage.output.unwrap_or_default();
                 assert!(
@@ -1795,6 +1817,8 @@ mod tests {
                 assert!(data.get("reference").is_none());
                 assert_eq!(data["summary"][0]["value"]["warehouse_ids"], json!([other]));
                 assert_eq!(data["recent"][0]["fields"][0]["label"], note);
+                assert_eq!(data["analysis_metrics"]["inventory_closing_value"][1], "inventory");
+                assert!(data["analysis_metrics"].get("payables_balance").is_none());
                 let message = match body["model"].as_str().unwrap() {
                     "extra-scope" => json!({"content":json!({"intent":"inventory",
                         "warehouse_ids":[other]}).to_string()}),
@@ -1811,6 +1835,10 @@ mod tests {
                     "function" => json!({"content":r#"{"intent":"inventory"}"#,
                         "function_call":{"name":"inventory_period_summary"}}),
                     "inventory" => json!({"content":r#"{"intent":"inventory"}"#,"tool_calls":[]}),
+                    "inventory-sum" => json!({"content":r#"{"intent":"inventory","analysis":{"operation":"sum","metric":"inventory_closing_value"}}"#}),
+                    "analysis-scope" => json!({"content":json!({"intent":"inventory","analysis":{
+                        "operation":"sum","metric":"inventory_closing_value","warehouse_ids":[other]
+                    }}).to_string()}),
                     "model-info" => json!({"content":r#"{"intent":"assistant_identity"}"#}),
                     "unclear" => json!({"content":r#"{"intent":null}"#,"function_call":null}),
                     _ => unreachable!(),
@@ -1851,6 +1879,7 @@ mod tests {
                 question,
                 Some(ReferenceKind::PurchaseOrder),
                 &history,
+                Some(&analysis::catalog(&["psi.inventory.read".into()])),
             );
             let models = &models;
             async move { models.ask(&target, body, None).await }
@@ -1862,6 +1891,7 @@ mod tests {
             "tool",
             "function",
             "model-id",
+            "analysis-scope",
         ] {
             assert!(
                 matches!(
@@ -1877,9 +1907,14 @@ mod tests {
                 "unexpected reply from {alias}"
             );
         }
-        assert!(ask("unclear").await.unwrap().decision.is_none());
+        assert!(ask("unclear").await.unwrap().decision.intent.is_none());
         assert_eq!(
-            ask("model-info").await.unwrap().decision,
+            ask("inventory-sum").await.unwrap().decision.analysis,
+            serde_json::from_value(json!({"operation":"sum","metric":"inventory_closing_value"}))
+                .unwrap()
+        );
+        assert_eq!(
+            ask("model-info").await.unwrap().decision.intent,
             Some(IntentDecision::Assistant(
                 AssistantIntent::AssistantIdentity
             )),
@@ -1887,7 +1922,8 @@ mod tests {
         let input: Input = serde_json::from_value(json!({"text":question,
             "context":{"warehouse_ids":[requested]}}))
         .unwrap();
-        let Some(IntentDecision::Business(intent)) = ask("inventory").await.unwrap().decision
+        let Some(IntentDecision::Business(intent)) =
+            ask("inventory").await.unwrap().decision.intent
         else {
             panic!("expected an inventory classification")
         };

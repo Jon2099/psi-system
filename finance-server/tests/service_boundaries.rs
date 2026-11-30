@@ -385,7 +385,87 @@ async fn grpc_and_mcp_use_workload_identity_and_live_permissions() -> anyhow::Re
             expected
         );
     }
+    let supplier = Uuid::new_v4();
+    sqlx::query(
+        "WITH fixture AS (
+            INSERT INTO clearing_item(org_id,id,kind,partner_id,book,side,currency,amount_minor,applied_minor,held_minor)
+            SELECT $1,gen_random_uuid(),'trade',$2,'supplier',CASE WHEN n=28 THEN 'debit' ELSE 'credit' END,
+                'CNY',100,CASE WHEN n=27 THEN 100 ELSE 10 END,CASE WHEN n=1 THEN 90 ELSE 0 END
+            FROM generate_series(1,28) n RETURNING org_id,id
+        )
+        INSERT INTO open_item(org_id,id,source_system,posting_id,doc_id,line_id,entry_type)
+        SELECT org_id,id,'opening',id,id,id,'opening' FROM fixture",
+    )
+    .bind(org)
+    .bind(supplier)
+    .execute(&db)
+    .await?;
+    let mut supplier_query = query.clone();
+    supplier_query["params"]["arguments"] = json!({
+        "book":"supplier","direction":"credit","partner_id":supplier,"outstanding":true,"limit":25
+    });
+    let first_page: Value = send("ledger-mcp", supplier_query.clone())
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let page = &first_page["result"]["structuredContent"]["data"];
+    assert_eq!(page["items"].as_array().unwrap().len(), 25);
+    assert!(page["next_cursor"].is_string());
+
+    let args = supplier_query["params"]["arguments"]
+        .as_object_mut()
+        .unwrap();
+    args.remove("limit");
+    args.insert(
+        "aggregate".into(),
+        json!({"operation":"sum","field":"unapplied_minor"}),
+    );
+    let read_supplier = |query: Value| async move {
+        send("ledger-mcp", query)
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    for (operation, expected) in [
+        ("sum", "2340"),
+        ("count", "26"),
+        ("min", "90"),
+        ("max", "90"),
+    ] {
+        supplier_query["params"]["arguments"]["aggregate"]["operation"] = json!(operation);
+        let answer = read_supplier(supplier_query.clone()).await?;
+        let data = &answer["result"]["structuredContent"]["data"];
+        assert_eq!(data["scope"], supplier_query["params"]["arguments"]);
+        assert_eq!(
+            data["summary"],
+            json!({"currency":"CNY","value":expected,"item_count":26})
+        );
+        assert_eq!(data["mode"], "realtime");
+        assert!(data.get("items").is_none() && data["next_cursor"].is_null());
+    }
+    supplier_query["params"]["arguments"]["aggregate"]["operation"] = json!("sum");
+    let mut invalid_aggregate = supplier_query.clone();
+    invalid_aggregate["params"]["arguments"]["limit"] = json!(25);
+    assert_eq!(
+        read_supplier(invalid_aggregate).await?["error"]["message"],
+        "INVALID_FILTER"
+    );
+    let mut empty_aggregate = supplier_query.clone();
+    empty_aggregate["params"]["arguments"]["partner_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        read_supplier(empty_aggregate).await?["result"]["structuredContent"]["data"]["summary"],
+        json!({"currency":"CNY","value":"0","item_count":0})
+    );
     let snapshot = finance_server::issue_snapshot(&db, org).await?;
+    supplier_query["params"]["arguments"]["as_of"] = snapshot["cutoff"].clone();
+    let answer = read_supplier(supplier_query.clone()).await?;
+    let data = &answer["result"]["structuredContent"]["data"];
+    assert_eq!(data["scope"], supplier_query["params"]["arguments"]);
+    assert_eq!(data["mode"], "historical");
+    assert_eq!(data["snapshot_id"], snapshot["snapshot_id"]);
+    assert_eq!(data["summary"]["value"], "2340");
     let mut historical_query = query;
     historical_query["params"]["arguments"]["as_of"] = snapshot["cutoff"].clone();
     historical_query["params"]["arguments"]["outstanding"] = json!(true);

@@ -1,0 +1,32 @@
+{
+  "payables_balance": {
+    "label": "未核销应付款",
+    "intent": "payables",
+    "source": {"kind":"open_items","field":"unapplied_minor","book":"supplier","direction":"credit","outstanding":true}
+  },
+  "receivables_balance": {
+    "label": "未核销应收款",
+    "intent": "receivables",
+    "source": {"kind":"open_items","field":"unapplied_minor","book":"customer","direction":"debit","outstanding":true}
+  },
+  "payables_original": {
+    "label": "应付款原额",
+    "intent": "payables",
+    "source": {"kind":"open_items","field":"original_minor","book":"supplier","direction":"credit"}
+  },
+  "receivables_original": {
+    "label": "应收款原额",
+    "intent": "receivables",
+    "source": {"kind":"open_items","field":"original_minor","book":"customer","direction":"debit"}
+  },
+  "inventory_closing_value": {
+    "label": "期末库存成本",
+    "intent": "inventory",
+    "source": {"kind":"inventory","field":"closing_value_minor"}
+  },
+  "inventory_loss_value": {
+    "label": "期间净报损成本",
+    "intent": "loss",
+    "source": {"kind":"inventory","field":"loss_value_minor"}
+  }
+}

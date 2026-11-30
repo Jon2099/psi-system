@@ -1,3 +1,4 @@
+pub(crate) mod analysis;
 pub mod conditions;
 pub mod execution;
 
@@ -139,7 +140,9 @@ impl Tool {
                     "posting_id",
                     "as_of",
                     "currency",
+                    "direction",
                     "outstanding",
+                    "aggregate",
                     "limit",
                     "cursor",
                 ],
@@ -280,6 +283,12 @@ impl Tool {
                 "row_kind" => json!({"type":"string","enum":["net_loss"]}),
                 "group_by" => json!({"type":"string","enum":["warehouse"]}),
                 "doc_no" => json!({"type":"string","minLength":1,"maxLength":100}),
+                "direction" => json!({"type":"string","enum":["debit","credit"]}),
+                "aggregate" => json!({"type":"object","additionalProperties":false,
+                    "required":["operation","field"],"properties":{
+                        "operation":{"enum":["sum","count","min","max"]},
+                        "field":{"enum":["original_minor","applied_minor","unapplied_minor"]}
+                    }}),
                 _ => json!({"type":"string"}),
             })
         }).collect();
@@ -329,6 +338,18 @@ impl Tool {
                             (1..=256).contains(&s.len()) && !s.chars().any(char::is_control)
                         }),
                         "book" => matches!(value.as_str(), Some("customer" | "supplier")),
+                        "direction" => matches!(value.as_str(), Some("debit" | "credit")),
+                        "aggregate" => value.as_object().is_some_and(|aggregate| {
+                            aggregate.len() == 2
+                                && matches!(
+                                    value["operation"].as_str(),
+                                    Some("sum" | "count" | "min" | "max")
+                                )
+                                && matches!(
+                                    value["field"].as_str(),
+                                    Some("original_minor" | "applied_minor" | "unapplied_minor")
+                                )
+                        }),
                         "evidence_ref" | "lot_id" | "order_id" | "partner_id" | "posting_id"
                         | "instruction_id" | "item_id" | "member_id" | "payment_id"
                         | "revision_id" | "settlement_id" => uuid(value),
@@ -337,6 +358,14 @@ impl Tool {
                             .is_some_and(|s| !s.is_empty() && s.len() <= 4096),
                     }
             })
+        {
+            return Err(Error::Invalid);
+        }
+        if self == Self::FinanceOpenItems
+            && obj.contains_key("aggregate")
+            && (!obj.contains_key("direction")
+                || obj.contains_key("limit")
+                || obj.contains_key("cursor"))
         {
             return Err(Error::Invalid);
         }
@@ -580,6 +609,8 @@ impl Intent {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Plan {
     pub intent: Option<Intent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) analysis: Option<analysis::Analysis>,
     pub window: Option<Window>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison: Option<Window>,
@@ -712,6 +743,7 @@ impl Plan {
     pub(crate) fn empty(intent: Option<Intent>, filters: Filters) -> Self {
         Self {
             intent,
+            analysis: None,
             window: None,
             comparison: None,
             pending_comparison_shift: false,
@@ -3107,6 +3139,17 @@ pub fn check_result(
     org: Uuid,
     intent: Option<Intent>,
 ) -> Result<(Evidence, Vec<Fact>, Vec<String>), Error> {
+    check_planned_result(call, data, window, org, intent, None)
+}
+
+pub(crate) fn check_planned_result(
+    call: &Call,
+    data: &Value,
+    window: Option<&Window>,
+    org: Uuid,
+    intent: Option<Intent>,
+    analysis: Option<&analysis::Analysis>,
+) -> Result<(Evidence, Vec<Fact>, Vec<String>), Error> {
     let read_at = timestamp(&data["read_at"]).ok_or(Error::Unavailable)?;
     if data["source"] != call.tool.source()
         || !matches!(data["coverage"].as_str(), Some("complete" | "partial"))
@@ -3271,69 +3314,79 @@ pub fn check_result(
                         return Err(Error::Unavailable);
                     }
                 }
-                if list.is_empty() {
-                    add("可列出的商品分项".into(), &json!("0"), Some("项"), false);
-                }
-                for (row, label) in list.iter().zip(labels).take(100) {
-                    if row["missing"]
-                        .as_array()
-                        .is_some_and(|values| !values.is_empty())
-                    {
-                        continue;
-                    }
-                    let name = scalar(&row["sku_name"])
-                        .or_else(|| scalar(&row["sku_id"]))
-                        .ok_or(Error::Unavailable)?;
-                    let item = match specification(&row["sku_specification"]) {
-                        Some(value) => format!("{name} · {value}"),
-                        None => name,
-                    };
-                    let item = match label {
-                        Some(label) => format!("{label} · {item}"),
-                        None => item,
-                    };
-                    let unit = scalar(&row["base_unit"])
-                        .filter(|_| row["base_unit"].is_string())
-                        .ok_or(Error::Unavailable)?;
-                    let loss = intent != Some(Intent::Inventory);
-                    let inventory = intent != Some(Intent::Loss);
-                    if inventory {
-                        add(
-                            format!("{item} · 期末库存"),
-                            &inventory_quantity(&row["closing_qty"])?,
-                            Some(&unit),
-                            false,
-                        );
-                    }
-                    if loss {
-                        add(
-                            format!("{item} · 期间净报损"),
-                            &inventory_quantity(&row["loss_qty"])?,
-                            Some(&unit),
-                            false,
-                        );
-                    }
+                if let Some(analysis) = analysis {
                     if cost {
+                        for (label, value, unit) in
+                            analysis::inventory_facts(analysis, list, &labels)?
+                        {
+                            add(label, &value, unit, true);
+                        }
+                    }
+                } else {
+                    if list.is_empty() {
+                        add("可列出的商品分项".into(), &json!("0"), Some("项"), false);
+                    }
+                    for (row, label) in list.iter().zip(labels).take(100) {
+                        if row["missing"]
+                            .as_array()
+                            .is_some_and(|values| !values.is_empty())
+                        {
+                            continue;
+                        }
+                        let name = scalar(&row["sku_name"])
+                            .or_else(|| scalar(&row["sku_id"]))
+                            .ok_or(Error::Unavailable)?;
+                        let item = match specification(&row["sku_specification"]) {
+                            Some(value) => format!("{name} · {value}"),
+                            None => name,
+                        };
+                        let item = match label {
+                            Some(label) => format!("{label} · {item}"),
+                            None => item,
+                        };
+                        let unit = scalar(&row["base_unit"])
+                            .filter(|_| row["base_unit"].is_string())
+                            .ok_or(Error::Unavailable)?;
+                        let loss = intent != Some(Intent::Inventory);
+                        let inventory = intent != Some(Intent::Loss);
                         if inventory {
                             add(
-                                format!("{item} · 期末库存成本"),
-                                &inventory_amount(&row["closing_value_minor"])?,
-                                Some("元"),
-                                true,
+                                format!("{item} · 期末库存"),
+                                &inventory_quantity(&row["closing_qty"])?,
+                                Some(&unit),
+                                false,
                             );
                         }
                         if loss {
                             add(
-                                format!("{item} · 期间净报损成本"),
-                                &inventory_amount(&row["loss_value_minor"])?,
-                                Some("元"),
-                                true,
+                                format!("{item} · 期间净报损"),
+                                &inventory_quantity(&row["loss_qty"])?,
+                                Some(&unit),
+                                false,
                             );
                         }
+                        if cost {
+                            if inventory {
+                                add(
+                                    format!("{item} · 期末库存成本"),
+                                    &inventory_amount(&row["closing_value_minor"])?,
+                                    Some("元"),
+                                    true,
+                                );
+                            }
+                            if loss {
+                                add(
+                                    format!("{item} · 期间净报损成本"),
+                                    &inventory_amount(&row["loss_value_minor"])?,
+                                    Some("元"),
+                                    true,
+                                );
+                            }
+                        }
                     }
-                }
-                if list.len() > 100 {
-                    missing.push("仅展示前 100 个分项，请缩小查询范围查看其余结果。".into());
+                    if list.len() > 100 {
+                        missing.push("仅展示前 100 个分项，请缩小查询范围查看其余结果。".into());
+                    }
                 }
             } else {
                 missing.push("数据水位不足以核实整个期间的库存与报损。".into());
@@ -3480,11 +3533,21 @@ pub fn check_result(
                 });
             }
         }
+        Tool::FinanceOpenItems if call.args.get("aggregate").is_some() => {
+            if data["coverage"] == "complete" {
+                let (label, value, unit) = analysis::finance_fact(call, payload)?;
+                add(label, &value, unit, false);
+            }
+        }
         Tool::FinanceOpenItems | Tool::FinanceAllocationTrace | Tool::FinanceDifferences => {
             let list = payload["items"].as_array().ok_or(Error::Unavailable)?;
             for (index, row) in list.iter().enumerate() {
                 if call.tool == Tool::FinanceOpenItems
                     && (row["book"] != call.args["book"]
+                        || call
+                            .args
+                            .get("direction")
+                            .is_some_and(|value| *value != row["direction"])
                         || call
                             .args
                             .get("posting_id")
@@ -4321,6 +4384,11 @@ fn observation_digest(tool: Tool, data: &Value, facts: &[Fact], legacy: bool) ->
         .iter()
         .map(|f| (&f.label, &f.value, &f.unit, f.cost))
         .collect();
+    if tool == Tool::FinanceOpenItems && payload.get("summary").is_some() {
+        let encoded = serde_json::to_vec(&(values, &data["coverage"], &payload["summary"]))
+            .expect("serializable aggregate");
+        return crate::auth::fingerprint(encoded);
+    }
     let proof_fields: &[&str] = match tool {
         Tool::FinanceInstructionStatus => &[
             "id",
@@ -6034,6 +6102,40 @@ mod tests {
                 .iter()
                 .any(|fact| fact.value == "-2")
         );
+        let mut statistical_plan = plan.clone();
+        let request =
+            serde_json::from_value(json!({"operation":"sum","metric":"inventory_loss_value"}))
+                .unwrap();
+        analysis::apply(
+            &mut statistical_plan,
+            Some(&request),
+            None,
+            &["psi.inventory.read".into()],
+        );
+        let aggregate = |data: &Value| {
+            check_planned_result(
+                call,
+                data,
+                plan.window.as_ref(),
+                Uuid::new_v4(),
+                plan.intent,
+                statistical_plan.analysis.as_ref(),
+            )
+            .unwrap()
+        };
+        let mut summarized = response.clone();
+        summarized["rows"] = json!(
+            (0..105)
+                .map(|_| { json!({"sku_id":Uuid::new_v4(),"loss_value_minor":"100"}) })
+                .collect::<Vec<_>>()
+        );
+        assert!(aggregate(&summarized).1.is_empty());
+        summarized["cost_visible"] = json!(true);
+        let (_, facts, missing) = aggregate(&summarized);
+        assert!(missing.is_empty());
+        assert_eq!(facts.len(), 1);
+        assert!(facts[0].cost);
+        assert_eq!(facts[0].value, "105.00");
         response["as_of_exclusive"] = json!("2026-11-26T02:00:00Z");
         assert!(
             check_result(
@@ -6295,5 +6397,52 @@ mod tests {
         assert!(all.calls[0].args.get("outstanding").is_none());
         let now = window_plan("当前应付款", None, Filters::default());
         assert!(now.calls[0].args.get("as_of").is_none());
+    }
+
+    #[test]
+    fn model_selects_a_statistic_and_followups_keep_the_finance_scope() {
+        let scopes = ["finance.items.read".into()];
+        let partner = Uuid::new_v4();
+        let org = Uuid::new_v4();
+        let text = "我需要未核销应付款总额";
+        let mut plan = window_plan(text, None, Filters::default());
+        let sum =
+            serde_json::from_value(json!({"operation":"sum","metric":"payables_balance"})).unwrap();
+        analysis::apply(&mut plan, Some(&sum), None, &scopes);
+        let call = &plan.calls[0];
+        assert_eq!(
+            call.args,
+            json!({"book":"supplier","outstanding":true,"direction":"credit",
+            "aggregate":{"operation":"sum","field":"unapplied_minor"}})
+        );
+        assert!(call.tool.validate(&call.args).is_ok());
+        let mut result = json!({"source":"finance-server","read_at":"2026-11-22T15:59:00Z","coverage":"complete",
+            "data":{"mode":"realtime","scope":call.args,"summary":{"currency":"CNY","value":"2340","item_count":26}}});
+        let (evidence, facts, missing) =
+            check_result(call, &result, None, org, plan.intent).unwrap();
+        let answer = Answer::render(facts, &[evidence.clone()], missing);
+        assert_eq!(answer.text, "未核销应付款总额：23.40元");
+        assert!(evidence.current_cost(&result, org).is_ok());
+        result["data"]["summary"]["item_count"] = json!(25);
+        assert!(evidence.current_cost(&result, org).is_err());
+        result["coverage"] = json!("partial");
+        let (_, facts, missing) = check_result(call, &result, None, org, plan.intent).unwrap();
+        assert!(facts.is_empty() && !missing.is_empty());
+
+        let text = format!("截至 2026-11-21 的往来单位 {partner} 应付款");
+        let mut prior = window_plan(&text, None, Filters::default());
+        analysis::apply(&mut prior, Some(&sum), None, &scopes);
+        let mut next = window_plan("刚才这些一共有几笔呢", Some(&prior), Filters::default());
+        let count = serde_json::from_value(json!({"operation":"count"})).unwrap();
+        analysis::apply(&mut next, Some(&count), Some(&prior), &scopes);
+        assert_eq!(next.calls[0].args["aggregate"]["operation"], "count");
+        assert_eq!(next.calls[0].args["partner_id"], json!(partner));
+        assert!(next.calls[0].args["as_of"].is_string());
+        assert_eq!(next.calls[0].args["as_of"], prior.calls[0].args["as_of"]);
+
+        let mut disallowed = window_plan("应收款", None, Filters::default());
+        analysis::apply(&mut disallowed, Some(&sum), None, &scopes);
+        assert!(disallowed.clarification.is_some());
+        assert!(disallowed.calls[0].args.get("aggregate").is_none());
     }
 }
