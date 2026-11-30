@@ -87,6 +87,6 @@ Mac 对话后台读取树莓派的模型目录时，可在私有文件 `本地�
 
 本地 r-nacos 的兼容 API 和控制台均启用认证。新数据卷的管理员密码由部署脚本写入私有配置。升级现有 r-nacos 数据卷时，私有配置中的 `PSI_NACOS_ADMIN_USERNAME` 和 `PSI_NACOS_ADMIN_PASSWORD` 必须与卷内已设置的管理员凭据一致，初始化参数只对新卷生效。
 
-账号与 Agent 默认使用本地配置。需要热更新时，为各服务分别配置 r-nacos 地址和专用读取凭据。账号 Compose 使用 `PSI_ACCOUNT_NACOS_ADDR`、`PSI_ACCOUNT_NACOS_USERNAME` 和 `PSI_ACCOUNT_NACOS_PASSWORD`，Agent 使用 `PSI_AGENT_NACOS_URL`、`PSI_AGENT_NACOS_USERNAME` 和 `PSI_AGENT_NACOS_PASSWORD`。管理员凭据由部署脚本用于初始化，运行时服务使用各自获准的读取身份。
+账号与 Agent 默认使用本地配置。需要热更新时，为各服务分别配置 r-nacos 地址和专用读取凭据。账号 Compose 使用 `PSI_ACCOUNT_NACOS_ADDR`、`PSI_ACCOUNT_NACOS_USERNAME` 和 `PSI_ACCOUNT_NACOS_PASSWORD`，Agent 使用 `PSI_AGENT_NACOS_URL`、`PSI_AGENT_NACOS_USERNAME` 和 `PSI_AGENT_NACOS_PASSWORD`。管理员凭据由部署脚本用于初始化，运行时服务使用各自获准的读取身份。各命名空间下的配置文件与参数明细见 [Nacos 配置与参数说明](Nacos配置与参数说明.md)。
 
 账号网关默认发布到宿主机回环地址。部署脚本选用非回环账号主机名时，首次配置默认开放 IPv4 网卡。可通过 `PSI_ACCOUNT_BIND_IP` 显式选择服务网卡或保留回环地址。
