@@ -7,19 +7,12 @@ import type { AgentCredential } from './agent-api'
 import { AgentKey, AgentKeyUnavailable, authorizationLifetime } from './agent-keys'
 import { ApiError } from './api'
 import { enableBusinessRefresh } from './business-refresh'
+import { authorizationMemory, uuid } from './authorization-memory'
 
 export class AuthorizationWindowError extends Error {}
 export class AuthorizationResumeRejected extends Error {}
 
 type Identity = Pick<Credential, 'subject' | 'sessionId' | 'loginName'>
-
-interface RememberedAuthorizations {
-  generation: string
-  subject: string
-  sessionId: string
-  business: Partial<Record<Domain, string>>
-  agent: Record<string, string>
-}
 
 interface Authorization {
   domain: Domain | 'agent'
@@ -39,12 +32,16 @@ const logoutPath = '/auth/logged-out'
 const transactionKey = 'psi-oidc-transaction'
 const logoutKey = 'psi-oidc-logout'
 const resumeKey = 'psi-oidc-resume'
-const grantsKey = 'psi-oidc-grants'
-const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 export const logoutGenerationKey = 'psi-workbench-logout'
 const loginNameScope = 'account.self.login_name'
 const callbackUrl = new URL(callbackPath, location.origin)
 const logoutUrl = new URL(logoutPath, location.origin)
+const grants = authorizationMemory(browserStorage('localStorage'), browserStorage('sessionStorage'), issuers.account, oidcClientId, logoutGeneration)
+
+function browserStorage(kind: 'localStorage' | 'sessionStorage'): Storage | undefined {
+  try { return window[kind] }
+  catch { /* Browser settings can block storage. */ }
+}
 
 async function discovery(): Promise<oauth.AuthorizationServer> {
   const issuer = new URL(issuers.account)
@@ -182,7 +179,7 @@ async function exchange(flow: Authorization, url: URL): Promise<Credential> {
   checkLoginGeneration(flow)
   return enableBusinessRefresh({
     accessToken: result.access_token, grantId: initial.grantId, subject, sessionId,
-    expiresAt: initial.expiresAt, loginName: loginName || undefined,
+    authorizationGeneration: flow.logoutGeneration ?? '', expiresAt: initial.expiresAt, loginName: loginName || undefined,
   }, result.refresh_token, async (token, signal) => {
     checkLoginGeneration(flow)
     const response = await oauth.refreshTokenGrantRequest(server, client, oauth.None(), token, { signal })
@@ -227,55 +224,24 @@ export function rememberedDomain(): Domain | null {
   return null
 }
 
-export function rememberedAuthorizations(): RememberedAuthorizations | undefined {
-  try {
-    const raw = sessionStorage.getItem(grantsKey)
-    if (!raw) return
-    const state = JSON.parse(raw) as RememberedAuthorizations
-    if (state.generation === logoutGeneration() && uuid.test(state.subject) && uuid.test(state.sessionId)
-      && state.business && state.agent) return state
-  }
-  catch { /* Startup continues without stored authorization selectors. */ }
-}
-
-function saveAuthorizations(state: RememberedAuthorizations): void {
-  try { sessionStorage.setItem(grantsKey, JSON.stringify(state)) }
-  catch { /* The current page authorization remains usable. */ }
-}
+export const rememberedAuthorizations = grants.remembered
+export const forgetAuthorization = grants.forget
 
 export function rememberAuthorization(source: Domain | 'agent', credential: Credential, organization?: string): void {
-  const { subject, sessionId, grantId } = credential
-  let state = rememberedAuthorizations()
-  if (!state || state.subject !== subject || state.sessionId !== sessionId) {
-    state = { generation: logoutGeneration(), subject, sessionId, business: {}, agent: {} }
-  }
-  if (source === 'agent') {
-    if (!organization) return
-    state.agent[organization] = grantId
-  }
-  else state.business[source] = grantId
-  saveAuthorizations(state)
+  const { subject, sessionId, grantId, authorizationGeneration: generation } = credential
+  grants.remember(source, { subject, sessionId, generation }, grantId, organization)
 }
 
-export function forgetAuthorization(source: Domain | 'agent', grantId: string, organization?: string): void {
-  const state = rememberedAuthorizations()
-  if (!state) return
-  if (source === 'agent') {
-    if (!organization || state.agent[organization] !== grantId) return
-    delete state.agent[organization]
+export function forgetPageSession(): void {
+  grants.clearTab()
+  try {
+    sessionStorage.removeItem(resumeKey)
+    sessionStorage.removeItem(transactionKey)
   }
-  else {
-    if (state.business[source] !== grantId) return
-    delete state.business[source]
-  }
-  saveAuthorizations(state)
+  catch { /* Browser settings can block storage. */ }
 }
 
-export function forgetSession(): void {
-  sessionStorage.removeItem(resumeKey)
-  sessionStorage.removeItem(transactionKey)
-  sessionStorage.removeItem(grantsKey)
-}
+export const forgetRememberedAuthorizations = grants.clear
 
 async function popupAuthorization<T>(
   flow: Authorization,
@@ -343,9 +309,10 @@ async function resumeCallback(flow: Authorization, grantId: string, signal: Abor
 }
 
 export async function resumeBusiness(
-  domain: Domain, grantId: string, expected: Identity, signal: AbortSignal,
+  domain: Domain, grantId: string, expected: Identity & { generation: string }, signal: AbortSignal,
 ): Promise<Credential> {
   const flow = transaction(domain)
+  if (expected.generation !== flow.logoutGeneration) throw new AuthorizationResumeRejected()
   const callback = await resumeCallback(flow, grantId, signal).catch((cause: unknown) => {
     if (domain === 'account' && cause instanceof AuthorizationResumeRejected && ['consent_required', 'access_denied'].includes(cause.message)) {
       return resumeCallback(flow, grantId, signal, !platformAuthorization(flow))
@@ -459,6 +426,7 @@ async function redeemAgent(
   const cleanup = () => { void credential.dispose() }
   const credential: AgentCredential = {
     accessToken: result.access_token, grantId: initial.grantId, expiresAt: initial.expiresAt, organization: org, subject, sessionId, loginName, dpop: resourceDpop,
+    authorizationGeneration: flow.logoutGeneration ?? '',
     dispose() {
       signal.removeEventListener('abort', cleanup)
       credential.accessToken = ''
@@ -535,7 +503,7 @@ export function handleLogoutCallback(): boolean {
   if (url.pathname !== logoutPath) return false
   history.replaceState(null, '', '/')
   const expected = sessionStorage.getItem(logoutKey)
-  forgetSession()
+  forgetPageSession()
   if (!expected || url.searchParams.get('state') !== expected) {
     throw new Error('无法确认统一退出结果，请重新登录后再试')
   }

@@ -9,7 +9,7 @@ import { AgentApi, agentError } from './agent-api'
 import { AgentKeyUnavailable } from './agent-keys'
 import { businessReceiptStorage, claimBusinessReceipt, clearBusinessReceipts } from './business-receipts'
 import { businessRenewalLead } from './business-refresh'
-import { AuthorizationResumeRejected, AuthorizationWindowError, authorizeAdditional, authorizeAgent, beginLogout, forgetAuthorization, forgetSession, handleCallback, handleLogoutCallback, hasPendingLogout, logoutGeneration, logoutGenerationKey, recordLogout, rememberedAuthorizations, rememberedDomain, rememberAuthorization, rememberSession, resumeBusiness, signIn, signOut } from './auth'
+import { AuthorizationResumeRejected, AuthorizationWindowError, authorizeAdditional, authorizeAgent, beginLogout, forgetAuthorization, forgetPageSession, forgetRememberedAuthorizations, handleCallback, handleLogoutCallback, hasPendingLogout, logoutGeneration, logoutGenerationKey, recordLogout, rememberedAuthorizations, rememberedDomain, rememberAuthorization, rememberSession, resumeBusiness, signIn, signOut } from './auth'
 import { agentPath, agentPreferencesPath, serviceNames, servicePaths } from './config'
 import { acceptLocation, clearScopedFilters, isWorkbenchPath, locationChanged, navigate, restoreAcceptedLocation } from './navigation'
 import AgentView from './AgentView.vue'
@@ -431,7 +431,7 @@ async function checkAgentExpiry(): Promise<void> {
     if (error instanceof ApiError && error.code === 'DPOP_REPLAY_UNAVAILABLE') return
   }
   if (agentCredential.value === credential && credential.expiresAt <= Date.now()) {
-    void dropAgentCredential(true)
+    void dropAgentCredential()
     agentNotice.value = '经营对话授权已到期，请重新授权。'
   }
 }
@@ -462,7 +462,6 @@ function scheduleExpiry(): void {
 function dropDomain(source: Domain, explanation: string, rejectedMutation = false): void {
   const draft = source === 'psi' ? (purchasePage.value?.draftStatus(rejectedMutation) ?? salesPage.value?.draftStatus(rejectedMutation)) : financePage.value?.draftStatus()
   const current = { ...credentials.value }
-  if (current[source]) forgetAuthorization(source, current[source].grantId)
   delete current[source]
   credentials.value = current
   directories.value = { ...directories.value, [source]: undefined }
@@ -507,6 +506,7 @@ async function read<T>(source: Domain, org: string | undefined, path: string, si
   }
   catch (error) {
     if (error instanceof ApiError && error.status === 401 && credentials.value[source] === credential) {
+      if (credential.expiresAt > Date.now()) forgetAuthorization(source, credential.grantId)
       dropDomain(source, message(error), !!mutation)
     }
     throw error
@@ -678,7 +678,7 @@ function clearSession(): Promise<void> {
   loadingDomains.value = []
   payoutOrder.value = ''
   orgId.value = ''
-  forgetSession()
+  forgetPageSession()
   return discarded
 }
 
@@ -686,9 +686,10 @@ async function logout(): Promise<void> {
   if (logoutState.value === 'redirecting' || !canLeave()) return
   logoutState.value = 'redirecting'
   notice.value = ''
-  const discarded = clearSession()
   seenLogout = recordLogout()
-  broadcast?.postMessage('logout')
+  const discarded = clearSession()
+  forgetRememberedAuthorizations()
+  broadcast?.postMessage({ logout: seenLogout })
   try {
     const state = beginLogout()
     await discarded
@@ -699,9 +700,10 @@ async function logout(): Promise<void> {
   }
 }
 
-function receiveLogout(generation?: string): void {
-  if (generation === seenLogout) return
-  if (generation) seenLogout = generation
+function receiveLogout(generation: string): void {
+  const latest = logoutGeneration()
+  if (generation === seenLogout || (latest && generation !== latest)) return
+  seenLogout = generation
   void clearSession()
   notice.value = '此浏览器中的工作台已退出。'
 }
@@ -766,7 +768,7 @@ onMounted(async () => {
     if (typeof BroadcastChannel === 'function') {
       broadcast = new BroadcastChannel('psi-workbench-session')
       broadcast.onmessage = event => {
-        if (event.data === 'logout') receiveLogout()
+        if (typeof event.data?.logout === 'string') receiveLogout(event.data.logout)
       }
     }
   }
@@ -815,7 +817,7 @@ onMounted(async () => {
   }
   catch {
     if (!active.aborted) {
-      forgetSession()
+      forgetPageSession()
       if (callback && isAccountAdminPath(location.pathname)) domain.value = 'account'
       if (hasPendingLogout()) logoutState.value = 'retry'
       else notice.value = '登录或退出确认未完成，请重新登录。'

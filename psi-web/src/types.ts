@@ -67,6 +67,7 @@ export interface Credential {
   grantId: string
   subject: string
   sessionId: string
+  authorizationGeneration: string
   expiresAt: number
   loginName?: string
   canRenew?: () => boolean
