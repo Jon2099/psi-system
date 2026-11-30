@@ -1,0 +1,11 @@
+**
+!account-server/
+!account-server/**
+!psi-server/
+!psi-server/**
+!finance-server/
+!finance-server/**
+!payment-server/
+!payment-server/**
+!psi-agent/
+!psi-agent/**

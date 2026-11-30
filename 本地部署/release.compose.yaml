@@ -1,0 +1,102 @@
+x-psi-environment: &psi-environment
+  DATABASE_URL: postgres://psi_business:${PSI_BUSINESS_PASSWORD}@postgres:5432/psi_business
+  PSI_CERT_FILE: /run/psi/workload.crt
+  PSI_KEY_FILE: /run/psi/workload.key
+  RUST_LOG: info
+
+services:
+  postgres:
+    command: [postgres, -c, wal_level=logical]
+  account:
+    image: psi-release-account:1006602
+  account-bootstrap:
+    image: psi-release-account:1006602
+  account-maintenance:
+    image: psi-release-account:1006602
+  psi-api:
+    image: psi-release-business:1006602
+    command: [psi-api]
+    restart: unless-stopped
+    user: "${PSI_RUN_USER}"
+    environment:
+      <<: *psi-environment
+      ACCOUNT_ISSUER: ${PSI_ACCOUNT_ISSUER}
+      ACCOUNT_GRPC_URL: https://account:50051
+      ACCOUNT_CA_FILE: /run/psi/workload-ca.crt
+      PSI_CURSOR_KEY_FILE: /run/psi/cursor.key
+      PSI_HTTP_ADDR: 0.0.0.0:8080
+      PSI_GRPC_ADDR: 0.0.0.0:50051
+      PSI_GRPC_CA_FILE: /run/psi/workload-ca.crt
+      PSI_GRPC_CERT_FILE: /run/psi/workload.crt
+      PSI_GRPC_KEY_FILE: /run/psi/workload.key
+      PSI_FINANCE_ORGS: ${PSI_RELEASE_FINANCE_ORGS}
+      PSI_MCP_ADDR: 0.0.0.0:9443
+      PSI_MCP_CA_FILE: /run/psi/workload-ca.crt
+      PSI_MCP_CERT_FILE: /run/psi/workload.crt
+      PSI_MCP_KEY_FILE: /run/psi/workload.key
+      PSI_MCP_ALLOWED_HOSTS: psi-api
+    volumes:
+      - ./.local/business/psi:/run/psi:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  psi-worker:
+    image: psi-release-business:1006602
+    command: [psi-worker]
+    restart: unless-stopped
+    user: "${PSI_RUN_USER}"
+    environment:
+      <<: *psi-environment
+      FINANCE_GRPC_URL: https://finance-api:50051
+      FINANCE_CA_FILE: /run/psi/workload-ca.crt
+      PSI_METRICS_ADDR: 127.0.0.1:9090
+    volumes:
+      - ./.local/business/psi:/run/psi:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9090/metrics"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  finance-api:
+    image: psi-release-finance:53a69e5
+    command: [serve]
+    restart: unless-stopped
+    user: "${PSI_RUN_USER}"
+    environment:
+      FINANCE_DATABASE_URL: postgres://psi_finance:${PSI_FINANCE_PASSWORD}@postgres:5432/psi_finance
+      FINANCE_MODE: standard
+      FINANCE_HTTP_ADDR: 0.0.0.0:8080
+      FINANCE_HTTP_PRIVATE_NETWORK: "true"
+      FINANCE_GRPC_ADDR: 0.0.0.0:50051
+      FINANCE_MCP_ADDR: 0.0.0.0:9443
+      FINANCE_MCP_ALLOWED_HOSTS: finance-api
+      FINANCE_ACCOUNT_URL: https://account:50051
+      FINANCE_PSI_URL: https://psi-api:50051
+      FINANCE_PSI_ORGS: ${PSI_RELEASE_FINANCE_ORGS}
+      FINANCE_ORGANIZATION_NAMES_JSON: ${PSI_ACCOUNT_CONSENT_ORGANIZATIONS_JSON}
+      FINANCE_WORKLOAD_CA: /run/psi/workload-ca.crt
+      FINANCE_WORKLOAD_CERT: /run/psi/workload.crt
+      FINANCE_WORKLOAD_KEY: /run/psi/workload.key
+      FINANCE_CURSOR_KEY: ${PSI_RELEASE_FINANCE_CURSOR_KEY}
+      RUST_LOG: info
+    volumes:
+      - ./.local/business/finance:/run/psi:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  agent-api:
+    image: psi-release-agent:53a69e5
+  agent-migrate:
+    image: psi-release-agent:53a69e5
+  agent-worker:
+    image: psi-release-agent:53a69e5
+    environment:
+      RUST_LOG: info
+  agent-gateway:
+    image: psi-release-agent:53a69e5
+  workbench:
+    image: psi-release-workbench:1006602
