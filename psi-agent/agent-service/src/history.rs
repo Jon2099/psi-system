@@ -2,7 +2,7 @@
 use crate::{
     api::Error,
     auth::Credential,
-    business::{Answer, Evidence, Fact, Input, Plan},
+    business::{Answer, Evidence, Fact, Input, Plan, Tool},
     context_cache::{ContextCache, TurnIndex},
     db::{self, Run},
     gateway::WorkerTools,
@@ -32,6 +32,7 @@ const SUMMARY_ITEM_LIMIT: usize = 68;
 #[serde(rename_all = "snake_case")]
 enum Key {
     Intent,
+    Analysis,
     TimeWindow,
     ComparisonWindow,
     QueryScope,
@@ -106,6 +107,7 @@ impl Turn {
         let plan = self.plan.as_ref()?;
         match field {
             Key::Intent => plan.intent.map(|intent| json!(intent)),
+            Key::Analysis => plan.analysis.as_ref().map(|analysis| json!(analysis)),
             Key::TimeWindow => plan.window.as_ref().map(|window| json!(window)),
             Key::ComparisonWindow => plan.comparison.as_ref().map(|window| json!(window)),
             Key::QueryScope
@@ -125,6 +127,7 @@ impl Turn {
     fn references(&self) -> Vec<Reference> {
         let mut items: Vec<_> = [
             Key::Intent,
+            Key::Analysis,
             Key::TimeWindow,
             Key::ComparisonWindow,
             Key::QueryScope,
@@ -264,6 +267,97 @@ const SCOPE: &str =
 const TERMINAL: &str = "r.status in ('completed','clarification','failed','cancelled')";
 
 impl History<'_> {
+    pub(crate) async fn review_finance_amount(
+        &self,
+        amount: &str,
+        source_revision: i64,
+    ) -> Result<String, Error> {
+        let turns = self.turns(None, source_revision).await?;
+        let review = self.policy.review(
+            self.run.org_id,
+            Some(self.run.id),
+            "verify_previous_finance_result",
+        )?;
+        let mut latest_book = None;
+        let mut matches = BTreeSet::new();
+        let mut checks = BTreeMap::new();
+        for row in turns.iter().take(RECENT_LIMIT) {
+            if row.status != "completed" {
+                continue;
+            }
+            let review = review.for_run(row.id);
+            let Some(facts) = row.content_facts(&review) else {
+                continue;
+            };
+            for reference in row.references() {
+                let Some((fact, source)) = row.fact(&reference) else {
+                    continue;
+                };
+                if source.call.tool != Tool::FinanceOpenItems {
+                    continue;
+                }
+                let book = match source.call.args["book"].as_str() {
+                    Some("customer") => "应收",
+                    Some("supplier") => "应付",
+                    _ => continue,
+                };
+                let quoted = fact.unit.as_deref() == Some("元")
+                    && fact.label.ends_with("· 未核销")
+                    && fact.value == amount
+                    && !matches.contains(book);
+                if (latest_book.is_some() && !quoted)
+                    || !matches!(
+                        self.project_reference(
+                            &reference,
+                            row,
+                            &review,
+                            &facts,
+                            &mut checks,
+                            Deadline(self.run.deadline),
+                        )
+                        .await?,
+                        Projected::Visible(_)
+                    )
+                {
+                    continue;
+                }
+                latest_book.get_or_insert(book);
+                if quoted {
+                    matches.insert(book);
+                }
+            }
+        }
+
+        Ok(match (latest_book, matches.first(), matches.len()) {
+            (Some(latest), Some(&quoted), 1) if latest != quoted => format!(
+                "你引用的 {amount} 元出现在此前的{quoted}未核销明细。最近一轮财务查询查的是{latest}，两轮查询对应不同账簿。"
+            ),
+            (_, Some(&quoted), 1) => format!(
+                "在可核验的{quoted}明细中找到了 {amount} 元的未核销记录。你想核对这笔往来，还是核对上一轮统计的范围？"
+            ),
+            (_, _, 2..) => format!(
+                "应收和应付明细中都找到了 {amount} 元的未核销记录。请指出你引用的是哪一笔。"
+            ),
+            _ => format!(
+                "在本对话可核验的往来明细里暂未找到 {amount} 元。请提供对应的账簿或单据编号。"
+            ),
+        })
+    }
+
+    pub(crate) async fn query_scope_visible(
+        &self,
+        run: Uuid,
+        answer: &Answer,
+    ) -> Result<bool, Error> {
+        let Some(ids) = Turn::scope_evidence(answer).filter(|ids| !ids.is_empty()) else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.recall_visibility(run, &ids).await?,
+            Visibility::Allowed { .. }
+        ))
+    }
+
     pub(crate) async fn recall_visibility(
         &self,
         run: Uuid,

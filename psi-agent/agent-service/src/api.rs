@@ -716,6 +716,7 @@ async fn admit(
     if let Some(prior) = db::replay(&mut conn, conversation, key, &hash).await? {
         return Ok((StatusCode::ACCEPTED, Json(prior)));
     }
+    input.start_new_task = starts_task;
     let content = app.policy.review(user.org, None, "admission")?;
     content.value(&input)?;
     let received_at: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
@@ -1687,6 +1688,20 @@ async fn evidence(
                     && !summary["value"].is_null()
                 {
                     row["amount_minor"] = summary["value"].clone();
+                }
+                if item.call.args["aggregate"]["include_record"] == true {
+                    for key in [
+                        "item_id",
+                        "doc_id",
+                        "posting_id",
+                        "partner_id",
+                        "due_on",
+                        "tied_count",
+                    ] {
+                        if let Some(value) = summary["record"].get(key) {
+                            row[key] = value.clone();
+                        }
+                    }
                 }
                 vec![row]
             } else {

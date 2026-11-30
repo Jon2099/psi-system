@@ -389,6 +389,8 @@ async fn snapshot(conn: &mut PgConnection, org: Uuid, cutoff: DateTime<Utc>) -> 
 pub(crate) struct OpenItemsAggregate {
     operation: AggregateOperation,
     field: OpenAmount,
+    #[serde(default)]
+    include_record: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -417,6 +419,9 @@ impl OpenItemsAggregate {
             OpenAmount::UnappliedMinor => "unapplied_minor",
         };
         let value = format!("(data->>'{field}')::numeric");
+        if self.include_record {
+            return format!("WITH matched AS (SELECT id,data,{value} AS amount FROM ");
+        }
         let expression = match self.operation {
             Sum => format!("coalesce(sum({value}), 0)"),
             Count => "count(*)".into(),
@@ -426,6 +431,30 @@ impl OpenItemsAggregate {
         format!(
             "SELECT jsonb_build_object('currency','CNY','item_count',count(*),'value',({expression})::text) FROM "
         )
+    }
+
+    fn finish(self, query: &mut QueryBuilder<'_, Postgres>) {
+        if !self.include_record {
+            return;
+        }
+        let extreme = match self.operation {
+            AggregateOperation::Min => "min",
+            AggregateOperation::Max => "max",
+            _ => unreachable!("validated extreme operation"),
+        };
+        query.push(format!(
+            "), summary AS (SELECT count(*) AS item_count,{extreme}(amount) AS value FROM matched)
+             SELECT jsonb_build_object(
+                 'currency','CNY','item_count',summary.item_count,'value',summary.value::text,
+                 'record',(SELECT jsonb_build_object(
+                     'item_id',id,'doc_id',data->'doc_id','posting_id',data->'posting_id',
+                     'partner_id',data->'partner_id','book',data->'book','direction',data->'direction',
+                     'currency',data->'currency','due_on',data->'due_on',
+                     'unapplied_minor',data->'unapplied_minor','value',amount::text,
+                     'tied_count',count(*) OVER ())
+                 FROM matched WHERE amount=summary.value ORDER BY id LIMIT 1)
+             ) FROM summary"
+        ));
     }
 }
 
@@ -450,6 +479,11 @@ pub(crate) async fn aggregate_open_items(
     if params.contains_key("limit")
         || params.contains_key("cursor")
         || !params.contains_key("direction")
+        || aggregate.include_record
+            && !matches!(
+                aggregate.operation,
+                AggregateOperation::Min | AggregateOperation::Max
+            )
     {
         return Err(Error::bad("INVALID_FILTER"));
     }
@@ -640,7 +674,8 @@ async fn read_resource(
             }
         };
     }
-    let mut response = if aggregate.is_some() {
+    let mut response = if let Some(aggregate) = aggregate {
+        aggregate.finish(&mut query);
         let summary: Value = query.build_query_scalar().fetch_one(&mut *conn).await?;
         json!({"summary":summary,"read_at":Utc::now()})
     } else {

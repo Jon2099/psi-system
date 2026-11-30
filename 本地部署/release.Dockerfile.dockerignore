@@ -9,3 +9,6 @@
 !payment-server/**
 !psi-agent/
 !psi-agent/**
+**/target
+**/.local
+**/.git

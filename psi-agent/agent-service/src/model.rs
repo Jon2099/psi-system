@@ -3,7 +3,7 @@ mod provider;
 
 use crate::{
     api::Error,
-    business::{Intent, ReferenceKind, analysis},
+    business::{self, Input, Intent, Plan, ReferenceKind, analysis},
     configuration::{Feed, Topic},
     db::{self, Run},
     history::{History, ModelHistory},
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, LazyLock, Mutex, RwLock},
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -79,15 +79,132 @@ fn standard_window() -> usize {
     8192
 }
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../config/intent-system-prompt.txt");
+const OUTPUT_SCHEMA_HEADING: &str = "\n\nOutput JSON Schema:\n";
 const PROBE_CONCURRENCY: usize = 2;
 const PROBE_TICK_MS: u64 = 100;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IntentOutput {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub(crate) intent: Option<IntentDecision>,
     pub(crate) analysis: Option<analysis::Request>,
+    #[serde(default)]
+    pub(crate) followup: Option<bool>,
+    #[serde(default)]
+    pub(crate) unsupported_conditions: bool,
+    pub(crate) quoted_amount: Option<String>,
+}
+
+static INTENT_OUTPUT_SCHEMA: LazyLock<String> = LazyLock::new(|| {
+    let business = [
+        Intent::Inventory,
+        Intent::Loss,
+        Intent::InventoryAndLoss,
+        Intent::Lot,
+        Intent::RecallReason,
+        Intent::Purchase,
+        Intent::Sales,
+        Intent::Payables,
+        Intent::Receivables,
+        Intent::Allocation,
+        Intent::Funds,
+        Intent::Account,
+        Intent::Member,
+        Intent::Differences,
+    ];
+    let assistant = [
+        AssistantIntent::AssistantIdentity,
+        AssistantIntent::AccessScope,
+        AssistantIntent::ResultDimensions,
+        AssistantIntent::ContinueQuery,
+        AssistantIntent::ClarifyScope,
+        AssistantIntent::VerifyPrevious,
+    ];
+    let mut intents = vec![Value::Null];
+    intents.extend(business.map(|intent| json!(intent)));
+    intents.extend(assistant.map(|intent| json!(intent)));
+    use analysis::Operation::*;
+    json!({
+        "type":"object","additionalProperties":false,"required":["intent"],
+        "properties":{
+            "intent":{"enum":intents},
+            "followup":{"type":"boolean"},
+            "unsupported_conditions":{"type":"boolean"},
+            "quoted_amount":{"type":"string"},
+            "analysis":{
+                "type":"object","additionalProperties":false,"required":["operation"],
+                "properties":{
+                    "operation":{"enum":[Sum,Count,Min,Max,Detail,Unsupported]},
+                    "metric":{"type":"string"},
+                    "include_record":{"type":"boolean"}
+                }
+            }
+        }
+    })
+    .to_string()
+});
+
+impl IntentOutput {
+    pub(crate) fn is_continuation(&self) -> bool {
+        self.followup == Some(true)
+            || matches!(
+                self.intent,
+                Some(IntentDecision::Assistant(AssistantIntent::ContinueQuery))
+            )
+    }
+
+    /// Resolve both continuation responses against the same business plan.
+    pub(crate) fn resolve_followup(mut self, input: &Input, prior: Option<&Plan>) -> Self {
+        if input.start_new_task
+            || self.followup == Some(false)
+            || input.context.payment_statement.is_some()
+            || matches!(self.intent, Some(IntentDecision::Assistant(intent))
+                if intent != AssistantIntent::ContinueQuery)
+        {
+            if self.intent == Some(IntentDecision::Assistant(AssistantIntent::ContinueQuery)) {
+                self.intent = None;
+            }
+            self.followup = Some(false);
+            return self;
+        }
+        let Some(intent) = prior.and_then(|plan| plan.intent) else {
+            return self;
+        };
+        if !self.is_continuation() {
+            return self;
+        }
+        let compatible =
+            |candidate: Intent| candidate == intent || intent.inventory() && candidate.inventory();
+        if matches!(self.intent, Some(IntentDecision::Business(candidate)) if !compatible(candidate))
+        {
+            self.followup = Some(false);
+            return self;
+        }
+        let outstanding = business::finance_status_change(&input.text);
+        let topic = business::classify(&input.text).filter(|candidate| {
+            !(*candidate == Intent::Allocation
+                && matches!(intent, Intent::Receivables | Intent::Payables)
+                && outstanding.is_some())
+        });
+        if topic.is_some_and(|candidate| !compatible(candidate)) {
+            self.intent = topic.map(IntentDecision::Business);
+            self.followup = Some(false);
+            self.analysis = None;
+            return self;
+        }
+        let inventory_intent = match self.intent {
+            Some(IntentDecision::Business(candidate))
+                if intent.inventory() && candidate.inventory() =>
+            {
+                Some(candidate)
+            }
+            _ => topic.filter(|candidate| intent.inventory() && candidate.inventory()),
+        };
+        self.intent = Some(IntentDecision::Business(inventory_intent.unwrap_or(intent)));
+        self.followup = Some(true);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -97,7 +214,7 @@ pub enum IntentDecision {
     Assistant(AssistantIntent),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssistantIntent {
     AssistantIdentity,
@@ -105,6 +222,7 @@ pub enum AssistantIntent {
     ResultDimensions,
     ContinueQuery,
     ClarifyScope,
+    VerifyPrevious,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,6 +487,13 @@ struct IntentPort<'a, 'history> {
     history: &'a History<'history>,
     route: &'a Routing,
     metrics: Option<Value>,
+    continuation: Option<ContinuationContext>,
+}
+
+pub(crate) struct ContinuationContext {
+    pub summary: Value,
+    pub history_revision: i64,
+    pub policy_revision: i64,
 }
 
 impl Models {
@@ -679,6 +804,7 @@ impl Models {
         run: &Run,
         history: &History<'_>,
         metrics: Option<Value>,
+        continuation: Option<ContinuationContext>,
     ) -> Result<IntentOutput, Error> {
         let saved = run.model_route.as_deref().ok_or(Error::Model)?;
         let mut remaining = saved.order.clone();
@@ -693,6 +819,7 @@ impl Models {
             history,
             route: saved,
             metrics,
+            continuation,
         };
         model::infer(
             &remaining,
@@ -839,7 +966,14 @@ impl Models {
             timeout,
             self.ask(
                 target,
-                self.model_body(target, "查看上周库存", None, &ModelHistory::default(), None),
+                self.model_body(
+                    target,
+                    "查看上周库存",
+                    None,
+                    &ModelHistory::default(),
+                    None,
+                    None,
+                ),
                 None,
             ),
         )
@@ -900,24 +1034,41 @@ impl Models {
         reference_kind: Option<ReferenceKind>,
         history: &ModelHistory,
         metrics: Option<&Value>,
+        continuation: Option<&Value>,
     ) -> String {
-        let mut data = serde_json::to_value(history).expect("serializable model history");
-        data["current_question"] = json!(text);
-        if let Some(kind) = reference_kind {
-            data["reference_kind"] = json!(kind);
+        #[derive(Serialize)]
+        struct Question<'a> {
+            #[serde(flatten)]
+            history: &'a ModelHistory,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reference_kind: Option<ReferenceKind>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            analysis_metrics: Option<&'a Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            previous_query: Option<&'a Value>,
+            current_question: &'a str,
         }
-        if let Some(metrics) =
-            metrics.filter(|metrics| metrics.as_object().is_some_and(|map| !map.is_empty()))
-        {
-            data["analysis_metrics"] = metrics.clone();
-        }
+        let data = serde_json::to_string(&Question {
+            history,
+            reference_kind,
+            analysis_metrics: metrics
+                .filter(|metrics| metrics.as_object().is_some_and(|map| !map.is_empty())),
+            previous_query: continuation,
+            current_question: text,
+        })
+        .expect("serializable classifier input");
+        let system = format!(
+            "{}{OUTPUT_SCHEMA_HEADING}{}",
+            self.system_prompt.as_ref(),
+            INTENT_OUTPUT_SCHEMA.as_str()
+        );
         // Byte-fallback tokenizers never produce more tokens than the byte count of their text payload.
         target.provider.encode_chat(
             &target.model,
             json!({"model":target.model,"stream":false,"max_tokens":target.output_tokens,"temperature":0,
                 "response_format":{"type":"json_object"},
-                "messages":[{"role":"system","content":self.system_prompt.as_ref()},
-                    {"role":"user","content":data.to_string()}]}),
+                "messages":[{"role":"system","content":system},
+                    {"role":"user","content":data}]}),
         )
     }
 
@@ -1046,6 +1197,7 @@ impl ModelPort for IntentPort<'_, '_> {
                         reference_kind,
                         content,
                         self.metrics.as_ref(),
+                        self.continuation.as_ref().map(|base| &base.summary),
                     )
                     .len()
                     + 32
@@ -1054,12 +1206,19 @@ impl ModelPort for IntentPort<'_, '_> {
         else {
             return Ok(None);
         };
+        if self.continuation.as_ref().is_some_and(|base| {
+            base.history_revision != prepared.source_revision
+                || base.policy_revision != prepared.policy_revision
+        }) {
+            return Err(Error::Conflict("HISTORY_CHANGED"));
+        }
         let body = self.models.model_body(
             &target,
             &self.run.input.text,
             reference_kind,
             &prepared.context,
             self.metrics.as_ref(),
+            self.continuation.as_ref().map(|base| &base.summary),
         );
         if body.len() + 32 > budget.input_limit() {
             return Ok(None);
@@ -1254,6 +1413,50 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn followup_resolution_preserves_the_model_action_and_scope_boundaries() {
+        let prior = Plan::empty(Some(Intent::Receivables), business::Filters::default());
+        let input: Input = serde_json::from_value(json!({"text":"帮我列一下具体明细"})).unwrap();
+        for intent in [
+            "assistant_identity",
+            "access_scope",
+            "result_dimensions",
+            "clarify_scope",
+        ] {
+            let output: IntentOutput = serde_json::from_value(json!({"intent":intent})).unwrap();
+            let expected = output.intent;
+            let resolved = output.resolve_followup(&input, Some(&prior));
+            assert_eq!(resolved.intent, expected);
+            assert!(resolved.analysis.is_none());
+        }
+        let explicit_detail = json!({"operation":"detail"});
+        let aligned: IntentOutput = serde_json::from_value(
+            json!({"intent":"receivables","followup":true,"analysis":explicit_detail}),
+        )
+        .unwrap();
+        let resolved = aligned.resolve_followup(&input, Some(&prior));
+        assert!(resolved.is_continuation());
+        assert_eq!(
+            resolved.analysis,
+            Some(serde_json::from_value(explicit_detail).unwrap())
+        );
+        for raw in [
+            json!({"text":"帮我列一下具体明细"}),
+            json!({"text":"给我一个列表","start_new_task":true}),
+            json!({"text":"给我一个列表","context":{"reference":{"kind":"partner","id":Uuid::new_v4()}}}),
+            json!({"text":"给我未核销应收款的列表"}),
+            json!({"text":"给我一个列表，只看客户甲"}),
+            json!({"text":"删除列表"}),
+            json!({"text":"可以看哪些列表？"}),
+        ] {
+            let case_input: Input = serde_json::from_value(raw).unwrap();
+            let output = IntentOutput::default().resolve_followup(&case_input, Some(&prior));
+            assert!(output.intent.is_none(), "{}", case_input.text);
+            assert!(!output.is_continuation(), "{}", case_input.text);
+            assert!(output.analysis.is_none(), "{}", case_input.text);
+        }
+    }
 
     #[test]
     fn catalog_capacity_and_scope_changes_keep_model_cooldown_and_inflight_slots() {
@@ -1573,6 +1776,7 @@ mod tests {
                     reference_kind,
                     &ModelHistory::default(),
                     None,
+                    None,
                 );
                 let reply = tokio::time::timeout(
                     timeout,
@@ -1808,10 +2012,20 @@ mod tests {
             axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
                 let messages = body["messages"].as_array().unwrap();
                 assert_eq!(messages[0]["role"], "system");
-                assert_eq!(messages[0]["content"], DEFAULT_SYSTEM_PROMPT);
+                let (instructions, schema) = messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .split_once(OUTPUT_SCHEMA_HEADING)
+                    .unwrap();
+                assert_eq!(instructions, DEFAULT_SYSTEM_PROMPT);
+                let schema: Value = serde_json::from_str(schema).unwrap();
+                assert_eq!(schema["required"], json!(["intent"]));
+                assert_eq!(schema["additionalProperties"], false);
+                assert!(schema["properties"]["intent"]["enum"].as_array().unwrap().contains(&json!("verify_previous")));
                 assert_eq!(messages[1]["role"], "user");
-                let data: Value =
-                    serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+                let input = messages[1]["content"].as_str().unwrap();
+                assert!(input.ends_with(&format!(",\"current_question\":{}}}", json!(question))));
+                let data: Value = serde_json::from_str(input).unwrap();
                 assert_eq!(data["current_question"], question);
                 assert_eq!(data["reference_kind"], "purchase_order");
                 assert!(data.get("reference").is_none());
@@ -1819,6 +2033,7 @@ mod tests {
                 assert_eq!(data["recent"][0]["fields"][0]["label"], note);
                 assert_eq!(data["analysis_metrics"]["inventory_closing_value"][1], "inventory");
                 assert!(data["analysis_metrics"].get("payables_balance").is_none());
+                assert_eq!(data["previous_query"], json!({"intent":"inventory","has_warehouse_filter":true}));
                 let message = match body["model"].as_str().unwrap() {
                     "extra-scope" => json!({"content":json!({"intent":"inventory",
                         "warehouse_ids":[other]}).to_string()}),
@@ -1880,6 +2095,7 @@ mod tests {
                 Some(ReferenceKind::PurchaseOrder),
                 &history,
                 Some(&analysis::catalog(&["psi.inventory.read".into()])),
+                Some(&json!({"intent":"inventory","has_warehouse_filter":true})),
             );
             let models = &models;
             async move { models.ask(&target, body, None).await }

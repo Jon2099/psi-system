@@ -95,7 +95,8 @@ impl Provider {
     }
 
     pub(super) fn encode_chat(&self, model: &str, mut body: Value) -> String {
-        if self.kind == Kind::OpencodeGo && model == "glm-5.3-flash" {
+        if self.kind == Kind::OpencodeGo && matches!(model, "glm-5.3-flash" | "deepseek-v4.1-flash")
+        {
             body["thinking"] = json!({"type": "disabled"});
         }
         body.to_string()
@@ -148,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn disables_thinking_only_for_opencode_glm_flash_classification() {
+    fn disables_thinking_for_opencode_flash_classification() {
         let go = Provider::local(
             Url::parse("https://opencode.ai/inference/go/openai/v1/chat/completions").unwrap(),
             "test-key".into(),
@@ -160,10 +161,17 @@ mod tests {
         )
         .unwrap();
         let body = json!({"max_tokens": 80, "response_format": {"type": "json_object"}});
-        let glm: Value =
-            serde_json::from_str(&go.encode_chat("glm-5.3-flash", body.clone())).unwrap();
-        assert_eq!(glm["thinking"], json!({"type": "disabled"}));
-        assert_eq!(glm["max_tokens"], body["max_tokens"]);
+        for model in ["glm-5.3-flash", "deepseek-v4.1-flash"] {
+            let encoded: Value =
+                serde_json::from_str(&go.encode_chat(model, body.clone())).unwrap();
+            assert_eq!(encoded["thinking"], json!({"type": "disabled"}));
+            assert_eq!(encoded["max_tokens"], body["max_tokens"]);
+            assert_eq!(encoded["response_format"], body["response_format"]);
+            assert_eq!(
+                compatible.encode_chat(model, body.clone()),
+                body.to_string()
+            );
+        }
         assert_eq!(go.classification_output_tokens("glm-5.3-flash"), 80);
         assert_eq!(go.classification_output_tokens("deepseek-v4.1-flash"), 256);
         assert_eq!(
@@ -171,11 +179,7 @@ mod tests {
             80
         );
         assert_eq!(
-            go.encode_chat("deepseek-v4.1-flash", body.clone()),
-            body.to_string()
-        );
-        assert_eq!(
-            compatible.encode_chat("glm-5.3-flash", body.clone()),
+            go.encode_chat("other-model", body.clone()),
             body.to_string()
         );
     }

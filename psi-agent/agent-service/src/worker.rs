@@ -9,7 +9,7 @@ use crate::{
     db::{self, Run},
     gateway::{AvailableTools, WorkerTools},
     history::{History, Visibility},
-    model::{AssistantIntent, IntentDecision, Models},
+    model::{AssistantIntent, ContinuationContext, IntentDecision, IntentOutput, Models},
     policy::{Policy, Review as PolicyReview},
     recall::{self, Target as RecallTarget},
     setting,
@@ -70,6 +70,23 @@ struct PreviousTurn {
     input: Option<DbJson<Input>>,
     plan: Option<DbJson<Plan>>,
     answer: Option<DbJson<Answer>>,
+}
+
+impl PreviousTurn {
+    fn visible_plan(&self, review: &PolicyReview) -> Option<&Plan> {
+        let review = review.for_run(self.id);
+        let (input, plan) = (self.input.as_ref()?, self.plan.as_ref()?);
+        review.value(&input.0).ok()?;
+        if self.is_clarification && !plan.history_offers.is_empty() {
+            // The history offers are reviewed separately upon selection.
+            let mut pending = plan.0.clone();
+            pending.history_offers.clear();
+            review.value(&pending).ok()?;
+        } else {
+            review.value(&plan.0).ok()?;
+        }
+        Some(&plan.0)
+    }
 }
 
 struct PlanRevision {
@@ -872,14 +889,47 @@ impl Worker {
             && reply_to.is_none()
             && loss_request.is_none()
             && self.models.configured(run.org_id);
-        let (decision, analysis) = if interpreting {
+        let implicit_lookup = run.contract_version >= db::ANALYSIS_CONTRACT
+            && !input.start_new_task
+            && reply_to.is_none()
+            && loss_request.is_none()
+            && selected_result.is_none()
+            && input.context.payment_statement.is_none();
+        let last_business = if implicit_lookup {
+            self.previous_turn(run, supported, false, None, true, true)
+                .await?
+        } else {
+            None
+        };
+        let candidate = last_business.as_ref().and_then(|turn| {
+            let plan = turn.visible_plan(&review)?;
+            (!plan.calls.is_empty()
+                && plan
+                    .calls
+                    .iter()
+                    .all(|call| call.tool.delegated_scopes(&credential.scopes).is_some()))
+            .then_some((turn, plan))
+        });
+        let output = if interpreting {
             let metrics = (run.contract_version >= db::ANALYSIS_CONTRACT)
                 .then(|| business::analysis::catalog(&credential.scopes));
-            let output = self.models.infer(&self.db, run, &history, metrics).await?;
-            (output.intent, output.analysis)
+            let continuation = candidate.map(|(turn, plan)| ContinuationContext {
+                summary: plan.continuation_summary(),
+                history_revision: turn.history_revision,
+                policy_revision: review.version(),
+            });
+            self.models
+                .infer(&self.db, run, &history, metrics, continuation)
+                .await?
         } else {
-            (None, None)
+            IntentOutput::default()
         };
+        let output = if run.contract_version >= db::ANALYSIS_CONTRACT {
+            output.resolve_followup(&input, candidate.map(|(_, plan)| plan))
+        } else {
+            output
+        };
+        let decision = output.intent;
         let assistant = match decision {
             Some(IntentDecision::Assistant(intent)) => Some(intent),
             _ => None,
@@ -910,6 +960,28 @@ impl Worker {
                     None,
                 ));
             }
+            Some(AssistantIntent::VerifyPrevious) => {
+                let Some(amount) = output
+                    .quoted_amount
+                    .as_deref()
+                    .and_then(|quote| business::normalize_quoted_amount(&input.text, quote))
+                    .filter(|_| !input.start_new_task)
+                else {
+                    return Ok((
+                        Plan::query_guidance("你想核对上一轮的哪个金额或哪项结果？"),
+                        None,
+                    ));
+                };
+                let revision = PlanRevision {
+                    history: history.source_revision().await?,
+                    policy: review.version(),
+                    conflict: "HISTORY_CHANGED",
+                };
+                let message = history
+                    .review_finance_amount(&amount, revision.history)
+                    .await?;
+                return Ok((Plan::query_guidance(&message), Some(revision)));
+            }
             _ => {}
         }
         if interpreting && decision.is_none() && !business::inventory_topic(&input.text) {
@@ -920,61 +992,34 @@ impl Worker {
             };
             return Ok((plan, None));
         }
-        let continue_confirmed = !input.start_new_task
-            && (direct_resume || assistant == Some(AssistantIntent::ContinueQuery));
+        let continue_confirmed =
+            !input.start_new_task && (direct_resume || output.is_continuation());
         let dimensions = assistant == Some(AssistantIntent::ResultDimensions);
         let resume_from = selected_result.filter(|_| continue_confirmed);
         input.resume_from_run_id = resume_from;
-        let previous = if input.start_new_task {
+        let implicit_continuation = implicit_lookup && (continue_confirmed || dimensions);
+        let previous = if implicit_continuation {
+            candidate.map(|(turn, _)| turn)
+        } else {
+            None
+        };
+        let other_previous = if input.start_new_task || implicit_continuation {
             None
         } else {
-            sqlx::query_as::<_, PreviousTurn>(
-                "select r.id,r.status='clarification' as is_clarification,
-                 r.received_at,r.turn_seq,r.timezone,r.week_start,r.calendar_revision,
-                 r.previous_accounting_period,c.history_revision,
-                 case when r.contract_version=any($3) then r.input end as input,
-                 case when r.contract_version=any($3) then r.plan end as plan,
-                 case when r.contract_version=any($3) and ($8::uuid is not null or $10 or r.status='clarification'
-                    and not exists (select 1 from agent_run later where later.conversation_id=r.conversation_id
-                    and later.turn_seq>r.turn_seq and later.turn_seq<$2 and later.status in ('completed','clarification')))
-                    then r.answer end as answer
-                 from agent_run r join agent_conversation c on c.id=r.conversation_id
-                 where c.id=$1 and r.turn_seq<$2 and r.status in ('completed','clarification')
-                 and ($4 or (r.plan is not null and r.contract_version=any($3)))
-                 and ($8::uuid is null or (r.id=$8 and r.status='completed'))
-                 and (not $9 or (r.status='completed' and r.plan->>'intent' is not null))
-                 and c.org_id=$5 and c.issuer=$6 and c.subject=$7 and c.deleted_at is null
-                 order by r.turn_seq desc limit 1",
+            self.previous_turn(
+                run,
+                supported,
+                reply_to.is_some() || loss_request.is_some() || resume_from.is_some(),
+                resume_from,
+                continue_confirmed || dimensions,
+                dimensions,
             )
-            .bind(run.conversation_id)
-            .bind(run.turn_seq)
-            .bind(supported)
-            .bind(reply_to.is_some() || loss_request.is_some() || resume_from.is_some())
-            .bind(run.org_id)
-            .bind(&run.issuer)
-            .bind(run.subject)
-            .bind(resume_from)
-            .bind(continue_confirmed || dimensions)
-            .bind(dimensions)
-            .fetch_optional(&self.db)
             .await?
         };
-        let prior = previous.as_ref().and_then(|turn| {
-            let review = review.for_run(turn.id);
-            let (input, plan) = (turn.input.as_ref()?, turn.plan.as_ref()?);
-            let allowed = if turn.is_clarification && !plan.history_offers.is_empty() {
-                // The offered versions are filtered individually against the answer and
-                // rechecked on selection. Here validate only the pending query conditions.
-                let mut pending = plan.0.clone();
-                pending.history_offers.clear();
-                review.value(&pending)
-            } else {
-                review.value(&plan.0)
-            };
-            (review.value(&input.0).is_ok() && allowed.is_ok()).then_some(&plan.0)
-        });
+        let previous = previous.or(other_previous.as_ref());
+        let prior = previous.and_then(|turn| turn.visible_plan(&review));
         if dimensions {
-            let visible_result = previous.as_ref().is_some_and(|turn| {
+            let visible_result = previous.is_some_and(|turn| {
                 turn.answer.as_ref().is_some_and(|answer| {
                     !answer.evidence.is_empty()
                         && review.for_run(turn.id).masked_text(&answer.text).is_ok()
@@ -991,10 +1036,26 @@ impl Worker {
                 None,
             ));
         }
+        if implicit_continuation
+            && continue_confirmed
+            && let Some(turn) = previous
+        {
+            let visible = if let Some(answer) = turn.answer.as_ref() {
+                history.query_scope_visible(turn.id, &answer.0).await?
+            } else {
+                false
+            };
+            if !visible {
+                return Ok((
+                    Plan::query_guidance("上一轮查询的范围当前不可用，请重新指定要查询的条件。"),
+                    None,
+                ));
+            }
+        }
         if resume_from.is_some()
             && (prior.is_none_or(|plan| {
                 !plan.intent.is_some_and(Intent::inventory) || plan.window.is_none()
-            }) || previous.as_ref().is_none_or(|turn| {
+            }) || previous.is_none_or(|turn| {
                 let content = review.for_run(turn.id);
                 turn.answer.as_ref().is_none_or(|answer| {
                     content.masked_text(&answer.text).is_err()
@@ -1014,7 +1075,6 @@ impl Worker {
             return Err(Error::Conflict("HISTORY_REFERENCE_UNAVAILABLE"));
         }
         let open = previous
-            .as_ref()
             .filter(|turn| turn.is_clarification)
             .and_then(|turn| {
                 let answer = review
@@ -1029,9 +1089,8 @@ impl Worker {
             });
         let binding = clarification::bind(reply_to.as_ref(), open)
             .map_err(|_| Error::Conflict("CLARIFICATION_CHANGED"))?;
-        let prior = prior.filter(|_| {
-            binding.is_some() || previous.as_ref().is_none_or(|turn| !turn.is_clarification)
-        });
+        let prior = prior
+            .filter(|_| binding.is_some() || previous.is_none_or(|turn| !turn.is_clarification));
         if run.contract_version >= db::HISTORY_RECALL_CONTRACT
             && let Some(bound) = &binding
             && !bound.state.0.history_offers.is_empty()
@@ -1049,7 +1108,7 @@ impl Worker {
             return Err(Error::Conflict("CLARIFICATION_CHANGED"));
         }
         if let Some(request) = loss_request {
-            let source = previous.as_ref().zip(prior).and_then(|(turn, plan)| {
+            let source = previous.zip(prior).and_then(|(turn, plan)| {
                 if let Some(LossDetails::Choose { source, .. }) = &plan.loss_details {
                     binding.as_ref().map(|_| *source)
                 } else if !turn.is_clarification {
@@ -1080,7 +1139,7 @@ impl Worker {
                     return Err(Error::Conflict("CLARIFICATION_CHANGED"));
                 }
             }
-            let revision = previous.as_ref().map(|turn| PlanRevision {
+            let revision = previous.map(|turn| PlanRevision {
                 history: turn.history_revision,
                 policy: review.version(),
                 conflict: if reply_to.is_some() {
@@ -1095,22 +1154,17 @@ impl Worker {
             if task_versions && source.is_some() {
                 plan.bind_task(
                     run.id,
-                    previous
-                        .as_ref()
-                        .zip(prior)
-                        .map(|(turn, plan)| (turn.id, plan)),
+                    previous.zip(prior).map(|(turn, plan)| (turn.id, plan)),
                 );
             }
             return Ok((plan, revision));
         }
         let mut reply_anchor = None;
-        let mut revision = resume_from
-            .zip(previous.as_ref())
-            .map(|(_, base)| PlanRevision {
-                history: base.history_revision,
-                policy: review.version(),
-                conflict: "HISTORY_CHANGED",
-            });
+        let mut revision = resume_from.zip(previous).map(|(_, base)| PlanRevision {
+            history: base.history_revision,
+            policy: review.version(),
+            conflict: "HISTORY_CHANGED",
+        });
         if let Some(bound) = binding {
             let (prior, answer) = bound.state;
             let expected = || PlanRevision {
@@ -1146,10 +1200,6 @@ impl Worker {
         let warehouse = preferred
             .filter(|value| review.value(value).is_ok())
             .and_then(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()));
-        let inferred = match decision {
-            Some(IntentDecision::Business(intent)) => Some(intent),
-            _ => None,
-        };
         if !interpreting
             && !continue_confirmed
             && reply_anchor.is_none()
@@ -1179,24 +1229,20 @@ impl Worker {
             )?
         };
         let prior = prior.filter(|_| continue_confirmed || reply_anchor.is_some());
-        let mut plan = business::plan_query(
+        let mut plan = plan_business_query(
+            run.contract_version,
             &input,
             prior,
-            inferred,
+            &output,
             calendar,
             warehouse,
             continue_confirmed,
+            &credential.scopes,
         );
-        if run.contract_version >= db::OUTSTANDING_ITEMS_CONTRACT {
-            plan.filter_outstanding(&input.text, prior);
-        }
-        if run.contract_version >= db::ANALYSIS_CONTRACT {
-            business::analysis::apply(&mut plan, analysis.as_ref(), prior, &credential.scopes);
-        }
         plan.based_on_run_id = resume_from;
         if task_versions
             && (plan.uses_previous || resume_from.is_some())
-            && let Some((base, matched)) = previous.as_ref().zip(prior)
+            && let Some((base, matched)) = previous.zip(prior)
         {
             plan.bind_task(run.id, Some((base.id, matched)));
             revision.get_or_insert(PlanRevision {
@@ -1219,6 +1265,54 @@ impl Worker {
             plan.require_single_named_filter();
         }
         Ok((plan, revision))
+    }
+
+    async fn previous_turn(
+        &self,
+        run: &Run,
+        supported: &[i16],
+        include_unknown_contract: bool,
+        selected: Option<Uuid>,
+        business_only: bool,
+        include_answer: bool,
+    ) -> Result<Option<PreviousTurn>, Error> {
+        Ok(sqlx::query_as::<_, PreviousTurn>(
+            "select r.id,r.status='clarification' as is_clarification,
+             r.received_at,r.turn_seq,r.timezone,r.week_start,r.calendar_revision,
+             r.previous_accounting_period,c.history_revision,
+             case when r.contract_version=any($3) then r.input end as input,
+             case when r.contract_version=any($3) then r.plan end as plan,
+             case when r.contract_version=any($3) and ($8::uuid is not null or $10 or r.status='clarification'
+                 and not exists (select 1 from agent_run later where later.conversation_id=r.conversation_id
+                 and later.turn_seq>r.turn_seq and later.turn_seq<$2 and later.status in ('completed','clarification')))
+                 then r.answer end as answer
+              from agent_run r join agent_conversation c on c.id=r.conversation_id
+              where c.id=$1 and r.turn_seq<$2 and r.status in ('completed','clarification')
+              and ($4 or (r.plan is not null and r.contract_version=any($3)))
+              and ($8::uuid is null or (r.id=$8 and r.status='completed'))
+              and (not $9 or (r.status='completed' and r.plan->>'intent' is not null
+                 and ($8::uuid is not null or not exists (
+                     select 1 from agent_run newer
+                     where newer.conversation_id=r.conversation_id
+                       and newer.turn_seq>r.turn_seq and newer.turn_seq<$2
+                       and (newer.input->'start_new_task'='true'::jsonb
+                           or newer.input->>'text' ~ '^[[:space:]]*请?[[:space:]]*(另查|(换个问题|另起查询|新问题)($|[[:space:]。，,：:]))')
+                 ))))
+              and c.org_id=$5 and c.issuer=$6 and c.subject=$7 and c.deleted_at is null
+              order by r.turn_seq desc limit 1",
+        )
+        .bind(run.conversation_id)
+        .bind(run.turn_seq)
+        .bind(supported)
+        .bind(include_unknown_contract)
+        .bind(run.org_id)
+        .bind(&run.issuer)
+        .bind(run.subject)
+        .bind(selected)
+        .bind(business_only)
+        .bind(include_answer)
+        .fetch_optional(&self.db)
+        .await?)
     }
 
     fn history<'a>(
@@ -1568,6 +1662,40 @@ impl ToolPort<Call> for RunTools<'_> {
     }
 }
 
+fn plan_business_query(
+    contract: i16,
+    input: &Input,
+    prior: Option<&Plan>,
+    output: &IntentOutput,
+    calendar: business::Calendar,
+    warehouse: Option<Uuid>,
+    continue_confirmed: bool,
+    scopes: &[String],
+) -> Plan {
+    let inferred = match output.intent {
+        Some(IntentDecision::Business(intent)) => Some(intent),
+        _ => None,
+    };
+    let mut plan = business::plan_query(
+        input,
+        prior,
+        inferred,
+        calendar,
+        warehouse,
+        continue_confirmed,
+    );
+    if contract >= db::OUTSTANDING_ITEMS_CONTRACT {
+        plan.filter_outstanding(&input.text, prior);
+    }
+    if contract >= db::ANALYSIS_CONTRACT {
+        business::analysis::apply(&mut plan, output.analysis.as_ref(), prior, scopes);
+        if continue_confirmed || output.unsupported_conditions {
+            plan.require_supported_followup(&input.text, output.unsupported_conditions);
+        }
+    }
+    plan
+}
+
 fn calendar(
     received_at: DateTime<Utc>,
     timezone: &str,
@@ -1596,4 +1724,190 @@ fn calendar(
         revision,
         previous_accounting_period: previous_accounting_period.map(|period| period.0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan_turn(text: &str, response: Value, base: Option<(Uuid, &Plan)>, turn: i64) -> Plan {
+        let input = serde_json::from_value(json!({"text":text})).unwrap();
+        let prior = base.map(|(_, plan)| plan);
+        let output: IntentOutput = serde_json::from_value(response).unwrap();
+        let output = output.resolve_followup(&input, prior);
+        let continued = output.is_continuation();
+        let calendar = calendar(
+            "2026-11-22T15:59:00Z".parse().unwrap(),
+            "Asia/Shanghai",
+            0,
+            turn,
+            1,
+            None,
+        )
+        .unwrap();
+        let mut plan = plan_business_query(
+            db::CURRENT_CONTRACT,
+            &input,
+            prior.filter(|_| continued),
+            &output,
+            calendar,
+            None,
+            continued,
+            &["finance.items.read".into(), "psi.order.read".into()],
+        );
+        plan.bind_task(Uuid::new_v4(), base.filter(|_| plan.uses_previous));
+        plan
+    }
+
+    #[test]
+    fn verification_accepts_the_exact_amount_quoted_by_the_user() {
+        let text = "记录 1 · 未核销\n144.00元\n\n你回答的不对啊";
+        let output: IntentOutput =
+            serde_json::from_value(json!({"intent":"verify_previous","quoted_amount":"144.00"}))
+                .unwrap();
+        assert_eq!(
+            output.intent,
+            Some(IntentDecision::Assistant(AssistantIntent::VerifyPrevious))
+        );
+        assert_eq!(
+            business::normalize_quoted_amount(text, output.quoted_amount.as_deref().unwrap()),
+            Some("144.00".to_string())
+        );
+        assert_eq!(business::normalize_quoted_amount(text, "44.00"), None);
+        assert_eq!(business::normalize_quoted_amount(text, "100.00"), None);
+        assert_eq!(
+            business::normalize_quoted_amount("引用金额 1,234.5 元", "1,234.5"),
+            Some("1234.50".to_string())
+        );
+    }
+
+    #[test]
+    fn extreme_finance_question_identifies_the_record_and_respects_the_named_book() {
+        let payable = plan_turn("查看未核销的应付款", json!({"intent":"payables"}), None, 1);
+        let decision = json!({"intent":"receivables","analysis":{"operation":"max","metric":"receivables_balance"}});
+        let previous = Some((Uuid::new_v4(), &payable));
+        let amount = plan_turn("目前最大的应收额是多少", decision.clone(), previous, 2);
+        assert!(
+            amount.calls[0].args["aggregate"]
+                .get("include_record")
+                .is_none()
+        );
+
+        let plan = plan_turn(
+            "目前最大的应收额是哪笔",
+            json!({"intent":"receivables","analysis":{
+                "operation":"max","metric":"receivables_balance","include_record":true
+            }}),
+            previous,
+            2,
+        );
+        let call = &plan.calls[0];
+        assert!(plan.based_on_run_id.is_none());
+        assert_eq!(call.args["book"], "customer");
+        assert_eq!(call.args["direction"], "debit");
+        assert_eq!(
+            call.args["aggregate"],
+            json!({
+                "operation":"max", "field":"unapplied_minor","include_record":true
+            })
+        );
+        assert!(call.tool.validate(&call.args).is_ok());
+        let item = Uuid::new_v4();
+        let mut receipt = json!({"source":"finance-server","read_at":"2026-11-22T15:59:00Z",
+            "coverage":"complete","data":{"mode":"realtime","scope":call.args,
+            "summary":{"currency":"CNY","value":"10000","item_count":5,
+                "record":{"item_id":item,"doc_id":Uuid::new_v4(),"posting_id":Uuid::new_v4(),
+                    "book":"customer","direction":"debit","currency":"CNY","unapplied_minor":"10000",
+                    "value":"10000","tied_count":2}}}});
+        let org = Uuid::new_v4();
+        let (evidence, facts, missing) =
+            business::check_result(call, &receipt, None, org, plan.intent).unwrap();
+        let answer = Answer::render(facts, &[evidence], missing);
+        assert!(answer.text.contains("未核销应收款最大金额：100.00元"));
+        assert!(answer.text.contains(&format!("往来项目编号：{item}")));
+        assert!(answer.text.contains("并列记录：2 笔，展示其中 1 笔"));
+        receipt["data"]["summary"]["record"]["book"] = json!("supplier");
+        assert!(business::check_result(call, &receipt, None, org, plan.intent).is_err());
+        receipt["data"]["summary"] =
+            json!({"currency":"CNY","value":null,"item_count":0,"record":null});
+        let (_, facts, _) = business::check_result(call, &receipt, None, org, plan.intent).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].value, "无匹配记录");
+    }
+
+    #[test]
+    fn consecutive_queries_preserve_scope_and_normalize_both_continuation_responses() {
+        let partner = Uuid::new_v4();
+        let total_id = Uuid::new_v4();
+        let initial = plan_turn(
+            &format!("截至 2026-11-21 的往来单位 {partner} 未核销应收款总额"),
+            json!({"intent":"receivables","analysis":{"operation":"sum","metric":"receivables_balance"}}),
+            None,
+            1,
+        );
+        let initial: Plan = serde_json::from_value(serde_json::to_value(initial).unwrap()).unwrap();
+        let total_args = &initial.calls[0].args;
+        assert_eq!(total_args["aggregate"]["operation"], "sum");
+        assert_eq!(
+            initial.continuation_summary()["analysis"]["operation"],
+            "sum"
+        );
+        assert!(
+            !initial
+                .continuation_summary()
+                .to_string()
+                .contains(&partner.to_string())
+        );
+        let continued = plan_turn(
+            "给我一个列表",
+            json!({"intent":"continue_query","analysis":{"operation":"detail"}}),
+            Some((total_id, &initial)),
+            2,
+        );
+        assert!(continued.clarification.is_none());
+        assert_eq!(continued.based_on_run_id, Some(total_id));
+        assert_eq!(continued.task_id, initial.task_id);
+        assert_eq!(continued.calls[0].args["outstanding"], true);
+        assert_eq!(continued.calls[0].args["partner_id"], json!(partner));
+        assert_eq!(continued.calls[0].args["as_of"], total_args["as_of"]);
+        assert!(continued.calls[0].args.get("aggregate").is_none());
+        let detail_id = Uuid::new_v4();
+        let continued: Plan =
+            serde_json::from_value(serde_json::to_value(continued).unwrap()).unwrap();
+        for response in [
+            json!({"intent":"continue_query"}),
+            json!({"intent":"receivables","followup":true}),
+        ] {
+            let next = plan_turn("只看未核销", response, Some((detail_id, &continued)), 3);
+            assert!(next.clarification.is_none());
+            assert_eq!(next.based_on_run_id, Some(detail_id));
+            assert_eq!(next.task_id, initial.task_id);
+            assert_eq!(next.calls[0].args, continued.calls[0].args);
+        }
+        let all = plan_turn(
+            "包含已核销",
+            json!({"intent":"continue_query"}),
+            Some((total_id, &initial)),
+            2,
+        );
+        assert!(all.calls[0].args.get("outstanding").is_none());
+        assert_eq!(all.calls[0].args["aggregate"]["operation"], "sum");
+        let unsupported = plan_turn(
+            "给我一个列表，只看金额大于100元的",
+            json!({"intent":"continue_query","analysis":{"operation":"detail"}}),
+            Some((total_id, &initial)),
+            2,
+        );
+        assert!(unsupported.clarification.is_some());
+        assert!(unsupported.calls.is_empty());
+        let new_task = plan_turn(
+            "查一下本月采购额",
+            json!({"intent":"purchase","followup":true}),
+            Some((total_id, &initial)),
+            2,
+        );
+        assert_eq!(new_task.intent, Some(Intent::Purchase));
+        assert_eq!(new_task.based_on_run_id, None);
+        assert_ne!(new_task.task_id, initial.task_id);
+    }
 }

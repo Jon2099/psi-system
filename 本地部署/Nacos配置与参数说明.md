@@ -85,7 +85,7 @@ Agent 托管模型目录（Data ID 由环境变量 `AGENT_NACOS_MODELS_DATA_ID` 
 ```json
 {
   "schema_version": 1,
-  "revision": 5,
+  "revision": 6,
   "providers": {
     "opencode-go": {
       "kind": "opencode_go",
@@ -114,7 +114,11 @@ Agent 托管模型目录（Data ID 由环境变量 `AGENT_NACOS_MODELS_DATA_ID` 
       ],
       "context_tokens": 500000
     }
-  ]
+  ],
+  "routing": {
+    "attempt_timeout_ms": 15000,
+    "step_timeout_ms": 35000
+  }
 }
 ```
 
@@ -125,17 +129,17 @@ Agent 托管模型目录（Data ID 由环境变量 `AGENT_NACOS_MODELS_DATA_ID` 
 | 参数 | 类型 | 必填 | 约束 / 说明 |
 | --- | --- | --- | --- |
 | `schema_version` | 整数 | 是 | 固定 `1` |
-| `revision` | 整数 | 是 | `> 0`（当前 `5`）。修改供应商、模型、授权企业或路由策略时必须递增；仅替换 `api_key` 时可沿用原 `revision` |
+| `revision` | 整数 | 是 | `> 0`（当前 `6`）。修改供应商、模型、授权企业或路由策略时必须递增；仅替换 `api_key` 时可沿用原 `revision` |
 | `providers` | 对象 | 是 | `1..=16` 个供应商定义。键名长度 `1..=80`，仅允许 ASCII 字母、数字、`-`、`_`、`.` |
 | `primary` | 对象 | 是 | 主模型目标配置 |
 | `fallbacks` | 数组 | 是 | 备用模型目标列表，至少 **1** 个、最多 **15** 个 |
-| `routing` | 对象 | 否 | 路由与健康检查策略；当前配置省略此节，全部使用代码默认值 |
+| `routing` | 对象 | 否 | 路由与健康检查策略。本机单次尝试为 15 秒，单步为 35 秒，其余使用代码默认值 |
 
 #### `providers.<name>`（供应商定义）
 
 | 参数 | 类型 | 必填 | 约束 / 说明 |
 | --- | --- | --- | --- |
-| `kind` | 字符串 | 是 | 仅支持 `"opencode_go"` 或 `"openai_compatible"`。使用 `"opencode_go"` 时会附带 `x-opencode-session` 请求头，且对 `glm-5.3-flash` 禁用 `thinking`、对 `deepseek-v4.1-flash` 预留 `256` 输出 token |
+| `kind` | 字符串 | 是 | 仅支持 `"opencode_go"` 或 `"openai_compatible"`。使用 `"opencode_go"` 时会附带 `x-opencode-session` 请求头。意图分类请求对 `glm-5.3-flash` 和 `deepseek-v4.1-flash` 均禁用 `thinking`，后者预留 `256` 输出 token |
 | `url` | 字符串 | 是 | 完整 HTTPS URL，且其 Origin 必须在环境变量 `AGENT_NACOS_MODEL_ORIGIN` 白名单内；`opencode_go` 类型还要求 Origin 为 `https://opencode.ai`、路径以 `/inference/go/` 开头且以 `/chat/completions` 结尾 |
 | `api_key` | 字符串 | 是 | 最长 4096 个可见 ASCII 字符。**留空字符串 `""` 会停用该供应商下的所有模型**，填回有效密钥后自动恢复 |
 

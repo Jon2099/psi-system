@@ -287,7 +287,8 @@ impl Tool {
                 "aggregate" => json!({"type":"object","additionalProperties":false,
                     "required":["operation","field"],"properties":{
                         "operation":{"enum":["sum","count","min","max"]},
-                        "field":{"enum":["original_minor","applied_minor","unapplied_minor"]}
+                        "field":{"enum":["original_minor","applied_minor","unapplied_minor"]},
+                        "include_record":{"type":"boolean"}
                     }}),
                 _ => json!({"type":"string"}),
             })
@@ -340,7 +341,10 @@ impl Tool {
                         "book" => matches!(value.as_str(), Some("customer" | "supplier")),
                         "direction" => matches!(value.as_str(), Some("debit" | "credit")),
                         "aggregate" => value.as_object().is_some_and(|aggregate| {
-                            aggregate.len() == 2
+                            (aggregate.len() == 2
+                                || (aggregate.len() == 3
+                                    && value["include_record"].is_boolean()
+                                    && matches!(value["operation"].as_str(), Some("min" | "max"))))
                                 && matches!(
                                     value["operation"].as_str(),
                                     Some("sum" | "count" | "min" | "max")
@@ -714,6 +718,22 @@ pub struct CataloguePair {
 }
 
 impl Plan {
+    pub(crate) fn continuation_summary(&self) -> Value {
+        let finance = self
+            .calls
+            .iter()
+            .find(|call| call.tool == Tool::FinanceOpenItems);
+        json!({
+            "intent": self.intent,
+            "analysis": self.analysis,
+            "has_cutoff_or_window": self.window.is_some(),
+            "has_reference": self.filters.reference.is_some(),
+            "has_warehouse_filter": !self.filters.warehouse_ids.is_empty(),
+            "has_sku_filter": !self.filters.sku_ids.is_empty(),
+            "outstanding_only": finance.map(|call| call.args["outstanding"] == true),
+        })
+    }
+
     pub fn filter_outstanding(&mut self, text: &str, prior: Option<&Self>) {
         let inherits = self.uses_previous
             && prior.is_some_and(|prior| {
@@ -722,13 +742,7 @@ impl Plan {
                         call.tool == Tool::FinanceOpenItems && call.args["outstanding"] == true
                     })
             });
-        let outstanding = ["未核销", "待核销", "未结清"]
-            .iter()
-            .any(|term| text.contains(term))
-            || inherits
-                && !["全部", "包含已核销", "不限核销"]
-                    .iter()
-                    .any(|term| text.contains(term));
+        let outstanding = finance_status_change(text).unwrap_or(inherits);
         if outstanding {
             for call in self
                 .calls
@@ -737,6 +751,34 @@ impl Plan {
             {
                 call.args["outstanding"] = json!(true);
             }
+        }
+    }
+
+    pub(crate) fn require_supported_followup(&mut self, text: &str, unsupported: bool) {
+        let finance = matches!(self.intent, Some(Intent::Receivables | Intent::Payables));
+        let unknown_finance_filter = finance
+            && ([
+                "超过",
+                "大于",
+                "小于",
+                "不少于",
+                "不超过",
+                "逾期",
+                "币种",
+                "排除",
+                "不含",
+                "只看已核销",
+            ]
+            .iter()
+            .any(|term| text.contains(term))
+                || (text.contains("只看") || text.contains("仅看"))
+                    && finance_status_change(text).is_none()
+                    && self.condition_sources.get(&Condition::Reference) != Some(&Source::Message)
+                    && self.condition_sources.get(&Condition::Window) != Some(&Source::Message));
+        if unsupported || unknown_finance_filter {
+            self.clarification("当前查询无法应用这项筛选，请明确要变更的条件。");
+            self.calls.clear();
+            self.lookup = None;
         }
     }
 
@@ -1717,6 +1759,29 @@ fn input_ids(text: &str) -> BTreeSet<Uuid> {
         .collect()
 }
 
+pub(crate) fn finance_status_change(text: &str) -> Option<bool> {
+    if [
+        "包含已核销",
+        "包括已核销",
+        "不限核销",
+        "全部核销状态",
+        "全部应收",
+        "全部应付",
+    ]
+    .iter()
+    .any(|term| text.contains(term))
+    {
+        Some(false)
+    } else if ["未核销", "待核销", "未结清"]
+        .iter()
+        .any(|term| text.contains(term))
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 pub fn classify(text: &str) -> Option<Intent> {
     use Intent::*;
     let text = NAMED_FILTER.replace_all(text, " ");
@@ -2059,7 +2124,9 @@ pub(crate) fn plan_query(
     plan.uses_previous = inherited.is_some() || pending_metric.is_some();
     plan.mark_input_filters(input, inherited);
     if intent.is_some() {
-        let source = if inferred.is_some() {
+        let source = if continue_confirmed && previous_intent == intent {
+            Source::inherited()
+        } else if inferred.is_some() {
             Source::Model
         } else if classified.is_some() {
             Source::Message
@@ -2368,16 +2435,18 @@ pub(crate) fn plan_query(
         Payables | Receivables => {
             let mut args =
                 json!({"book":if intent == Payables {"supplier"} else {"customer"},"limit":25});
-            if let Some(target) = candidate.as_ref() {
-                match target.kind {
-                    ReferenceKind::Posting => args["posting_id"] = json!(target.id),
-                    ReferenceKind::Partner => args["partner_id"] = json!(target.id),
-                    _ => {
-                        plan.clarification("请指定往来单位或过账记录。");
-                        return plan;
-                    }
-                }
-            } else if !ids.is_empty() {
+            if let Some(direction) = inherited
+                .and_then(|previous| {
+                    previous
+                        .calls
+                        .iter()
+                        .find(|call| call.tool == Tool::FinanceOpenItems)
+                })
+                .and_then(|call| call.args.get("direction"))
+            {
+                args["direction"] = direction.clone();
+            }
+            if !ids.is_empty() && input.context.reference.is_none() {
                 let matched = match (
                     raw_id,
                     input_text.contains("往来单位"),
@@ -2396,6 +2465,15 @@ pub(crate) fn plan_query(
                 args[field] = json!(id);
                 plan.filters.reference = Some(Reference { kind, id });
                 plan.mark(Condition::Reference, Source::Message);
+            } else if let Some(target) = candidate.as_ref() {
+                match target.kind {
+                    ReferenceKind::Posting => args["posting_id"] = json!(target.id),
+                    ReferenceKind::Partner => args["partner_id"] = json!(target.id),
+                    _ => {
+                        plan.clarification("请指定往来单位或过账记录。");
+                        return plan;
+                    }
+                }
             }
             if let Err(reason) =
                 calendar.bind_finance_cutoff(input_text, zone, &mut plan, inherited, &mut args)
@@ -3537,31 +3615,15 @@ pub(crate) fn check_planned_result(
             if data["coverage"] == "complete" {
                 let (label, value, unit) = analysis::finance_fact(call, payload)?;
                 add(label, &value, unit, false);
+                for (label, value) in analysis::finance_extreme_facts(call, payload)? {
+                    add(label, &value, None, false);
+                }
             }
         }
         Tool::FinanceOpenItems | Tool::FinanceAllocationTrace | Tool::FinanceDifferences => {
             let list = payload["items"].as_array().ok_or(Error::Unavailable)?;
             for (index, row) in list.iter().enumerate() {
-                if call.tool == Tool::FinanceOpenItems
-                    && (row["book"] != call.args["book"]
-                        || call
-                            .args
-                            .get("direction")
-                            .is_some_and(|value| *value != row["direction"])
-                        || call
-                            .args
-                            .get("posting_id")
-                            .is_some_and(|value| *value != row["posting_id"])
-                        || call
-                            .args
-                            .get("partner_id")
-                            .is_some_and(|value| *value != row["partner_id"])
-                        || call.args["outstanding"].as_bool().is_some_and(|required| {
-                            scalar(&row["unapplied_minor"])
-                                .and_then(|value| value.parse::<i128>().ok())
-                                .is_none_or(|amount| (amount > 0) != required)
-                        }))
-                {
+                if call.tool == Tool::FinanceOpenItems && !finance_open_row_matches(call, row) {
                     return Err(Error::Unavailable);
                 }
                 if call.tool == Tool::FinanceAllocationTrace
@@ -4158,6 +4220,18 @@ pub(crate) fn check_planned_result(
     Ok((evidence, facts, missing))
 }
 
+fn finance_open_row_matches(call: &Call, row: &Value) -> bool {
+    row["book"] == call.args["book"]
+        && ["direction", "posting_id", "partner_id", "currency"]
+            .into_iter()
+            .all(|key| call.args.get(key).is_none_or(|value| *value == row[key]))
+        && call.args["outstanding"].as_bool().is_none_or(|required| {
+            scalar(&row["unapplied_minor"])
+                .and_then(|value| value.parse::<i128>().ok())
+                .is_some_and(|amount| (amount > 0) == required)
+        })
+}
+
 fn local_status(value: &Value) -> Value {
     json!(match value.as_str() {
         Some("active") => "有效",
@@ -4267,6 +4341,39 @@ fn refund_minor(value: &Value) -> Result<i64, Error> {
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|minor| *minor >= 0)
         .ok_or(Error::Unavailable)
+}
+
+pub(crate) fn normalize_quoted_amount(text: &str, quote: &str) -> Option<String> {
+    let quote = quote.trim();
+    let part_of_number = |ch: char| ch.is_ascii_digit() || matches!(ch, '.' | ',');
+    if quote.is_empty()
+        || quote.len() > 27
+        || !text.match_indices(quote).any(|(offset, matched)| {
+            !text[..offset]
+                .chars()
+                .next_back()
+                .is_some_and(part_of_number)
+                && !text[offset + matched.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(part_of_number)
+        })
+    {
+        return None;
+    }
+    let (whole, fraction) = quote.split_once('.').unwrap_or((quote, "0"));
+    if whole.is_empty()
+        || !whole
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b',')
+        || !(1..=2).contains(&fraction.len())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole = whole.replace(',', "").parse::<i128>().ok()?;
+    let subunit = fraction.parse::<i128>().ok()? * if fraction.len() == 1 { 10 } else { 1 };
+    Some(format_yuan(whole.checked_mul(100)?.checked_add(subunit)?))
 }
 
 pub(crate) fn format_yuan(value: i128) -> String {
@@ -6444,5 +6551,105 @@ mod tests {
         analysis::apply(&mut disallowed, Some(&sum), None, &scopes);
         assert!(disallowed.clarification.is_some());
         assert!(disallowed.calls[0].args.get("aggregate").is_none());
+    }
+
+    #[test]
+    fn finance_total_to_detail_followups_preserve_scope_across_turns() {
+        use crate::model::{IntentDecision, IntentOutput};
+        let scopes = ["finance.items.read".into()];
+        let partner = Uuid::new_v4();
+        for (business, intent, metric, book, direction) in [
+            (
+                "应付款",
+                Intent::Payables,
+                "payables_balance",
+                "supplier",
+                "credit",
+            ),
+            (
+                "应收款",
+                Intent::Receivables,
+                "receivables_balance",
+                "customer",
+                "debit",
+            ),
+        ] {
+            let question = format!("截至 2026-11-21 的往来单位 {partner} 未核销{business}总额");
+            let mut previous = window_plan(&question, None, Filters::default());
+            let sum = serde_json::from_value(json!({"operation":"sum","metric":metric})).unwrap();
+            analysis::apply(&mut previous, Some(&sum), None, &scopes);
+            let cutoff = previous.calls[0].args["as_of"].clone();
+            assert!(cutoff.is_string());
+            assert_eq!(previous.calls[0].args["aggregate"]["operation"], "sum");
+
+            for (index, (question, response)) in [
+                ("给我一个列表", json!({"intent":intent,"followup":true,"analysis":{"operation":"detail","metric":metric}})),
+                ("请看明细。", json!({"intent":"continue_query","analysis":{"operation":"detail"}})),
+                ("把刚才的结果展开成明细", json!({"intent":"continue_query","analysis":{"operation":"detail","metric":metric}})),
+                ("列表呢？", json!({"intent":intent,"followup":true,"analysis":{"operation":"detail"}})),
+                ("帮我列一下，只看往来单位", json!({"intent":intent,"followup":true,"analysis":{"operation":"detail"}})),
+            ].into_iter().enumerate() {
+                // Round-trip previous turns as the Worker reads them from the database.
+                previous = serde_json::from_value(serde_json::to_value(previous).unwrap()).unwrap();
+                let input: Input = serde_json::from_value(json!({"text":question})).unwrap();
+                let output: IntentOutput = serde_json::from_value(response).unwrap();
+                let output = output.resolve_followup(&input, Some(&previous));
+                assert!(output.is_continuation(), "{question}");
+                let inferred = match output.intent {
+                    Some(IntentDecision::Business(value)) => Some(value),
+                    _ => None,
+                };
+                let mut next = plan_query(&input, Some(&previous), inferred, Calendar {
+                    received_at: "2026-11-22T15:59:00Z".parse().unwrap(),
+                    timezone: chrono_tz::Asia::Shanghai,
+                    week: Weekday::Mon,
+                    turn: index as i64 + 2,
+                    revision: 1,
+                    previous_accounting_period: None,
+                }, None, true);
+                next.filter_outstanding(question, Some(&previous));
+                analysis::apply(&mut next, output.analysis.as_ref(), Some(&previous), &scopes);
+                assert!(next.uses_previous);
+                assert_eq!(next.intent, Some(intent));
+                assert!(next.clarification.is_none(), "{question}: {:?}", next.clarification);
+                assert!(next.analysis.is_none());
+                assert_eq!(next.calls.len(), 1);
+                assert_eq!(next.calls[0].args, json!({"book":book,"direction":direction,
+                    "partner_id":partner,"as_of":cutoff,"outstanding":true,"limit":25}));
+                assert!(next.calls[0].tool.validate(&next.calls[0].args).is_ok());
+                previous = next;
+            }
+        }
+    }
+
+    #[test]
+    fn detail_accepts_a_valid_metric_and_checks_intent_and_permission() {
+        let scopes = ["finance.items.read".into()];
+        let detail =
+            serde_json::from_value(json!({"operation":"detail","metric":"receivables_balance"}))
+                .unwrap();
+        let mut plan = window_plan("未核销应收款详细列表", None, Filters::default());
+        analysis::apply(&mut plan, Some(&detail), None, &scopes);
+        assert!(plan.clarification.is_none());
+        assert!(plan.analysis.is_none());
+        assert_eq!(
+            plan.calls[0].args,
+            json!({"book":"customer","direction":"debit","outstanding":true,"limit":25})
+        );
+        let text = "改查全部应收款明细";
+        let mut all = window_plan(text, Some(&plan), Filters::default());
+        all.filter_outstanding(text, Some(&plan));
+        analysis::apply(&mut all, Some(&detail), Some(&plan), &scopes);
+        assert!(all.clarification.is_none());
+        assert!(all.calls[0].args.get("outstanding").is_none());
+        for (text, scopes) in [("应付款", scopes.as_slice()), ("应收款", &[][..])] {
+            let mut plan = window_plan(text, None, Filters::default());
+            analysis::apply(&mut plan, Some(&detail), None, scopes);
+            assert!(plan.clarification.is_some());
+        }
+        let unknown =
+            serde_json::from_value(json!({"operation":"detail","metric":"unknown"})).unwrap();
+        analysis::apply(&mut plan, Some(&unknown), None, &scopes);
+        assert!(plan.clarification.is_some());
     }
 }

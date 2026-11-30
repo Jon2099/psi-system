@@ -68,7 +68,7 @@ const TOOLS: &[FinanceTool] = &[
     FinanceTool {
         name: "finance_open_items",
         scope: "finance.items.read",
-        description: "查询应收应付往来，可对完整匹配范围执行金额统计",
+        description: "查询应收应付往来，可对完整匹配范围统计金额或定位极值记录",
         resource: Resource::Open,
         fields: &[
             "book",
@@ -157,7 +157,8 @@ impl FinanceTool {
                         "aggregate" => json!({"type":"object","additionalProperties":false,
                         "required":["operation","field"],"properties":{
                             "operation":{"enum":["sum","count","min","max"]},
-                            "field":{"enum":["original_minor","applied_minor","unapplied_minor"]}
+                            "field":{"enum":["original_minor","applied_minor","unapplied_minor"]},
+                            "include_record":{"type":"boolean"}
                         }}),
                         "item_id" | "allocation_id" | "instruction_id" | "member_id"
                         | "partner_id" | "posting_id" | "settlement_id" => {

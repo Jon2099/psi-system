@@ -60,7 +60,7 @@ services:
       timeout: 3s
       retries: 15
   finance-api:
-    image: psi-release-finance:53a69e5
+    image: psi-release-finance:extreme-record-20261130
     command: [serve]
     restart: unless-stopped
     user: "${PSI_RUN_USER}"
@@ -89,14 +89,14 @@ services:
       timeout: 3s
       retries: 15
   agent-api:
-    image: psi-release-agent:53a69e5
+    image: psi-release-agent:finance-review-20261130
   agent-migrate:
-    image: psi-release-agent:53a69e5
+    image: psi-release-agent:finance-review-20261130
   agent-worker:
-    image: psi-release-agent:53a69e5
+    image: psi-release-agent:finance-review-20261130
     environment:
       RUST_LOG: info
   agent-gateway:
-    image: psi-release-agent:53a69e5
+    image: psi-release-agent:finance-review-20261130
   workbench:
-    image: psi-release-workbench:1006602
+    image: psi-release-workbench:cd17c01

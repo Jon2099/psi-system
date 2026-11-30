@@ -20,12 +20,16 @@ pub(crate) enum Operation {
 pub(crate) struct Request {
     operation: Operation,
     metric: Option<String>,
+    #[serde(default)]
+    include_record: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Analysis {
     metric: String,
     operation: Operation,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_record: bool,
 }
 
 #[derive(Deserialize)]
@@ -94,21 +98,6 @@ pub(crate) fn apply(
     let prior = prior.filter(|previous| plan.uses_previous && previous.intent == plan.intent);
     let previous = prior.and_then(|previous| previous.analysis.as_ref());
     let analysis = match request {
-        Some(request) if request.operation == Operation::Detail && request.metric.is_none() => {
-            if let Some(Source::OpenItems { direction, .. }) = previous
-                .and_then(|previous| METRICS.get(&previous.metric))
-                .map(|metric| &metric.source)
-            {
-                for call in plan
-                    .calls
-                    .iter_mut()
-                    .filter(|call| call.tool == Tool::FinanceOpenItems)
-                {
-                    call.args["direction"] = json!(direction);
-                }
-            }
-            return;
-        }
         Some(request) if request.operation == Operation::Unsupported => {
             plan.clarification("当前业务范围无法执行这项统计。请明确要统计的指标和范围。");
             return;
@@ -119,12 +108,17 @@ pub(crate) fn apply(
                 .as_ref()
                 .or_else(|| previous.map(|a| &a.metric));
             let Some(metric) = metric else {
+                if request.operation == Operation::Detail {
+                    return;
+                }
                 plan.clarification("请指定要统计的业务指标，例如未核销应付款或期末库存成本。");
                 return;
             };
             Analysis {
                 metric: metric.clone(),
                 operation: request.operation,
+                include_record: request.include_record
+                    && matches!(request.operation, Operation::Min | Operation::Max),
             }
         }
         None => {
@@ -135,7 +129,9 @@ pub(crate) fn apply(
     let Some(metric) = METRICS.get(&analysis.metric).filter(|metric| {
         (plan.intent == Some(metric.intent)
             || plan.intent == Some(Intent::InventoryAndLoss) && metric.intent.inventory())
-            && metric.source.operations().contains(&analysis.operation)
+            && (analysis.operation == Operation::Detail
+                || metric.source.operations().contains(&analysis.operation))
+            && (!analysis.include_record || matches!(metric.source, Source::OpenItems { .. }))
             && metric.source.tool().delegated_scopes(scopes).is_some()
     }) else {
         plan.clarification("当前业务范围无法执行这项统计。请明确要统计的指标或改查明细。");
@@ -154,21 +150,28 @@ pub(crate) fn apply(
             .filter(|call| call.tool == metric.source.tool())
         {
             let args = call.args.as_object_mut().expect("planned tool arguments");
-            args.remove("limit");
             args.insert("book".into(), json!(book));
             args.insert("direction".into(), json!(direction));
-            if let Some(outstanding) = outstanding {
+            if let Some(outstanding) = outstanding
+                && prior.is_none()
+            {
                 args.insert("outstanding".into(), json!(outstanding));
             }
-            args.insert(
-                "aggregate".into(),
-                json!({"operation":analysis.operation,"field":field}),
-            );
+            if analysis.operation == Operation::Detail {
+                args.remove("aggregate");
+            } else {
+                args.remove("limit");
+                let mut aggregate = json!({"operation":analysis.operation,"field":field});
+                if analysis.include_record {
+                    aggregate["include_record"] = json!(true);
+                }
+                args.insert("aggregate".into(), aggregate);
+            }
         }
-    } else {
+    } else if analysis.operation != Operation::Detail {
         plan.rank_by = None;
     }
-    plan.analysis = Some(analysis);
+    plan.analysis = (analysis.operation != Operation::Detail).then_some(analysis);
 }
 
 fn minor(value: &Value) -> Result<i128, Error> {
@@ -239,6 +242,54 @@ pub(crate) fn finance_fact(
         Some("元")
     };
     Ok((label(metric, operation), value, unit))
+}
+
+pub(crate) fn finance_extreme_facts(
+    call: &Call,
+    payload: &Value,
+) -> Result<Vec<(String, Value)>, Error> {
+    if call.args["aggregate"]["include_record"] != true {
+        return Ok(vec![]);
+    }
+    let summary = &payload["summary"];
+    let count = summary["item_count"].as_u64().ok_or(Error::Unavailable)?;
+    let record = summary.get("record").ok_or(Error::Unavailable)?;
+    if count == 0 && record.is_null() {
+        return Ok(vec![]);
+    }
+    let tied = record["tied_count"]
+        .as_u64()
+        .filter(|tied| (1..=count).contains(tied))
+        .ok_or(Error::Unavailable)?;
+    let uuid = |field: &str| {
+        record[field]
+            .as_str()
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+            .ok_or(Error::Unavailable)
+    };
+    if !super::finance_open_row_matches(call, record)
+        || record["currency"] != summary["currency"]
+        || record["value"] != summary["value"]
+        || call.args["aggregate"]["field"] == "unapplied_minor"
+            && record["unapplied_minor"] != summary["value"]
+    {
+        return Err(Error::Unavailable);
+    }
+    let mut facts = vec![
+        ("往来项目编号".into(), json!(uuid("item_id")?)),
+        ("源单编号".into(), json!(uuid("doc_id")?)),
+        ("过账凭证编号".into(), json!(uuid("posting_id")?)),
+    ];
+    if let Some(date) = record["due_on"].as_str() {
+        facts.push(("到期日".into(), json!(date)));
+    }
+    if tied > 1 {
+        facts.push((
+            "并列记录".into(),
+            json!(format!("{tied} 笔，展示其中 1 笔")),
+        ));
+    }
+    Ok(facts)
 }
 
 fn label(metric: &Metric, operation: Operation) -> String {

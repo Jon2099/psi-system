@@ -116,6 +116,55 @@ def audit_run(database, run_id):
     return (plan or {}).get("calls", []), attempts, receipts, route.get("revision")
 
 
+def finance_continuation(agent, fixture):
+    conversation = None
+    previous_run = None
+    with psycopg.connect(os.environ["PSI_GOLDEN_AGENT_DATABASE_URL"], autocommit=True) as database:
+        for intent, topic, book, direction in (
+            ("receivables", "应收款", "customer", "debit"),
+            ("payables", "应付款", "supplier", "credit"),
+        ):
+            total_run = None
+            previous_args = None
+            for mode, question in (
+                ("sum", f"截至 {fixture['finance_cutoff_date']} 的未核销{topic}总额是多少？"),
+                ("detail", "给我一个列表"),
+                ("filter", "只看未核销"),
+            ):
+                conversation, result = agent.question(question, conversation=conversation)
+                run_id = result["run_id"]
+                with database.cursor() as cursor:
+                    cursor.execute("SELECT plan FROM agent_run WHERE id=%s", (run_id,))
+                    plan, = cursor.fetchone()
+                calls = (plan or {}).get("calls") or []
+                args = calls[0]["args"] if len(calls) == 1 else {}
+                answer = result.get("answer") or {}
+                passed = (
+                    result["status"] == "completed" and answer.get("coverage") == "complete"
+                    and (plan or {}).get("intent") == intent and len(calls) == 1
+                    and calls[0]["tool"] == "finance_open_items"
+                    and args.get("book") == book and args.get("direction") == direction
+                    and args.get("outstanding") is True and bool(args.get("as_of"))
+                )
+                if mode == "sum":
+                    total_run = run_id
+                    passed = (passed and args.get("aggregate", {}).get("operation") == "sum"
+                              and (plan or {}).get("task_id") == total_run
+                              and not (plan or {}).get("based_on_run_id"))
+                else:
+                    passed = (passed and "aggregate" not in args and args.get("limit", 0) > 0
+                              and args.get("as_of") == previous_args.get("as_of")
+                              and (plan or {}).get("task_id") == total_run
+                              and (plan or {}).get("based_on_run_id") == previous_run)
+                print(json.dumps({"case": f"{intent}-{mode}", "passed": passed,
+                                  "status": result["status"], "error": result.get("error_code"),
+                                  "run": sha256(run_id.encode()).hexdigest()[:16]}, ensure_ascii=False))
+                if not passed:
+                    return 1
+                previous_run, previous_args = run_id, args
+    return 0
+
+
 def model_route_matches(receipts, revision, expected_target, expected_revision):
     if expected_revision is not None and revision != expected_revision:
         return False
@@ -339,16 +388,22 @@ def main():
                        help="Run the inventory and loss cases without the return-offset fixture.")
     scope.add_argument("--finance-outage", action="store_true",
                        help="Check finance source isolation while the operator stops and restarts fixture finance.")
+    scope.add_argument("--finance-continuation", action="store_true",
+                       help="Check aggregate, detail and filter turns for both finance books in one conversation.")
     args = parser.parse_args()
     if (args.expected_model_target is not None or args.expected_route_revision is not None) and (
-        not args.model_version or args.finance_outage
+        not args.model_version or args.finance_outage or args.finance_continuation
     ):
         parser.error("Model assertions require --model-version and the golden business cases.")
     fixture = json.loads(args.fixture.read_text())
     agent = Agent(
         fixture["org_id"], fixture.get("redirect_uri", oidc.ISSUER + "/auth/callback"),
-        fixture.get("client_id", "psi-web"), INVENTORY_SCOPES if args.inventory_only else BUSINESS_SCOPES,
+        fixture.get("client_id", "psi-web"),
+        ("openid finance.items.read" if args.finance_continuation
+         else INVENTORY_SCOPES if args.inventory_only else BUSINESS_SCOPES),
     )
+    if args.finance_continuation:
+        return finance_continuation(agent, fixture)
     scoped = {"sku_ids": [fixture["sku_id"]], "warehouse_ids": [fixture["warehouse_id"]]}
     if args.finance_outage:
         finance_outage(agent, fixture, scoped)

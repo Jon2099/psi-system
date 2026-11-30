@@ -166,6 +166,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires an isolated local PostgreSQL instance with database creation enabled"]
     async fn restart_keeps_the_highest_catalog_without_persisting_provider_keys(db: PgPool) {
         let live = worker();
         let old = publication(20, "old", "qa-test-key");

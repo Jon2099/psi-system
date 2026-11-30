@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 FROM rust:1.98-bookworm AS rust-deps
 WORKDIR /build
-ARG JOBS=2
+ARG JOBS=1
 ENV CARGO_TARGET_DIR=/build/release-target
 
 FROM rust-deps AS account-build
@@ -43,14 +43,22 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     CARGO_TARGET_DIR=/build/release-target-finance cargo build --locked --release -j ${JOBS} \
     && cp /build/release-target-finance/release/finance-server /finance-server
 
-FROM rust-deps AS agent-build
+FROM rust-deps AS agent-source
 COPY psi-agent /build/psi-agent
 COPY account-server /build/account-server
 WORKDIR /build/psi-agent
+
+FROM agent-source AS agent-build
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/release-target-agent \
     CARGO_TARGET_DIR=/build/release-target-agent cargo build --locked --release -j ${JOBS} -p psi-agent-service \
     && cp /build/release-target-agent/release/psi-agent-service /psi-agent-service
+
+FROM agent-source AS agent-tests
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/release-target-agent \
+    CARGO_TARGET_DIR=/build/release-target-agent cargo test --locked --release -j ${JOBS} \
+    -- --test-threads=1
 
 FROM runtime AS account
 COPY --from=account-build /account-api /usr/local/bin/account-api

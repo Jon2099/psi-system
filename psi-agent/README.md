@@ -76,6 +76,17 @@ npm --prefix psi-web test
 npm --prefix psi-web run build
 ```
 
+资源受限的本机可在 Docker 中单项验证 Agent，编译和测试均设为单并发：
+
+```sh
+docker build --build-arg JOBS=1 -f 本地部署/release.Dockerfile --target agent-tests -t psi-release-agent-tests:local .
+docker build --build-arg JOBS=1 -f 本地部署/release.Dockerfile --target agent -t psi-release-agent:local .
+```
+
+两条命令依次执行，期间不要同时运行主机 Cargo 或其他镜像构建。需要独立 PostgreSQL 或外部服务的集成测试由 CI 或专用环境按需运行。发布时让 Compose 引用对应镜像，并使用 `--no-build`。
+
+应收和应付追问可用 `golden_business.py --finance-continuation` 单独验收。夹具填写测试企业的 `org_id`、已结束的 `finance_cutoff_date`，以及部署所需的 `client_id` 和 `redirect_uri`。脚本在同一会话验证总额、明细、核销筛选和换业务主题，并通过 Agent 库的只读连接核对计划和来源轮次。
+
 ## 中文经营评测
 
 [黄金问题脚本](tests/golden_business.py) 用于在同源入口的隔离环境中做端到端验收。脚本会走通账号授权、Agent 公网 API 和真实业务 MCP，再用 Agent 库的只读连接核对工具计划与模型收据，最后输出脱敏后的运行编号、用例状态、调用次数、落盘路由修订、模型目标指纹和 token 用量。
