@@ -502,10 +502,43 @@ impl Worker {
             return self.finish_clarification(run, claim, &plan).await;
         }
         let (facts, mut evidence, missing) = results.finish();
-        self.credential(run, claim).await?;
+        let credential = self.credential(run, claim).await?;
         let content = self.content(run, "delivery")?;
         content.value(&run.input.0)?;
-        let answer = content.completed(facts, &mut evidence, missing)?;
+        let mut answer = content.completed(facts, &mut evidence, missing)?;
+        if run.contract_version >= db::RECALL_EXPLANATION_CONTRACT
+            && plan.intent == Some(Intent::RecallReason)
+            && !answer.facts.is_empty()
+            && run.model_route.is_some()
+            && self.models.configured(run.org_id)
+        {
+            let history = self.history(run, &credential, &op, run.input.start_new_task);
+            let request = business::explanation::Request::new(&run.input.text, &answer);
+            let text = match self
+                .models
+                .explain(&self.db, run, &history, &request, content.version())
+                .await
+            {
+                Ok(text) => text,
+                Err(
+                    Error::Budget
+                    | Error::SubjectModelBudget
+                    | Error::Blocked
+                    | Error::Conflict("HISTORY_CHANGED"),
+                ) => None,
+                Err(error) => return Err(error),
+            };
+            self.credential(run, claim).await?;
+            let delivery = self.content(run, "delivery")?;
+            delivery.value(&run.input.0)?;
+            if delivery.version() != content.version() {
+                answer = delivery.completed(answer.facts, &mut evidence, answer.missing)?;
+            } else if let Some(text) = text
+                && delivery.allows_explanation(&text)?
+            {
+                answer.explanation = Some(business::explanation::Explanation::new(text, &answer));
+            }
+        }
         db::finish(&self.db, run, "completed", Some(&answer), None, &evidence).await
     }
 
@@ -1757,6 +1790,79 @@ mod tests {
         );
         plan.bind_task(Uuid::new_v4(), base.filter(|_| plan.uses_previous));
         plan
+    }
+
+    #[test]
+    fn recall_reason_followup_keeps_the_original_batch_and_warehouse() {
+        let lot = Uuid::new_v4();
+        let warehouse = Uuid::new_v4();
+        let original = Plan::empty(
+            Some(Intent::RecallReason),
+            business::Filters {
+                reference: Some(business::Reference {
+                    kind: business::ReferenceKind::Lot,
+                    id: lot,
+                }),
+                warehouse_ids: vec![warehouse],
+                ..Default::default()
+            },
+        );
+        let original_run = Uuid::new_v4();
+        for response in [
+            json!({"intent":"continue_query"}),
+            json!({"intent":"recall_reason","followup":true}),
+            json!({"intent":"recall_reason"}),
+            json!({"intent":"recall_reason","followup":false}),
+        ] {
+            let plan = plan_turn(
+                "有没有更具体的召回原因？",
+                response,
+                Some((original_run, &original)),
+                2,
+            );
+            assert_eq!(plan.intent, Some(Intent::RecallReason));
+            let [call] = plan.calls.as_slice() else {
+                panic!("expected one recall query")
+            };
+            assert_eq!(call.tool, Tool::LotTrace);
+            assert_eq!(
+                call.args,
+                json!({"lot_id":lot,"warehouse_ids":[warehouse],"recall_only":true,"limit":25})
+            );
+        }
+
+        let input = serde_json::from_value(json!({"text":"看完整的批次追溯"})).unwrap();
+        let output: IntentOutput =
+            serde_json::from_value(json!({"intent":"lot","followup":true})).unwrap();
+        assert_eq!(
+            output.resolve_followup(&input, Some(&original)).intent,
+            Some(IntentDecision::Business(Intent::Lot))
+        );
+
+        let fresh_lot = Uuid::new_v4();
+        for input in [
+            json!({"text":"请查召回原因","start_new_task":true}),
+            json!({"text":format!("请查看 {fresh_lot} 的召回原因")}),
+            json!({"text":"请查召回原因","context":{"reference":{"kind":"lot","id":fresh_lot}}}),
+        ] {
+            let input = serde_json::from_value(input).unwrap();
+            let output: IntentOutput =
+                serde_json::from_value(json!({"intent":"recall_reason"})).unwrap();
+            assert!(
+                !output
+                    .resolve_followup(&input, Some(&original))
+                    .is_continuation()
+            );
+        }
+
+        let selected = serde_json::from_value(json!({
+            "text":"请查这条记录的召回原因",
+            "context":{"reference":{"kind":"lot","id":lot}}
+        }))
+        .unwrap();
+        let output: IntentOutput =
+            serde_json::from_value(json!({"intent":"recall_reason","followup":true})).unwrap();
+        assert!(!output.resolve_followup(&selected, None).is_continuation());
     }
 
     #[test]

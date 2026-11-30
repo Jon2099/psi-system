@@ -33,7 +33,8 @@ pub const TASK_VERSION_CONTRACT: i16 = 14;
 pub const CONDITION_SOURCES_CONTRACT: i16 = 15;
 pub const OUTSTANDING_ITEMS_CONTRACT: i16 = 16;
 pub const ANALYSIS_CONTRACT: i16 = 17;
-pub const CURRENT_CONTRACT: i16 = ANALYSIS_CONTRACT;
+pub const RECALL_EXPLANATION_CONTRACT: i16 = 18;
+pub const CURRENT_CONTRACT: i16 = RECALL_EXPLANATION_CONTRACT;
 pub const SUPPORTED_CONTRACTS: &[i16] = &[
     1,
     2,
@@ -51,6 +52,7 @@ pub const SUPPORTED_CONTRACTS: &[i16] = &[
     TASK_VERSION_CONTRACT,
     CONDITION_SOURCES_CONTRACT,
     OUTSTANDING_ITEMS_CONTRACT,
+    ANALYSIS_CONTRACT,
     CURRENT_CONTRACT,
 ];
 
@@ -489,10 +491,26 @@ pub async fn reserve_history(db: &PgPool, run: &Run) -> Result<bool> {
     Ok(charged.rows_affected() == 1)
 }
 
-pub async fn attempted_models(db: &PgPool, run: &Run) -> Result<Vec<String>> {
+#[derive(Clone, Copy)]
+pub enum ModelStage {
+    Intent,
+    Explanation,
+}
+
+impl ModelStage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Intent => "intent",
+            Self::Explanation => "explanation",
+        }
+    }
+}
+
+pub async fn attempted_models(db: &PgPool, run: &Run, stage: ModelStage) -> Result<Vec<String>> {
     Ok(
-        sqlx::query_scalar("select target from agent_model_attempt where run_id=$1")
+        sqlx::query_scalar("select target from agent_model_attempt where run_id=$1 and stage=$2")
             .bind(run.id)
+            .bind(stage.name())
             .fetch_all(db)
             .await?,
     )
@@ -501,6 +519,7 @@ pub async fn attempted_models(db: &PgPool, run: &Run) -> Result<Vec<String>> {
 pub async fn reserve_model(
     db: &PgPool,
     run: &Run,
+    stage: ModelStage,
     alias: &str,
     history_revision: i64,
     reserved_tokens: (i32, i32),
@@ -508,11 +527,12 @@ pub async fn reserve_model(
     let mut tx = db.begin().await?;
     fence_history(&mut tx, run, history_revision).await?;
     let bucket = sqlx::query_scalar::<_, i64>(
-        "insert into agent_model_attempt(run_id,target,reserved_input_tokens,reserved_output_tokens)
-         values($1,$2,$3,$4) on conflict do nothing
+        "insert into agent_model_attempt(run_id,stage,target,reserved_input_tokens,reserved_output_tokens)
+         values($1,$2,$3,$4,$5) on conflict do nothing
          returning floor(extract(epoch from started_at)/60)::bigint",
     )
     .bind(run.id)
+    .bind(stage.name())
     .bind(alias)
     .bind(reserved_tokens.0)
     .bind(reserved_tokens.1)
@@ -528,10 +548,17 @@ pub async fn reserve_model(
     let Some(bucket) = bucket else {
         return Ok(false);
     };
-    let charged = sqlx::query(
-        "update agent_run set model_attempts=model_attempts+1
-        where id=$1 and model_attempts<(model_route->>'attempts')::integer",
-    )
+    let charged = sqlx::query(match stage {
+        ModelStage::Intent => {
+            "update agent_run set model_attempts=model_attempts+1
+            where id=$1 and model_attempts-explanation_attempts<(model_route->>'attempts')::integer"
+        }
+        ModelStage::Explanation => {
+            "update agent_run set model_attempts=model_attempts+1,
+            explanation_attempts=explanation_attempts+1
+            where id=$1 and explanation_attempts<(model_route->>'attempts')::integer"
+        }
+    })
     .bind(run.id)
     .execute(&mut *tx)
     .await?;
@@ -558,6 +585,7 @@ pub async fn reserve_model(
 pub async fn record_model_outcome(
     db: &PgPool,
     run: &Run,
+    stage: ModelStage,
     alias: &str,
     receipt: Receipt,
 ) -> Result<()> {
@@ -574,7 +602,7 @@ pub async fn record_model_outcome(
     fence(&mut tx, run).await?;
     let bucket = sqlx::query_scalar::<_, i64>(
         "update agent_model_attempt set outcome=$3,prompt_tokens=$4,completion_tokens=$5
-         where run_id=$1 and target=$2 and outcome is null
+         where run_id=$1 and target=$2 and stage=$6 and outcome is null
          returning floor(extract(epoch from started_at)/60)::bigint",
     )
     .bind(run.id)
@@ -582,13 +610,22 @@ pub async fn record_model_outcome(
     .bind(outcome)
     .bind(usage.input)
     .bind(usage.output)
+    .bind(stage.name())
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(bucket) = bucket.filter(|_| receipt.outcome == Outcome::NotSent) {
-        sqlx::query("update agent_run set model_attempts=model_attempts-1 where id=$1")
-            .bind(run.id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(match stage {
+            ModelStage::Intent => {
+                "update agent_run set model_attempts=model_attempts-1 where id=$1"
+            }
+            ModelStage::Explanation => {
+                "update agent_run set model_attempts=model_attempts-1,
+                explanation_attempts=explanation_attempts-1 where id=$1"
+            }
+        })
+        .bind(run.id)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "update agent_activity set used=used-1
              where org_id=$1 and issuer=$2 and subject=$3 and operation='model' and bucket=$4 and used>0",
@@ -797,8 +834,8 @@ pub async fn maintenance(db: &PgPool) -> Result<()> {
         "delete from agent_tool_batch where (run_id,step_no) in
          (select b.run_id,b.step_no from agent_tool_batch b join agent_run r on r.id=b.run_id
           where r.finished_at<clock_timestamp()-interval '90 days' limit 250)",
-        "delete from agent_model_attempt where (run_id,target) in
-         (select a.run_id,a.target from agent_model_attempt a join agent_run r on r.id=a.run_id
+        "delete from agent_model_attempt where (run_id,stage,target) in
+         (select a.run_id,a.stage,a.target from agent_model_attempt a join agent_run r on r.id=a.run_id
           where a.started_at<clock_timestamp()-interval '90 days'
             and r.finished_at<clock_timestamp()-interval '90 days' limit 250)",
         "delete from agent_conversation where id in (select id from agent_conversation
@@ -1260,8 +1297,8 @@ mod contract_tests {
             .unwrap();
         let tokens = (690_000, 80);
         let (one, two) = tokio::join!(
-            reserve_model(&db, &a, "model", 0, tokens),
-            reserve_model(&db, &b, "model", 0, tokens),
+            reserve_model(&db, &a, ModelStage::Intent, "model", 0, tokens),
+            reserve_model(&db, &b, ModelStage::Intent, "model", 0, tokens),
         );
         let (winner, waiting) = match (one, two) {
             (Ok(true), Err(Error::SubjectModelBudget)) => (&a, &b),
@@ -1269,7 +1306,7 @@ mod contract_tests {
             other => panic!("unexpected reservation {other:?}"),
         };
         assert!(
-            !reserve_model(&db, winner, "model", 0, tokens)
+            !reserve_model(&db, winner, ModelStage::Intent, "model", 0, tokens)
                 .await
                 .unwrap()
         );
@@ -1282,13 +1319,14 @@ mod contract_tests {
         };
         assert_eq!(charged(a.subject).await.unwrap(), 690_080);
         assert!(
-            reserve_model(&db, &other, "model", 0, tokens)
+            reserve_model(&db, &other, ModelStage::Intent, "model", 0, tokens)
                 .await
                 .unwrap()
         );
         record_model_outcome(
             &db,
             &other,
+            ModelStage::Intent,
             "model",
             Receipt {
                 outcome: Outcome::Failed(Failure::Output),
@@ -1304,6 +1342,7 @@ mod contract_tests {
         record_model_outcome(
             &db,
             winner,
+            ModelStage::Intent,
             "model",
             Receipt {
                 outcome: Outcome::Completed,
@@ -1317,13 +1356,14 @@ mod contract_tests {
         .unwrap();
         assert_eq!(charged(a.subject).await.unwrap(), 180);
         assert!(
-            reserve_model(&db, waiting, "model", 0, tokens)
+            reserve_model(&db, waiting, ModelStage::Intent, "model", 0, tokens)
                 .await
                 .unwrap()
         );
         record_model_outcome(
             &db,
             waiting,
+            ModelStage::Intent,
             "model",
             Receipt {
                 outcome: Outcome::Timeout,
@@ -1341,7 +1381,7 @@ mod contract_tests {
             .unwrap();
         assert_eq!(charged(a.subject).await.unwrap(), 690_260);
         assert!(matches!(
-            reserve_model(&db, waiting, "backup", 0, tokens).await,
+            reserve_model(&db, waiting, ModelStage::Intent, "backup", 0, tokens).await,
             Err(Error::SubjectModelBudget)
         ));
     }
@@ -1458,21 +1498,33 @@ mod contract_tests {
             outcome: Outcome::NotSent,
             usage: Usage::ZERO,
         };
-        assert!(reserve_model(&db, &run, "main", 0, tokens).await.unwrap());
+        assert!(
+            reserve_model(&db, &run, ModelStage::Intent, "main", 0, tokens)
+                .await
+                .unwrap()
+        );
         assert!(matches!(
-            reserve_model(&db, &run, "backup", 0, tokens).await,
+            reserve_model(&db, &run, ModelStage::Intent, "backup", 0, tokens).await,
             Err(Error::Budget)
         ));
-        record_model_outcome(&db, &run, "main", unsent)
+        record_model_outcome(&db, &run, ModelStage::Intent, "main", unsent)
             .await
             .unwrap();
-        assert!(!reserve_model(&db, &run, "main", 0, tokens).await.unwrap());
-        assert!(reserve_model(&db, &run, "backup", 0, tokens).await.unwrap());
-        record_model_outcome(&db, &run, "main", unsent)
+        assert!(
+            !reserve_model(&db, &run, ModelStage::Intent, "main", 0, tokens)
+                .await
+                .unwrap()
+        );
+        assert!(
+            reserve_model(&db, &run, ModelStage::Intent, "backup", 0, tokens)
+                .await
+                .unwrap()
+        );
+        record_model_outcome(&db, &run, ModelStage::Intent, "main", unsent)
             .await
             .unwrap();
         assert!(matches!(
-            reserve_model(&db, &run, "third", 0, tokens).await,
+            reserve_model(&db, &run, ModelStage::Intent, "third", 0, tokens).await,
             Err(Error::Budget)
         ));
         let counts: (i32, i64, i64) = sqlx::query_as(
@@ -1496,6 +1548,57 @@ mod contract_tests {
         .await
         .unwrap();
         assert_eq!(recorded, (0, 0));
+
+        assert!(
+            reserve_model(&db, &run, ModelStage::Explanation, "backup", 0, tokens)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            reserve_model(&db, &run, ModelStage::Explanation, "third", 0, tokens).await,
+            Err(Error::Budget)
+        ));
+        record_model_outcome(&db, &run, ModelStage::Explanation, "backup", unsent)
+            .await
+            .unwrap();
+        assert!(
+            reserve_model(&db, &run, ModelStage::Explanation, "third", 0, tokens)
+                .await
+                .unwrap()
+        );
+        let completed = Receipt {
+            outcome: Outcome::Completed,
+            usage: Usage {
+                input: Some(85),
+                output: Some(45),
+            },
+        };
+        record_model_outcome(&db, &run, ModelStage::Explanation, "third", completed)
+            .await
+            .unwrap();
+        assert_eq!(
+            attempted_models(&db, &run, ModelStage::Explanation)
+                .await
+                .unwrap()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["backup".into(), "third".into()].into()
+        );
+        let outcome = sqlx::query_scalar::<_, Option<String>>(
+            "select outcome from agent_model_attempt where run_id=$1 and stage='intent' and target='backup'",
+        ).bind(run.id).fetch_one(&db).await.unwrap();
+        assert_eq!(outcome, None);
+        let counts: (i32, i32, i64) = sqlx::query_as(
+            "select model_attempts,explanation_attempts,
+             (select sum(tokens)::bigint from agent_subject_model_usage where org_id=$2)
+             from agent_run where id=$1",
+        )
+        .bind(run.id)
+        .bind(org)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(counts, (2, 1, 310));
     }
 
     #[sqlx::test(migrations = "./migrations")]

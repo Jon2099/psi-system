@@ -1125,6 +1125,7 @@ impl App {
             return content.clarification(answer);
         }
         content.masked_text(&answer.text)?;
+        let explanation = answer.explanation.as_ref();
         let mut evidence = descriptors(self, run).await?;
         let answer =
             content.completed(answer.facts.clone(), &mut evidence, answer.missing.clone())?;
@@ -1195,7 +1196,14 @@ impl App {
             missing.push("原结论所需的部分来源目前无法核实。".into());
         }
         facts.sort_by_key(|fact| fact.dependencies.is_empty());
-        content.completed(facts, &mut visible, missing)
+        let mut answer = content.completed(facts, &mut visible, missing)?;
+        if let Some(explanation) = explanation
+            && explanation.matches(&answer)
+            && content.allows_explanation(&explanation.text)?
+        {
+            answer.text.clone_from(&explanation.text);
+        }
+        Ok(answer)
     }
 
     async fn recheck_evidence(

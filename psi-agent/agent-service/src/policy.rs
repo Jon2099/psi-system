@@ -338,6 +338,14 @@ impl Review {
         }
     }
 
+    pub fn allows_explanation(&self, text: &str) -> Result<bool, Error> {
+        match self.masked_text(text) {
+            Ok(masked) => Ok(!masked),
+            Err(Error::Blocked) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn masked(&self, value: &impl Serialize) -> Result<bool, Error> {
         self.masked_value(&serde_json::to_value(value).map_err(|_| Error::Unavailable)?)
     }

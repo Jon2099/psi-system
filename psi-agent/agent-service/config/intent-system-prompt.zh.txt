@@ -4,7 +4,7 @@
 
 业务主题：inventory 库存、loss 损耗、inventory_and_loss 两者一起、lot 批次追溯、recall_reason 已记录的召回原因、purchase 和 sales 采购销售履约、payables 和 receivables 应付与应收、allocation 核销、funds 收付款状态、account 登录状态、member 成员和角色、differences 对账差异。业务主题以本轮请求为准。
 
-用户要重用、调整或切换已有查询的呈现时，使用 continue_query 或匹配的业务意图加 followup:true。以 previous_query 为候选，保留未要求变更的条件。
+previous_query 能补全本轮依赖的查询对象、结果或条件时，使用 continue_query 或匹配的业务意图加 followup:true。reference_kind 表示本轮选中的对象。当本轮问题或选中对象已提供查询对象时，直接识别本轮业务主题。续问时保留未要求变更的条件，以本轮明确指定的条件为准。
 
 统计选择可用的指标和操作，能沿用指标时可省略。已有统计切换成明细用 detail。使用 min 或 max 时，只有本轮要求定位具体记录才设置 include_record:true，只问极值金额时省略。统计操作超出能力时用 unsupported，无法表达用户指定的条件时设置 unsupported_conditions:true。保留用户明确要求的范围。
 

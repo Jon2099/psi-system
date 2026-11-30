@@ -1,6 +1,7 @@
 pub(crate) mod analysis;
 pub mod conditions;
 pub mod execution;
+pub(crate) mod explanation;
 
 use crate::api::Error;
 use chrono::{DateTime, Utc, Weekday};
@@ -1753,7 +1754,7 @@ fn purchase_and_own_account(text: &str) -> bool {
         && (purchase_money_question(text) || text.contains("收货"))
 }
 
-fn input_ids(text: &str) -> BTreeSet<Uuid> {
+pub(crate) fn input_ids(text: &str) -> BTreeSet<Uuid> {
     UUID.find_iter(text)
         .filter_map(|id| Uuid::parse_str(id.as_str()).ok())
         .collect()
@@ -2935,6 +2936,8 @@ pub struct TimeChoice {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Answer {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) explanation: Option<explanation::Explanation>,
     pub facts: Vec<Fact>,
     pub evidence: Vec<Value>,
     pub coverage: String,
@@ -3004,6 +3007,7 @@ impl Answer {
     pub fn clarification(text: String) -> Self {
         Self {
             text,
+            explanation: None,
             facts: vec![],
             evidence: vec![],
             coverage: "clarification".into(),
@@ -3131,6 +3135,7 @@ impl Answer {
         };
         Self {
             text,
+            explanation: None,
             facts,
             evidence: evidence
                 .iter()
