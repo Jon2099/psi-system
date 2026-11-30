@@ -493,7 +493,7 @@ impl Routing {
                 && self.order.iter().collect::<BTreeSet<_>>().len() == self.order.len()
                 && self.order.iter().all(known)
                 && self.disabled.iter().all(known)
-                && (1..=8).contains(&self.attempts)
+                && (1..=db::MAX_MODEL_ATTEMPTS).contains(&self.attempts)
                 && (1..=4).contains(&self.max_inflight)
                 && (1..=20_000).contains(&self.attempt_timeout_ms)
                 && (self.attempt_timeout_ms..=60_000).contains(&self.step_timeout_ms)

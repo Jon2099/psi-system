@@ -1,12 +1,9 @@
 use crate::redis_transport::{Commands, namespace};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use sqlx::{PgConnection, postgres::PgListener};
-use std::{
-    sync::{Mutex, OnceLock},
-    time::Duration,
-};
-use tokio::sync::{Notify, mpsc};
+use std::{sync::OnceLock, time::Duration};
+use tokio::sync::{Mutex, Notify, mpsc};
 
 const CHANNEL: &str = "psi_agent_work_ready";
 
@@ -69,32 +66,42 @@ pub fn publish() {
     }
 }
 
-pub async fn publish_signals() {
-    if let Some(WakeMode::Redis(redis)) = MODE.get() {
-        let receiver = redis.signals.lock().unwrap().take();
-        if let Some(mut receiver) = receiver {
-            while receiver.recv().await.is_some() {
-                let mut command = redis::cmd("PUBLISH");
-                command.arg(&redis.channel).arg(b"".as_slice());
-                redis.commands.query::<u32>(command).await;
-            }
-        }
-    }
-    std::future::pending::<()>().await;
+pub fn publishes_signals() -> bool {
+    matches!(MODE.get(), Some(WakeMode::Redis(_)))
 }
 
-pub async fn listen(wake: &Notify) {
+pub fn listens_for_signals() -> bool {
+    matches!(MODE.get(), Some(WakeMode::Postgres | WakeMode::Redis(_)))
+}
+
+pub async fn publish_signals() -> Result<()> {
+    let Some(WakeMode::Redis(redis)) = MODE.get() else {
+        return Ok(());
+    };
+    let mut receiver = redis
+        .signals
+        .lock()
+        .await
+        .take()
+        .context("Redis publisher already started")?;
+    while receiver.recv().await.is_some() {
+        let mut command = redis::cmd("PUBLISH");
+        command.arg(&redis.channel).arg(b"".as_slice());
+        redis.commands.query::<u32>(command).await;
+    }
+    bail!("Agent Redis queue signal channel closed")
+}
+
+pub async fn listen(wake: &Notify) -> Result<()> {
     match MODE.get() {
         Some(WakeMode::Postgres) => listen_postgres(wake).await,
         Some(WakeMode::Redis(redis)) => listen_redis(wake, redis).await,
-        _ => std::future::pending::<()>().await,
+        _ => Ok(()),
     }
 }
 
-async fn listen_postgres(wake: &Notify) {
-    let Ok(url) = crate::setting("AGENT_DATABASE_URL") else {
-        return;
-    };
+async fn listen_postgres(wake: &Notify) -> Result<()> {
+    let url = crate::setting("AGENT_DATABASE_URL")?;
     loop {
         if let Ok(Ok(mut listener)) =
             tokio::time::timeout(Duration::from_secs(3), subscribe(&url)).await
@@ -116,7 +123,7 @@ async fn subscribe(url: &str) -> sqlx::Result<PgListener> {
     Ok(listener)
 }
 
-async fn listen_redis(wake: &Notify, redis: &RedisWake) {
+async fn listen_redis(wake: &Notify, redis: &RedisWake) -> ! {
     loop {
         let subscription = tokio::time::timeout(Duration::from_secs(2), async {
             let mut listener = redis.commands.client.get_async_pubsub().await?;

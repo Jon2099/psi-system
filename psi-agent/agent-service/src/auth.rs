@@ -364,7 +364,10 @@ impl BrowserAuth {
         }
         let mut conn = db.acquire().await?;
         let now = self.intake_clock(&mut conn).await?;
-        if !(now - 60..=now + 5).contains(&claims.iat) {
+        const MAX_PROOF_AGE: i64 = 60;
+        const MAX_CLOCK_LEAD: i64 = 5;
+        const REPLAY_RETENTION_MARGIN: i64 = 15;
+        if !(now - MAX_PROOF_AGE..=now + MAX_CLOCK_LEAD).contains(&claims.iat) {
             return Err(invalid());
         }
         if !claims
@@ -376,9 +379,9 @@ impl BrowserAuth {
         }
         let inserted = sqlx::query(
             "insert into agent_proof_replay(jkt,jti_digest,expires_at)
-             select $1,$2,to_timestamp($3::bigint+75)
-             where $3 between floor(extract(epoch from clock_timestamp()))-60
-                          and floor(extract(epoch from clock_timestamp()))+5
+             select $1,$2,to_timestamp($3::bigint+$5::bigint+$7::bigint)
+             where $3 between floor(extract(epoch from clock_timestamp()))-$5::bigint
+                          and floor(extract(epoch from clock_timestamp()))+$6::bigint
              and $4::uuid is not distinct from (select restore_id from agent_restore_state where singleton)
              and not exists (select 1 from agent_restore_state where singleton and last_seq is null)
              on conflict do nothing",
@@ -387,6 +390,9 @@ impl BrowserAuth {
         .bind(digest(claims.jti))
         .bind(claims.iat)
         .bind(self.restored)
+        .bind(MAX_PROOF_AGE)
+        .bind(MAX_CLOCK_LEAD)
+        .bind(REPLAY_RETENTION_MARGIN)
         .execute(&mut *conn)
         .await?;
         if inserted.rows_affected() != 1 {

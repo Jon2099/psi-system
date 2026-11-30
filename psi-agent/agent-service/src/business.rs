@@ -244,7 +244,7 @@ impl Tool {
         Self::ALL.into_iter().find(|tool| tool.name() == name)
     }
 
-    pub fn audience(self) -> &'static str {
+    fn route(self) -> (&'static str, &'static str) {
         match self {
             Self::PsiSelfOrganization
             | Self::InventoryPeriodSummary
@@ -254,44 +254,51 @@ impl Tool {
             | Self::LotTrace
             | Self::OrderFulfillment
             | Self::PurchaseOrderCandidates
-            | Self::PsiMemberScope => "psi-mcp",
+            | Self::PsiMemberScope => ("psi-mcp", "psi-server"),
             Self::FinanceSelfOrganization
             | Self::FinanceOpenItems
             | Self::FinanceAllocationTrace
             | Self::FinanceInstructionStatus
             | Self::FinanceSettlementEvidence
             | Self::FinanceDifferences
-            | Self::FinanceMemberScope => "finance-mcp",
-            Self::AccountSelfStatus | Self::AccountSubjectStatus => "account-mcp",
-            _ => "payment-mcp",
+            | Self::FinanceMemberScope => ("finance-mcp", "finance-server"),
+            Self::AccountSelfStatus | Self::AccountSubjectStatus => {
+                ("account-mcp", "account-server")
+            }
+            Self::PaymentOperationStatus
+            | Self::PaymentRefundSummary
+            | Self::PaymentStatementDifferences => ("payment-mcp", "payment-server"),
         }
     }
+    pub fn audience(self) -> &'static str {
+        self.route().0
+    }
     pub fn source(self) -> &'static str {
-        match self.audience() {
-            "psi-mcp" => "psi-server",
-            "finance-mcp" => "finance-server",
-            "account-mcp" => "account-server",
-            _ => "payment-server",
-        }
+        self.route().1
     }
     pub fn schema(self) -> Value {
         let (name, _, required, optional) = self.spec();
         let props: Map<String, Value> = required.iter().chain(optional.iter()).map(|&field| {
+            if let Some(choices) = argument_choices(field) {
+                return (field.into(), json!({"type":"string","enum":choices}));
+            }
+            if uuid_argument(field) {
+                return (field.into(), json!({"type":"string","format":"uuid"}));
+            }
             (field.into(), match field {
                 "warehouse_ids" | "sku_ids" => json!({"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","format":"uuid"}}),
                 "limit" => json!({"type":"integer","minimum":1,"maximum":200}),
                 "include_target_ref" | "include_refund_balance" | "include_sales_documents" | "recall_only" | "outstanding" => json!({"type":"boolean"}),
-                "row_kind" => json!({"type":"string","enum":["net_loss"]}),
-                "group_by" => json!({"type":"string","enum":["warehouse"]}),
-                "doc_no" => json!({"type":"string","minLength":1,"maxLength":100}),
-                "direction" => json!({"type":"string","enum":["debit","credit"]}),
+                "doc_no" | "query" => json!({"type":"string","minLength":1,"maxLength":100}),
+                "start" | "end" | "as_of" => json!({"type":"string","format":"date-time"}),
+                "statement_date" => json!({"type":"string","format":"date"}),
                 "aggregate" => json!({"type":"object","additionalProperties":false,
                     "required":["operation","field"],"properties":{
                         "operation":{"enum":["sum","count","min","max"]},
                         "field":{"enum":["original_minor","applied_minor","unapplied_minor"]},
                         "include_record":{"type":"boolean"}
                     }}),
-                _ => json!({"type":"string"}),
+                _ => json!({"type":"string","minLength":1,"maxLength":4096}),
             })
         }).collect();
         json!({"name":name,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
@@ -303,65 +310,58 @@ impl Tool {
         if !required.iter().all(|key| obj.contains_key(*key))
             || !obj.iter().all(|(key, value)| {
                 let key = key.as_str();
-                (required.contains(&key) || optional.contains(&key))
-                    && match key {
-                        "warehouse_ids" | "sku_ids" => value.as_array().is_some_and(|items| {
-                            (1..=200).contains(&items.len()) && items.iter().all(uuid)
-                        }),
-                        "limit" => value.as_u64().is_some_and(|n| (1..=200).contains(&n)),
-                        "include_target_ref"
-                        | "include_refund_balance"
-                        | "include_sales_documents"
-                        | "recall_only"
-                        | "outstanding" => value.is_boolean(),
-                        "start" | "end" | "as_of" => timestamp(value).is_some(),
-                        "timezone" => value.as_str().is_some_and(|s| s.parse::<Tz>().is_ok()),
-                        "rank_by" => matches!(value.as_str(), Some("cost" | "quantity")),
-                        "row_kind" => value == "net_loss",
-                        "group_by" => value == "warehouse",
-                        "kind" => matches!(value.as_str(), Some("sku" | "warehouse")),
-                        "query" => value
-                            .as_str()
-                            .is_some_and(|s| (1..=100).contains(&s.chars().count())),
-                        "doc_no" => value.as_str().is_some_and(|s| {
-                            (1..=100).contains(&s.chars().count())
-                                && s.trim() == s
-                                && !s.chars().any(char::is_control)
-                        }),
-                        "order_kind" => matches!(value.as_str(), Some("purchase" | "sales")),
-                        "statement_date" => value.as_str().is_some_and(|day| {
-                            day.len() == 10
-                                && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok()
-                        }),
-                        "report_kind" => {
-                            matches!(value.as_str(), Some("trade" | "fund_flow" | "settlement"))
-                        }
-                        "merchant_ref" | "report_scope" => value.as_str().is_some_and(|s| {
-                            (1..=256).contains(&s.len()) && !s.chars().any(char::is_control)
-                        }),
-                        "book" => matches!(value.as_str(), Some("customer" | "supplier")),
-                        "direction" => matches!(value.as_str(), Some("debit" | "credit")),
-                        "aggregate" => value.as_object().is_some_and(|aggregate| {
-                            (aggregate.len() == 2
-                                || (aggregate.len() == 3
-                                    && value["include_record"].is_boolean()
-                                    && matches!(value["operation"].as_str(), Some("min" | "max"))))
-                                && matches!(
-                                    value["operation"].as_str(),
-                                    Some("sum" | "count" | "min" | "max")
-                                )
-                                && matches!(
-                                    value["field"].as_str(),
-                                    Some("original_minor" | "applied_minor" | "unapplied_minor")
-                                )
-                        }),
-                        "evidence_ref" | "lot_id" | "order_id" | "partner_id" | "posting_id"
-                        | "instruction_id" | "item_id" | "member_id" | "payment_id"
-                        | "revision_id" | "settlement_id" => uuid(value),
-                        _ => value
-                            .as_str()
-                            .is_some_and(|s| !s.is_empty() && s.len() <= 4096),
-                    }
+                if !required.contains(&key) && !optional.contains(&key) {
+                    return false;
+                }
+                if let Some(allowed) = argument_choices(key) {
+                    return value.as_str().is_some_and(|val| allowed.contains(&val));
+                }
+                match key {
+                    "warehouse_ids" | "sku_ids" => value.as_array().is_some_and(|items| {
+                        (1..=200).contains(&items.len()) && items.iter().all(uuid)
+                    }),
+                    "limit" => value.as_u64().is_some_and(|n| (1..=200).contains(&n)),
+                    "include_target_ref"
+                    | "include_refund_balance"
+                    | "include_sales_documents"
+                    | "recall_only"
+                    | "outstanding" => value.is_boolean(),
+                    "start" | "end" | "as_of" => timestamp(value).is_some(),
+                    "timezone" => value.as_str().is_some_and(|s| s.parse::<Tz>().is_ok()),
+                    "query" => value
+                        .as_str()
+                        .is_some_and(|s| (1..=100).contains(&s.chars().count())),
+                    "doc_no" => value.as_str().is_some_and(|s| {
+                        (1..=100).contains(&s.chars().count())
+                            && s.trim() == s
+                            && !s.chars().any(char::is_control)
+                    }),
+                    "statement_date" => value.as_str().is_some_and(|day| {
+                        day.len() == 10
+                            && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok()
+                    }),
+                    "merchant_ref" | "report_scope" => value.as_str().is_some_and(|s| {
+                        (1..=256).contains(&s.len()) && !s.chars().any(char::is_control)
+                    }),
+                    "aggregate" => value.as_object().is_some_and(|aggregate| {
+                        (aggregate.len() == 2
+                            || (aggregate.len() == 3
+                                && value["include_record"].is_boolean()
+                                && matches!(value["operation"].as_str(), Some("min" | "max"))))
+                            && matches!(
+                                value["operation"].as_str(),
+                                Some("sum" | "count" | "min" | "max")
+                            )
+                            && matches!(
+                                value["field"].as_str(),
+                                Some("original_minor" | "applied_minor" | "unapplied_minor")
+                            )
+                    }),
+                    _ if uuid_argument(key) => uuid(value),
+                    _ => value
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 4096),
+                }
             })
         {
             return Err(Error::Invalid);
@@ -396,6 +396,37 @@ impl Tool {
     pub fn has_finance_pages(self) -> bool {
         matches!(self, Self::FinanceOpenItems | Self::FinanceAllocationTrace)
     }
+}
+
+fn argument_choices(field: &str) -> Option<&'static [&'static str]> {
+    Some(match field {
+        "rank_by" => &["cost", "quantity"],
+        "row_kind" => &["net_loss"],
+        "group_by" => &["warehouse"],
+        "kind" => &["sku", "warehouse"],
+        "order_kind" => &["purchase", "sales"],
+        "report_kind" => &["trade", "fund_flow", "settlement"],
+        "book" => &["customer", "supplier"],
+        "direction" => &["debit", "credit"],
+        _ => return None,
+    })
+}
+
+fn uuid_argument(field: &str) -> bool {
+    matches!(
+        field,
+        "evidence_ref"
+            | "lot_id"
+            | "order_id"
+            | "partner_id"
+            | "posting_id"
+            | "instruction_id"
+            | "item_id"
+            | "member_id"
+            | "payment_id"
+            | "revision_id"
+            | "settlement_id"
+    )
 }
 
 pub fn known_scope(scope: &str) -> bool {
@@ -4740,6 +4771,30 @@ pub fn unique_catalogue_match(data: &Value) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_schemas_publish_the_runtime_enum_and_uuid_constraints() {
+        for tool in Tool::ALL {
+            assert_eq!(Tool::by_name(tool.name()), Some(tool));
+        }
+        let tool = Tool::InventoryLossRanking;
+        let schema = tool.schema();
+        let fields = &schema["inputSchema"]["properties"];
+        assert_eq!(fields["rank_by"]["enum"], json!(["cost", "quantity"]));
+        assert_eq!(fields["evidence_ref"]["format"], "uuid");
+        assert!(
+            tool.validate(&json!({"evidence_ref":Uuid::new_v4(),"rank_by":"cost"}))
+                .is_ok()
+        );
+        assert!(matches!(
+            tool.validate(&json!({"evidence_ref":Uuid::new_v4(),"rank_by":"amount"})),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            tool.validate(&json!({"evidence_ref":"snapshot","rank_by":"cost"})),
+            Err(Error::Invalid)
+        ));
+    }
 
     fn window_plan(text: &str, previous: Option<&Plan>, context: Filters) -> Plan {
         let received = "2026-11-22T15:59:00Z".parse().unwrap();

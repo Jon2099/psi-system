@@ -27,6 +27,7 @@ use sqlx::PgPool;
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
+    future::IntoFuture,
     sync::Arc,
     time::Duration,
 };
@@ -34,6 +35,7 @@ use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
 const LOCAL_STREAM_LIMIT: usize = 96;
+const LOCAL_EVIDENCE_READ_LIMIT: usize = 12;
 
 enum EvidenceVisibility {
     Full { cost: bool },
@@ -49,6 +51,7 @@ pub enum Error {
     Hidden,
     WarehouseScopeUnavailable,
     Invalid,
+    InvalidCalendar,
     Conflict(&'static str),
     Gone(&'static str),
     Unsupported,
@@ -77,6 +80,7 @@ impl Error {
             Self::Hidden => "RESOURCE_NOT_VISIBLE",
             Self::WarehouseScopeUnavailable => "WAREHOUSE_SCOPE_UNAVAILABLE",
             Self::Invalid => "INVALID_ARGUMENT",
+            Self::InvalidCalendar => "RUN_CALENDAR_INVALID",
             Self::Conflict(code) | Self::Gone(code) => code,
             Self::Unsupported => "VIEW_UNSUPPORTED",
             Self::Unavailable => "SOURCE_UNAVAILABLE",
@@ -98,6 +102,21 @@ impl Error {
     pub fn run_code(&self) -> &'static str {
         self.code()
     }
+
+    pub(crate) fn from_source_code(code: &str) -> Option<Self> {
+        Some(match code {
+            "AUTHORIZATION_REQUIRED" | "UNAUTHENTICATED" | "INVALID_TOKEN" => Self::Unauthorized,
+            "FORBIDDEN" | "PERMISSION_DENIED" | "SCOPE_DENIED" => Self::Forbidden,
+            "RESOURCE_NOT_VISIBLE" | "NOT_FOUND" => Self::Hidden,
+            "WAREHOUSE_SCOPE_UNAVAILABLE" => Self::WarehouseScopeUnavailable,
+            "SNAPSHOT_EXPIRED" | "REPORT_EXPIRED" => Self::Gone("SNAPSHOT_EXPIRED"),
+            "CURSOR_EXPIRED" => Self::Gone("CURSOR_EXPIRED"),
+            "SOURCE_NOT_CONNECTED" => Self::SourceMissing,
+            "HISTORY_NOT_COVERED" => Self::HistoryNotCovered,
+            "HISTORY_PROJECTION_PENDING" => Self::HistoryPending,
+            _ => return None,
+        })
+    }
 }
 
 impl IntoResponse for Error {
@@ -107,6 +126,7 @@ impl IntoResponse for Error {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Hidden | Self::WarehouseScopeUnavailable => StatusCode::NOT_FOUND,
             Self::Invalid => StatusCode::BAD_REQUEST,
+            Self::InvalidCalendar => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Conflict(_) | Self::LostLease => StatusCode::CONFLICT,
             Self::Gone(_) => StatusCode::GONE,
             Self::Unsupported | Self::Blocked | Self::HistoryNotCovered => {
@@ -220,7 +240,7 @@ pub async fn serve() -> anyhow::Result<()> {
         worker: https(&setting("AGENT_WORKER_EVIDENCE_URL")?)?,
         cursor_key: Arc::new(secret("AGENT_CURSOR_KEY")?),
         streams: Arc::new(Semaphore::new(LOCAL_STREAM_LIMIT)),
-        evidence_reads: Arc::new(Semaphore::new(12)),
+        evidence_reads: Arc::new(Semaphore::new(LOCAL_EVIDENCE_READ_LIMIT)),
         context_cache: crate::context_cache::ContextCache::load(restored)?,
         proxy_digest,
     };
@@ -256,13 +276,34 @@ pub async fn serve() -> anyhow::Result<()> {
         ("maintenance", &app.maintenance_db),
         ("vault", &app.vault.db),
     ];
+    use crate::lifecycle::{DRAIN_LIMIT, termination, unexpected};
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let edge = axum::serve(listener, edge).with_graceful_shutdown(async {
+        let _ = stopped.await;
+    });
+    let mut edge = std::pin::pin!(edge.into_future());
+    let mut internal = std::pin::pin!(internal_listener.serve("agent-worker", internal));
     tokio::select! {
-        result = axum::serve(listener, edge) => Ok(result?),
-        result = internal_listener.serve("agent-worker", internal) => result,
-        _ = app.maintain() => Ok(()),
-        _ = crate::capacity::observe(&pools, Some((&app.streams, LOCAL_STREAM_LIMIT))) => Ok(()),
-        _ = crate::queue::publish_signals() => Ok(()),
-        _ = tokio::signal::ctrl_c() => Ok(()),
+        result = &mut edge => unexpected("API listener", result.map_err(Into::into)),
+        result = &mut internal => unexpected("vault listener", result),
+        _ = app.maintain() => unexpected("maintenance", Ok(())),
+        _ = crate::capacity::observe(&pools, Some((&app.streams, LOCAL_STREAM_LIMIT))) => unexpected("API capacity sampling", Ok(())),
+        result = crate::queue::publish_signals(), if crate::queue::publishes_signals() => unexpected("queue publisher", result),
+        signal = termination() => {
+            signal?;
+            let _ = stop.send(());
+            tracing::info!(active_streams = LOCAL_STREAM_LIMIT - app.streams.available_permits(), "agent API draining");
+            tokio::select! {
+                result = tokio::time::timeout(DRAIN_LIMIT, &mut edge) => match result {
+                    Ok(result) => Ok(result?),
+                    Err(_) => {
+                        tracing::warn!(active_streams = LOCAL_STREAM_LIMIT - app.streams.available_permits(), "agent API drain deadline reached");
+                        Ok(())
+                    }
+                },
+                result = &mut internal => unexpected("vault listener", result),
+            }
+        },
     }
 }
 
@@ -1426,7 +1467,9 @@ impl App {
             .auth
             .admission(user, &op, Utc::now().timestamp() + 15)?;
         if membership {
-            credential.scopes.retain(|scope| scope == tool.scope());
+            credential.scopes = tool
+                .delegated_scopes(&credential.scopes)
+                .ok_or(Error::Forbidden)?;
         }
         let response = self
             .http
@@ -1446,17 +1489,18 @@ impl App {
         let data = json_body(response, 1_048_576)
             .await
             .map_err(|_| Error::Unavailable)?;
+        if status == StatusCode::OK {
+            return Ok(data);
+        }
+        if let Some(error) = data["code"].as_str().and_then(Error::from_source_code) {
+            return Err(error);
+        }
         match status.as_u16() {
-            200 => Ok(data),
             401 => Err(Error::Unauthorized),
             403 => Err(Error::Forbidden),
             404 => Err(Error::Hidden),
-            410 if data["code"] == "CURSOR_EXPIRED" => Err(Error::Gone("CURSOR_EXPIRED")),
             410 => Err(Error::Gone("SNAPSHOT_EXPIRED")),
             429 => Err(Error::Busy),
-            422 if data["code"] == "HISTORY_NOT_COVERED" => Err(Error::HistoryNotCovered),
-            503 if data["code"] == "SOURCE_NOT_CONNECTED" => Err(Error::SourceMissing),
-            503 if data["code"] == "HISTORY_PROJECTION_PENDING" => Err(Error::HistoryPending),
             _ => Err(Error::Unavailable),
         }
     }

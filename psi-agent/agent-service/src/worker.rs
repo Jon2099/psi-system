@@ -9,6 +9,7 @@ use crate::{
     db::{self, Run},
     gateway::{AvailableTools, WorkerTools},
     history::{History, Visibility},
+    lifecycle::{DRAIN_LIMIT, termination, unexpected},
     model::{
         AccountField, AssistantIntent, ContinuationContext, IntentDecision, IntentOutput, Models,
     },
@@ -44,7 +45,6 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const DRAIN_LIMIT: Duration = Duration::from_secs(20);
 const LEASE_HEARTBEAT: Duration = Duration::from_secs(4);
 
 #[derive(Clone)]
@@ -161,19 +161,30 @@ pub async fn serve() -> anyhow::Result<()> {
         .with_state(state.clone());
     let wake = Notify::new();
     let pools = [("worker", &state.db)];
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let mut work = std::pin::pin!(state.work(&wake, stopped));
+    let mut evidence = std::pin::pin!(listener.serve("agent-api", router));
     tokio::select! {
-        result = listener.serve("agent-api", router) => result,
-        result = crate::transport::serve_probes(probes) => result,
-        result = state.work(&wake) => Ok(result?),
-        _ = crate::queue::listen(&wake) => Ok(()),
-        _ = crate::queue::publish_signals() => Ok(()),
-        _ = models.probe() => Ok(()),
-        _ = configuration.subscribe() => Ok(()),
-        _ = models.watch(&configuration) => Ok(()),
-        _ = models.watch_catalog(&configuration, &state.db) => Ok(()),
-        _ = crate::quotas::watch(&configuration, &state.db) => Ok(()),
-        _ = crate::calendars::watch(&configuration, &state.db) => Ok(()),
-        _ = crate::capacity::observe(&pools, None) => Ok(()),
+        result = &mut evidence => unexpected("evidence listener", result),
+        result = crate::transport::serve_probes(probes), if setting("AGENT_PROBE_BIND").is_ok() => unexpected("Worker readiness listener", result),
+        () = &mut work => unexpected("Worker claim loop", Ok(())),
+        result = crate::queue::listen(&wake), if crate::queue::listens_for_signals() => unexpected("queue listener", result),
+        result = crate::queue::publish_signals(), if crate::queue::publishes_signals() => unexpected("queue publisher", result),
+        _ = models.probe() => unexpected("model health probes", Ok(())),
+        _ = configuration.subscribe(), if configuration.enabled() => unexpected("configuration subscription", Ok(())),
+        _ = models.watch(&configuration), if configuration.enabled() => unexpected("model configuration watch", Ok(())),
+        _ = models.watch_catalog(&configuration, &state.db), if configuration.model_catalog_source().is_some() => unexpected("model catalogue watch", Ok(())),
+        _ = crate::quotas::watch(&configuration, &state.db), if configuration.enabled() => unexpected("quota configuration watch", Ok(())),
+        _ = crate::calendars::watch(&configuration, &state.db), if configuration.enabled() => unexpected("calendar configuration watch", Ok(())),
+        _ = crate::capacity::observe(&pools, None) => unexpected("Worker capacity sampling", Ok(())),
+        signal = termination() => {
+            signal?;
+            let _ = stop.send(());
+            tokio::select! {
+                () = &mut work => Ok(()),
+                result = &mut evidence => unexpected("evidence listener", result),
+            }
+        },
     }
 }
 
@@ -188,21 +199,6 @@ async fn ready(State(worker): State<Worker>) -> (axum::http::StatusCode, Json<Va
     crate::transport::readiness(check.await.is_ok_and(|result| result.is_ok()))
 }
 
-#[cfg(unix)]
-async fn termination() -> std::io::Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate())?;
-    tokio::select! {
-        _ = term.recv() => Ok(()),
-        result = tokio::signal::ctrl_c() => result,
-    }
-}
-
-#[cfg(not(unix))]
-async fn termination() -> std::io::Result<()> {
-    tokio::signal::ctrl_c().await
-}
-
 async fn review(
     State(state): State<Worker>,
     Json(read): Json<Review>,
@@ -213,6 +209,8 @@ async fn review(
     }
     read.tool.validate(&read.args)?;
     let operation = read.operation();
+    // WorkerTools checks the tool scopes before exchange. For proof-bound
+    // credentials, the account service also verifies the signed operation.
     let data = state
         .tools
         .call(&read.credential, &operation, read.tool, &read.args)
@@ -220,9 +218,19 @@ async fn review(
     Ok(Json(data))
 }
 
-pub(crate) async fn run_with_lease(db: &PgPool, run: &Run, work: impl Future<Output = ()>) {
+pub(crate) enum LeaseOutcome {
+    Completed,
+    RenewalFailed(Error),
+    Deadline,
+}
+
+pub(crate) async fn run_with_lease(
+    db: &PgPool,
+    run: &Run,
+    work: impl Future<Output = ()>,
+) -> LeaseOutcome {
     let Some(remaining) = Deadline(run.deadline).remaining() else {
-        return;
+        return LeaseOutcome::Deadline;
     };
     let renew = async {
         let mut heartbeat = tokio::time::interval_at(
@@ -232,53 +240,63 @@ pub(crate) async fn run_with_lease(db: &PgPool, run: &Run, work: impl Future<Out
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             heartbeat.tick().await;
-            if db::renew(db, run).await.is_err() {
-                return;
+            if let Err(error) = db::renew(db, run).await {
+                return error;
             }
         }
     };
     tokio::select! {
-        () = work => {},
-        () = renew => {},
-        () = tokio::time::sleep(remaining) => {},
+        () = work => LeaseOutcome::Completed,
+        error = renew => LeaseOutcome::RenewalFailed(error),
+        () = tokio::time::sleep(remaining) => LeaseOutcome::Deadline,
     }
 }
 
 impl Worker {
-    async fn work(&self, wake: &Notify) -> std::io::Result<()> {
+    async fn work(&self, wake: &Notify, mut stop: tokio::sync::oneshot::Receiver<()>) {
         let mut jobs = JoinSet::new();
         let mut tick = tokio::time::interval(crate::queue::scan_interval());
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let stop = termination();
-        tokio::pin!(stop);
         'claiming: loop {
             tokio::select! {
                 biased;
-                result = &mut stop => { result?; break; }
-                _ = jobs.join_next(), if !jobs.is_empty() => {}
+                _ = &mut stop => break,
+                result = jobs.join_next(), if !jobs.is_empty() => {
+                    if let Some(Err(error)) = result {
+                        tracing::error!(%error, "agent execution task stopped unexpectedly");
+                    }
+                }
                 _ = tick.tick() => {}
                 _ = wake.notified() => {
                     let jitter = Uuid::new_v4().as_bytes()[0] % 25;
                     tokio::time::sleep(Duration::from_millis(u64::from(jitter))).await;
                 }
             }
+            let mut retried = false;
             while jobs.len() < self.models.max_concurrent_runs() {
-                tokio::select! {
-                    biased;
-                    result = &mut stop => { result?; break 'claiming; }
-                    _ = std::future::ready(()) => {}
+                if !matches!(
+                    stop.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ) {
+                    break 'claiming;
                 }
                 let route = self.models.snapshot();
                 match db::claim_with_route(&self.db, &route).await {
-                    Ok(Some((run, claim))) => {
+                    Ok(db::Claim::Acquired(work)) => {
+                        retried = false;
+                        let (run, claim) = *work;
                         let worker = self.clone();
                         jobs.spawn(async move {
                             worker.execute(run, claim).await;
                         });
                     }
-                    Ok(None) => break,
-                    Err(_) => {
-                        tracing::warn!("agent queue temporarily unavailable");
+                    Ok(db::Claim::Retry | db::Claim::TenantBusy(_)) if !retried => {
+                        retried = true;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Ok(_) => break,
+                    Err(error) => {
+                        tracing::warn!(code = error.code(), "agent queue temporarily unavailable");
                         break;
                     }
                 }
@@ -286,7 +304,11 @@ impl Worker {
         }
         tracing::info!(active = jobs.len(), "agent Worker draining");
         if tokio::time::timeout(DRAIN_LIMIT, async {
-            while jobs.join_next().await.is_some() {}
+            while let Some(result) = jobs.join_next().await {
+                if let Err(error) = result {
+                    tracing::error!(%error, "agent execution task stopped during drain");
+                }
+            }
         })
         .await
         .is_err()
@@ -297,27 +319,56 @@ impl Worker {
             );
             jobs.abort_all();
         }
-        Ok(())
     }
 
     async fn execute(&self, run: Run, claim: Uuid) {
-        run_with_lease(&self.db, &run, async {
+        let outcome = run_with_lease(&self.db, &run, async {
             if let Err(error) = self.drive(&run, claim).await
                 && !matches!(error, Error::LostLease)
             {
                 let code = error.run_code();
-                if let Err(error) =
-                    db::finish(&self.db, &run, "failed", None, Some(code), &[]).await
-                    && !matches!(error, Error::LostLease)
-                {
-                    tracing::warn!(run_id=%run.id, "failed to persist run result");
+                for delay in [0, 50, 150] {
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    match db::finish(&self.db, &run, "failed", None, Some(code), &[]).await {
+                        Ok(()) | Err(Error::LostLease) => break,
+                        Err(error) if matches!(error, Error::Unavailable) && delay < 150 => {}
+                        Err(error) => {
+                            tracing::warn!(run_id=%run.id, epoch=run.lease_epoch,
+                                run_error=code, storage_error=error.code(), "failed to persist run result");
+                            break;
+                        }
+                    }
                 }
             }
         })
         .await;
+        match outcome {
+            LeaseOutcome::Completed => {}
+            LeaseOutcome::RenewalFailed(error) => {
+                tracing::warn!(run_id=%run.id, epoch=run.lease_epoch, code=error.code(), "agent run lease renewal stopped");
+            }
+            LeaseOutcome::Deadline => {
+                tracing::info!(run_id=%run.id, epoch=run.lease_epoch, "agent run deadline reached");
+                if let Err(error) = db::expire_lease(&self.db, &run).await {
+                    tracing::warn!(run_id=%run.id, code=error.code(), "agent run deadline will be finalized by a queue scan");
+                }
+            }
+        }
     }
 
     async fn credential(&self, run: &Run, claim: Uuid) -> Result<Credential, Error> {
+        for delay in [100, 250] {
+            match self.read_credential(run, claim).await {
+                Err(Error::Unavailable) => tokio::time::sleep(Duration::from_millis(delay)).await,
+                result => return result,
+            }
+        }
+        self.read_credential(run, claim).await
+    }
+
+    async fn read_credential(&self, run: &Run, claim: Uuid) -> Result<Credential, Error> {
         let response = self
             .tools
             .client
@@ -1798,10 +1849,10 @@ fn calendar(
     ]
     .get(week_start as usize)
     .copied()
-    .ok_or(Error::Unavailable)?;
+    .ok_or(Error::InvalidCalendar)?;
     Ok(business::Calendar {
         received_at,
-        timezone: timezone.parse().map_err(|_| Error::Unavailable)?,
+        timezone: timezone.parse().map_err(|_| Error::InvalidCalendar)?,
         week,
         turn,
         revision,

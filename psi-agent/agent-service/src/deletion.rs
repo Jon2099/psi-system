@@ -82,8 +82,12 @@ pub async fn archive(db: &PgPool, archive: &PgPool, marker: &Marker) -> Result<(
             .await?;
     }
     tx.commit().await?;
-    sqlx::query("update agent_delete_log set archived_at=clock_timestamp() where id=$1 and archived_at is null")
-        .bind(marker.id).execute(db).await?;
+    if let Err(error) = sqlx::query("update agent_delete_log set archived_at=clock_timestamp() where id=$1 and archived_at is null")
+        .bind(marker.id).execute(db).await
+    {
+        tracing::warn!(marker_id=%marker.id, "agent deletion archive committed but acknowledgement must retry");
+        return Err(error.into());
+    }
     Ok(())
 }
 

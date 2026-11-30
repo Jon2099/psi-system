@@ -118,6 +118,10 @@ impl Feed {
         )))
     }
 
+    pub fn enabled(&self) -> bool {
+        self.remote.is_some()
+    }
+
     pub fn model_updates(&self) -> impl Stream<Item = Result<Arc<str>>> + '_ {
         stream! {
             let (Some(remote), Some(data_id)) = (&self.remote, &self.models_data_id) else {

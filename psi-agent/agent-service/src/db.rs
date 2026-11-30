@@ -18,6 +18,12 @@ use uuid::Uuid;
 pub type Result<T> = std::result::Result<T, Error>;
 pub const ACTIVE: [&str; 2] = ["queued", "running"];
 pub const DEADLINE_SECS: i64 = 60;
+pub const MAX_MODEL_ATTEMPTS: usize = 8;
+const HISTORY_TOOL_BUDGET: i64 = 8;
+const SUBJECT_SUBMITS_PER_MINUTE: i32 = 20;
+const SUBJECT_PENDING_LIMIT: i64 = 12;
+const TENANT_STREAM_LIMIT: i64 = 64;
+const SUBJECT_STREAM_LIMIT: i64 = 8;
 pub const CHANNEL_PURCHASE_CONTRACT: i16 = 3;
 pub const CLARIFICATION_CONTRACT: i16 = 4;
 pub const PAIRED_CATALOGUE_CONTRACT: i16 = 5;
@@ -36,27 +42,15 @@ pub const ANALYSIS_CONTRACT: i16 = 17;
 pub const RECALL_EXPLANATION_CONTRACT: i16 = 18;
 pub const BUSINESS_EXPLANATION_CONTRACT: i16 = 19;
 pub const CURRENT_CONTRACT: i16 = BUSINESS_EXPLANATION_CONTRACT;
-pub const SUPPORTED_CONTRACTS: &[i16] = &[
-    1,
-    2,
-    CHANNEL_PURCHASE_CONTRACT,
-    CLARIFICATION_CONTRACT,
-    PAIRED_CATALOGUE_CONTRACT,
-    METRIC_SCOPE_CONTRACT,
-    TOOL_SEND_CONTRACT,
-    LOSS_DETAILS_CONTRACT,
-    PURCHASE_CANDIDATES_CONTRACT,
-    PURCHASE_PAYMENT_ENTRY_CONTRACT,
-    INVENTORY_FOLLOWUP_CONTRACT,
-    INVENTORY_GROUPING_CONTRACT,
-    HISTORY_RECALL_CONTRACT,
-    TASK_VERSION_CONTRACT,
-    CONDITION_SOURCES_CONTRACT,
-    OUTSTANDING_ITEMS_CONTRACT,
-    ANALYSIS_CONTRACT,
-    RECALL_EXPLANATION_CONTRACT,
-    CURRENT_CONTRACT,
-];
+pub const SUPPORTED_CONTRACTS: &[i16] = &{
+    let mut versions = [0; CURRENT_CONTRACT as usize];
+    let mut index = 0;
+    while index < versions.len() {
+        versions[index] = index as i16 + 1;
+        index += 1;
+    }
+    versions
+};
 
 #[derive(Clone, sqlx::FromRow, Serialize)]
 pub struct Accepted {
@@ -207,7 +201,7 @@ pub async fn admit(db: &PgPool, user: &Principal, item: Admission<'_>) -> Result
         .with_timezone(&timezone.parse::<Tz>().map_err(|_| Error::Unavailable)?)
         .date_naive();
     let previous_period = previous_accounting_period(&periods.0, day);
-    available(&mut tx, user, "submit", 20).await?;
+    available(&mut tx, user, "submit", SUBJECT_SUBMITS_PER_MINUTE).await?;
     let (queued, pending): (i64, i64) = sqlx::query_as(
         "select count(*) filter (where r.status='queued'),
                 count(*) filter (where c.issuer=$2 and c.subject=$3)
@@ -222,7 +216,7 @@ pub async fn admit(db: &PgPool, user: &Principal, item: Admission<'_>) -> Result
     if queued >= i64::from(queue_limit) {
         return Err(Error::Busy);
     }
-    if pending >= 12 {
+    if pending >= SUBJECT_PENDING_LIMIT {
         return Err(Error::SubjectBusy);
     }
     let turn_seq = sqlx::query_scalar(
@@ -300,8 +294,15 @@ pub struct Run {
     pub model_route: Option<Json<Routing>>,
 }
 
-pub async fn claim_with_route(db: &PgPool, route: &Routing) -> Result<Option<(Run, Uuid)>> {
-    claim_compatible(db, SUPPORTED_CONTRACTS, Some(route)).await
+pub enum Claim {
+    Acquired(Box<(Run, Uuid)>),
+    Retry,
+    Empty,
+    TenantBusy(Uuid),
+}
+
+pub async fn claim_with_route(db: &PgPool, route: &Routing) -> Result<Claim> {
+    claim_ready(db, SUPPORTED_CONTRACTS, Some(route)).await
 }
 
 #[cfg(test)]
@@ -309,17 +310,44 @@ pub async fn claim(db: &PgPool) -> Result<Option<(Run, Uuid)>> {
     claim_compatible(db, SUPPORTED_CONTRACTS, None).await
 }
 
+#[cfg(test)]
 async fn claim_compatible(
     db: &PgPool,
     supported: &[i16],
     route: Option<&Routing>,
 ) -> Result<Option<(Run, Uuid)>> {
+    Ok(match claim_ready(db, supported, route).await? {
+        Claim::Acquired(work) => Some(*work),
+        _ => None,
+    })
+}
+
+async fn claim_ready(db: &PgPool, supported: &[i16], route: Option<&Routing>) -> Result<Claim> {
+    const MAX_SKIPPED_TENANTS: usize = 8;
+    let mut skipped = Vec::new();
+    while skipped.len() < MAX_SKIPPED_TENANTS {
+        match claim_candidate(db, supported, route, &skipped).await? {
+            Claim::TenantBusy(org) => skipped.push(org),
+            Claim::Empty if !skipped.is_empty() => return Ok(Claim::Retry),
+            result => return Ok(result),
+        }
+    }
+    Ok(Claim::Retry)
+}
+
+async fn claim_candidate(
+    db: &PgPool,
+    supported: &[i16],
+    route: Option<&Routing>,
+    skipped: &[Uuid],
+) -> Result<Claim> {
     let mut tx = db.begin().await?;
-    let item: Option<(Uuid, Uuid, Uuid, i32)> = sqlx::query_as(
-        "select c.id,c.org_id,r.id,q.active_limit from agent_run r
+    let item: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "select c.id,c.org_id,r.id from agent_run r
          join agent_conversation c on c.id=r.conversation_id
          join agent_tenant q on q.org_id=c.org_id
          where c.deleted_at is null and r.status in ('queued','running')
+           and not (c.org_id=any($2))
            and not exists (select 1 from agent_run earlier where earlier.conversation_id=r.conversation_id
              and earlier.turn_seq<r.turn_seq and earlier.status in ('queued','running'))
            and (r.contract_version=any($1) or r.deadline<=clock_timestamp())
@@ -327,10 +355,10 @@ async fn claim_compatible(
            or r.status='queued' and (r.deadline<=clock_timestamp() or
             (select count(*) from agent_tenant_slot s where s.org_id=c.org_id)<q.active_limit))
          order by q.last_claim_order nulls first,r.received_at,r.id
-         for update of c skip locked for no key update of q skip locked limit 1")
-        .bind(supported).fetch_optional(&mut *tx).await?;
-    let Some((conversation, org, run_id, limit)) = item else {
-        return Ok(None);
+         for update of c skip locked limit 1")
+        .bind(supported).bind(skipped).fetch_optional(&mut *tx).await?;
+    let Some((conversation, org, run_id)) = item else {
+        return Ok(Claim::Empty);
     };
     let head = sqlx::query(
         "select r.*,c.org_id,c.issuer,c.subject,r.deadline<=clock_timestamp() as expired,
@@ -342,11 +370,11 @@ async fn claim_compatible(
     .fetch_optional(&mut *tx)
     .await?;
     let Some(head) = head else {
-        return Ok(None);
+        return Ok(Claim::Retry);
     };
     let id: Uuid = head.try_get("id")?;
     if id != run_id || !head.try_get::<bool, _>("claimable")? {
-        return Ok(None);
+        return Ok(Claim::Retry);
     }
     let contract_version: i16 = head.try_get("contract_version")?;
     let compatible = supported.contains(&contract_version);
@@ -362,22 +390,12 @@ async fn claim_compatible(
         finish_sql(&mut tx, id, "failed", None, Some(code)).await?;
         tx.commit().await?;
         crate::queue::publish();
-        return Ok(None);
+        return Ok(Claim::Retry);
     }
     if !compatible {
-        return Ok(None);
+        return Ok(Claim::Retry);
     }
     let state: &str = head.try_get("status")?;
-    if state == "queued" {
-        let active: i64 =
-            sqlx::query_scalar("select count(*) from agent_tenant_slot where org_id=$1")
-                .bind(org)
-                .fetch_one(&mut *tx)
-                .await?;
-        if active >= i64::from(limit) {
-            return Ok(None);
-        }
-    }
     let mut run = match Run::from_row(&head) {
         Ok(run) if run.receipts.is_object() => run,
         Err(sqlx::Error::ColumnDecode { .. }) | Ok(_) => {
@@ -385,10 +403,33 @@ async fn claim_compatible(
             finish_sql(&mut tx, id, "failed", None, Some("RUN_CHECKPOINT_INVALID")).await?;
             tx.commit().await?;
             crate::queue::publish();
-            return Ok(None);
+            return Ok(Claim::Retry);
         }
         Err(error) => return Err(error.into()),
     };
+    // Lock the tenant only for slot allocation and fairness accounting. The
+    // candidate's slot count is a hint. This count runs under the same lock
+    // as quota changes and the trigger, with a fresh statement snapshot.
+    let limit: Option<i32> = sqlx::query_scalar(
+        "select active_limit from agent_tenant where org_id=$1 for no key update skip locked",
+    )
+    .bind(org)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(limit) = limit else {
+        return Ok(Claim::TenantBusy(org));
+    };
+    if state == "queued" {
+        let full: bool =
+            sqlx::query_scalar("select count(*) >= $2 from agent_tenant_slot where org_id=$1")
+                .bind(org)
+                .bind(i64::from(limit))
+                .fetch_one(&mut *tx)
+                .await?;
+        if full {
+            return Ok(Claim::TenantBusy(org));
+        }
+    }
     let claim = Uuid::new_v4();
     let claimed: Option<(i64, Option<Json<Routing>>)> = sqlx::query_as(
         "update agent_run r set status='running',lease_epoch=lease_epoch+1,claim_digest=$2,
@@ -405,7 +446,7 @@ async fn claim_compatible(
     .fetch_optional(&mut *tx)
     .await?;
     let Some((epoch, stored)) = claimed else {
-        return Ok(None);
+        return Ok(Claim::Retry);
     };
     run.lease_epoch = epoch;
     run.model_route = stored;
@@ -417,7 +458,7 @@ async fn claim_compatible(
     .await?;
     event(&mut tx, id, "progress", json!({"stage":"planning"})).await?;
     tx.commit().await?;
-    Ok(Some((run, claim)))
+    Ok(Claim::Acquired(Box::new((run, claim))))
 }
 
 pub(crate) async fn fence(db: &mut PgConnection, run: &Run) -> Result<()> {
@@ -476,17 +517,45 @@ pub async fn renew(db: &PgPool, run: &Run) -> Result<()> {
     Ok(())
 }
 
+pub async fn expire_lease(db: &PgPool, run: &Run) -> Result<()> {
+    let mut tx = db.begin().await?;
+    let conversation = sqlx::query_scalar::<_, Uuid>(
+        "select id from agent_conversation where id=$1 and deleted_at is null for update",
+    )
+    .bind(run.conversation_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if conversation.is_none() {
+        return Ok(());
+    }
+    let expired = sqlx::query_scalar::<_, Uuid>(
+        "select id from agent_run where id=$1 and status='running' and lease_epoch=$2
+         and deadline<=clock_timestamp() for update",
+    )
+    .bind(run.id)
+    .bind(run.lease_epoch)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(id) = expired {
+        finish_sql(&mut tx, id, "failed", None, Some("RUN_DEADLINE")).await?;
+        tx.commit().await?;
+        crate::queue::publish();
+    }
+    Ok(())
+}
+
 pub async fn reserve_history(db: &PgPool, run: &Run) -> Result<bool> {
     let mut tx = db.begin().await?;
     fence(&mut tx, run).await?;
-    if crate::tool_ledger::occupied(&mut tx, run).await? >= 8 {
+    if crate::tool_ledger::occupied(&mut tx, run).await? >= HISTORY_TOOL_BUDGET {
         return Ok(false);
     }
     let charged = sqlx::query(
         "update agent_run set history_attempts=history_attempts+1,
-        tool_attempts=tool_attempts+1 where id=$1 and history_attempts<6 and tool_attempts<8",
+        tool_attempts=tool_attempts+1 where id=$1 and history_attempts<6 and tool_attempts<$2",
     )
     .bind(run.id)
+    .bind(HISTORY_TOOL_BUDGET)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -553,15 +622,18 @@ pub async fn reserve_model(
     let charged = sqlx::query(match stage {
         ModelStage::Intent => {
             "update agent_run set model_attempts=model_attempts+1
-            where id=$1 and model_attempts-explanation_attempts<(model_route->>'attempts')::integer"
+            where id=$1 and model_attempts<$2
+              and model_attempts-explanation_attempts<(model_route->>'attempts')::integer"
         }
         ModelStage::Explanation => {
             "update agent_run set model_attempts=model_attempts+1,
             explanation_attempts=explanation_attempts+1
-            where id=$1 and explanation_attempts<(model_route->>'attempts')::integer"
+            where id=$1 and model_attempts<$2
+              and explanation_attempts<(model_route->>'attempts')::integer"
         }
     })
     .bind(run.id)
+    .bind(MAX_MODEL_ATTEMPTS as i32)
     .execute(&mut *tx)
     .await?;
     if charged.rows_affected() != 1 {
@@ -779,7 +851,7 @@ impl StreamLease {
         .bind(user.subject)
         .fetch_one(&mut *tx)
         .await?;
-        if company >= 64 || person >= 8 {
+        if company >= TENANT_STREAM_LIMIT || person >= SUBJECT_STREAM_LIMIT {
             return Err(Error::Busy);
         }
         let id = Uuid::new_v4();
@@ -802,49 +874,61 @@ impl StreamLease {
 impl Drop for StreamLease {
     fn drop(&mut self) {
         let (id, db) = (self.id, self.db.clone());
-        tokio::spawn(async move {
-            let _ = sqlx::query("delete from agent_stream_lease where id=$1")
-                .bind(id)
-                .execute(&db)
-                .await;
-        });
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = sqlx::query("delete from agent_stream_lease where id=$1")
+                    .bind(id)
+                    .execute(&db)
+                    .await;
+            });
+        }
     }
 }
 
 pub async fn maintenance(db: &PgPool) -> Result<()> {
+    const BATCH_LIMIT: i64 = 250;
     let statements = [
-        "delete from agent_stream_lease where id in
-         (select id from agent_stream_lease where expires_at<=clock_timestamp() limit 250)",
-        "delete from agent_proof_replay where (jkt,jti_digest) in
-         (select jkt,jti_digest from agent_proof_replay where expires_at<=clock_timestamp() limit 250)",
-        "delete from agent_activity where (org_id,issuer,subject,operation,bucket) in
-         (select org_id,issuer,subject,operation,bucket from agent_activity where updated_at<clock_timestamp()-interval '1 day' limit 250)",
-        "delete from agent_tenant_activity where (org_id,operation,bucket) in
+        ("stream_leases", "delete from agent_stream_lease where id in
+         (select id from agent_stream_lease where expires_at<=clock_timestamp() limit $1)"),
+        ("proof_replay", "delete from agent_proof_replay where (jkt,jti_digest) in
+         (select jkt,jti_digest from agent_proof_replay where expires_at<=clock_timestamp() limit $1)"),
+        ("subject_activity", "delete from agent_activity where (org_id,issuer,subject,operation,bucket) in
+         (select org_id,issuer,subject,operation,bucket from agent_activity where updated_at<clock_timestamp()-interval '1 day' limit $1)"),
+        ("tenant_activity", "delete from agent_tenant_activity where (org_id,operation,bucket) in
          (select org_id,operation,bucket from agent_tenant_activity
-          where bucket<floor(extract(epoch from clock_timestamp())/60)-1440 limit 250)",
-        "delete from agent_subject_model_usage where (org_id,issuer,subject,day_utc) in
+          where bucket<floor(extract(epoch from clock_timestamp())/60)-1440 limit $1)"),
+        ("subject_model_usage", "delete from agent_subject_model_usage where (org_id,issuer,subject,day_utc) in
          (select org_id,issuer,subject,day_utc from agent_subject_model_usage
-          where day_utc<(clock_timestamp() at time zone 'UTC')::date-90 limit 250)",
-        "delete from agent_event where (run_id,seq) in
+          where day_utc<(clock_timestamp() at time zone 'UTC')::date-90 limit $1)"),
+        ("events", "delete from agent_event where (run_id,seq) in
          (select run_id,seq from agent_event where created_at<statement_timestamp()-interval '7 days'
-          order by created_at,run_id,seq limit 250 for update skip locked)",
-        "delete from agent_command where (conversation_id,key) in
+          order by created_at,run_id,seq limit $1 for update skip locked)"),
+        ("commands", "delete from agent_command where (conversation_id,key) in
          (select k.conversation_id,k.key from agent_command k join agent_run r on r.id=k.run_id
-          where r.received_at<clock_timestamp()-interval '30 days' limit 250)",
-        "update agent_run set receipts='{}' where id in
-         (select id from agent_run where finished_at<clock_timestamp()-interval '90 days' and receipts<>'{}' limit 250)",
-        "delete from agent_tool_batch where (run_id,step_no) in
+          where r.received_at<clock_timestamp()-interval '30 days' limit $1)"),
+        ("run_receipts", "update agent_run set receipts='{}' where id in
+         (select id from agent_run where finished_at<clock_timestamp()-interval '90 days' and receipts<>'{}' limit $1)"),
+        ("tool_batches", "delete from agent_tool_batch where (run_id,step_no) in
          (select b.run_id,b.step_no from agent_tool_batch b join agent_run r on r.id=b.run_id
-          where r.finished_at<clock_timestamp()-interval '90 days' limit 250)",
-        "delete from agent_model_attempt where (run_id,stage,target) in
+          where r.finished_at<clock_timestamp()-interval '90 days' limit $1)"),
+        ("model_attempts", "delete from agent_model_attempt where (run_id,stage,target) in
          (select a.run_id,a.stage,a.target from agent_model_attempt a join agent_run r on r.id=a.run_id
           where a.started_at<clock_timestamp()-interval '90 days'
-            and r.finished_at<clock_timestamp()-interval '90 days' limit 250)",
-        "delete from agent_conversation where id in (select id from agent_conversation
-         where deleted_at<clock_timestamp()-interval '30 days' limit 250)",
+            and r.finished_at<clock_timestamp()-interval '90 days' limit $1)"),
+        ("conversations", "delete from agent_conversation where id in (select id from agent_conversation
+         where deleted_at<clock_timestamp()-interval '30 days' limit $1)"),
     ];
-    for statement in statements {
-        sqlx::query(statement).execute(db).await?;
+    for (operation, statement) in statements {
+        let affected = sqlx::query(statement)
+            .bind(BATCH_LIMIT)
+            .execute(db)
+            .await?
+            .rows_affected();
+        if affected == BATCH_LIMIT as u64 {
+            tracing::warn!(operation, affected, "agent maintenance batch filled");
+        } else if affected > 0 {
+            tracing::debug!(operation, affected, "agent maintenance batch processed");
+        }
         tokio::task::yield_now().await;
     }
     Ok(())
@@ -1457,7 +1541,10 @@ mod contract_tests {
         let original = serde_json::from_value::<Routing>(original).unwrap();
         let revised = serde_json::from_value::<Routing>(revised).unwrap();
 
-        let (run, _) = claim_with_route(&db, &original).await.unwrap().unwrap();
+        let (run, _) = claim_compatible(&db, SUPPORTED_CONTRACTS, Some(&original))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((run.id, run.lease_epoch), (id, 1));
         assert!(run.model_route.as_deref() == Some(&original));
         sqlx::query("update agent_run set lease_until=clock_timestamp() where id=$1")
@@ -1465,14 +1552,20 @@ mod contract_tests {
             .execute(&db)
             .await
             .unwrap();
-        let (taken, _) = claim_with_route(&db, &revised).await.unwrap().unwrap();
+        let (taken, _) = claim_compatible(&db, SUPPORTED_CONTRACTS, Some(&revised))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((taken.id, taken.lease_epoch), (id, 2));
         assert!(taken.model_route.as_deref() == Some(&original));
 
         finish(&db, &taken, "completed", None, None, &[])
             .await
             .unwrap();
-        let (run, _) = claim_with_route(&db, &revised).await.unwrap().unwrap();
+        let (run, _) = claim_compatible(&db, SUPPORTED_CONTRACTS, Some(&revised))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!((run.id, run.lease_epoch), (next, 1));
         assert!(run.model_route.as_deref() == Some(&revised));
     }
@@ -1601,6 +1694,35 @@ mod contract_tests {
         .await
         .unwrap();
         assert_eq!(counts, (2, 1, 310));
+
+        sqlx::query(
+            "update agent_run set model_attempts=$2,explanation_attempts=3,
+            model_route=jsonb_set(model_route,'{attempts}',to_jsonb($3::integer)) where id=$1",
+        )
+        .bind(run.id)
+        .bind(MAX_MODEL_ATTEMPTS as i32 - 1)
+        .bind(MAX_MODEL_ATTEMPTS as i32)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(
+            reserve_model(&db, &run, ModelStage::Explanation, "last", 0, tokens)
+                .await
+                .unwrap()
+        );
+        for stage in [ModelStage::Intent, ModelStage::Explanation] {
+            assert!(matches!(
+                reserve_model(&db, &run, stage, "over-limit", 0, tokens).await,
+                Err(Error::Budget)
+            ));
+            assert!(
+                !attempted_models(&db, &run, stage)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|target| target == "over-limit")
+            );
+        }
     }
 
     #[sqlx::test(migrations = "./migrations")]
@@ -1677,6 +1799,60 @@ mod contract_tests {
         assert_eq!(claim(&db).await.unwrap().unwrap().0.id, first_runs[2]);
         quota_change.rollback().await.unwrap();
         assert_eq!(claim(&db).await.unwrap().unwrap().0.id, second_runs[1]);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires an isolated local PostgreSQL instance with database creation enabled"]
+    async fn blocked_run_leaves_same_tenant_claimable_and_deadline_releases_slot(db: PgPool) {
+        let org = Uuid::new_v4();
+        sqlx::query("insert into agent_tenant(org_id) values($1)")
+            .bind(org)
+            .execute(&db)
+            .await
+            .unwrap();
+        let first = conversation(&db, org).await;
+        let second = conversation(&db, org).await;
+        let blocked = queued(&db, first, 1, CURRENT_CONTRACT, None).await;
+        let ready = queued(&db, second, 1, CURRENT_CONTRACT, None).await;
+        let mut holder = db.begin().await.unwrap();
+        let holder_pid: i32 =
+            sqlx::query_scalar("select pg_backend_pid() from agent_run where id=$1 for update")
+                .bind(blocked)
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap();
+        let other_db = db.clone();
+        let waiting = tokio::spawn(async move { claim(&other_db).await.unwrap().unwrap().0 });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !sqlx::query_scalar::<_, bool>("select exists(select 1 from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid)))")
+                .bind(holder_pid).fetch_one(&db).await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("first claim must be waiting for the run lock");
+        let (mut run, _) = claim(&db).await.unwrap().unwrap();
+        assert_eq!(run.id, ready);
+        holder.commit().await.unwrap();
+        assert_eq!(waiting.await.unwrap().id, blocked);
+
+        sqlx::query(
+            "update agent_run set deadline=clock_timestamp()-interval '1 second' where id=$1",
+        )
+        .bind(ready)
+        .execute(&db)
+        .await
+        .unwrap();
+        run.lease_epoch -= 1;
+        expire_lease(&db, &run).await.unwrap();
+        assert_eq!(delivery_state(&db, ready).await["status"], "running");
+        run.lease_epoch += 1;
+        expire_lease(&db, &run).await.unwrap();
+        assert_eq!(delivery_state(&db, ready).await["slots"], 0);
+        let code: String = sqlx::query_scalar("select error_code from agent_run where id=$1")
+            .bind(ready)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(code, "RUN_DEADLINE");
     }
 
     #[sqlx::test(migrations = "./migrations")]

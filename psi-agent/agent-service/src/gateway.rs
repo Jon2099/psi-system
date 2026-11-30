@@ -642,23 +642,16 @@ async fn response_json(response: reqwest::Response, id: u32) -> Result<Value, Er
     if let Some(result) = message.get("result") {
         return Ok(result.clone());
     }
-    match message["error"]["message"].as_str().unwrap_or_default() {
-        "AUTHORIZATION_REQUIRED" | "UNAUTHENTICATED" | "INVALID_TOKEN" => Err(Error::Unauthorized),
-        "FORBIDDEN" | "PERMISSION_DENIED" | "SCOPE_DENIED" => Err(Error::Forbidden),
-        "RESOURCE_NOT_VISIBLE" | "NOT_FOUND" => Err(Error::Hidden),
-        "WAREHOUSE_SCOPE_UNAVAILABLE" => Err(Error::WarehouseScopeUnavailable),
-        "SNAPSHOT_EXPIRED" | "REPORT_EXPIRED" => Err(Error::Gone("SNAPSHOT_EXPIRED")),
-        "CURSOR_EXPIRED" => Err(Error::Gone("CURSOR_EXPIRED")),
-        "SOURCE_NOT_CONNECTED" => Err(Error::SourceMissing),
-        "HISTORY_NOT_COVERED" => Err(Error::HistoryNotCovered),
-        "HISTORY_PROJECTION_PENDING" => Err(Error::HistoryPending),
-        _ => Err(Error::Unavailable),
-    }
+    Err(message["error"]["message"]
+        .as_str()
+        .and_then(Error::from_source_code)
+        .unwrap_or(Error::Unavailable))
 }
 
 async fn sse_reply(mut response: reqwest::Response, id: u32) -> Result<Value, Error> {
     let mut buffer = Vec::new();
     let mut frame = Vec::new();
+    let mut scanned = 0;
     let mut total = 0;
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unavailable)? {
         if chunk.len() > MAX_RESPONSE - total {
@@ -667,7 +660,7 @@ async fn sse_reply(mut response: reqwest::Response, id: u32) -> Result<Value, Er
         total += chunk.len();
         buffer.extend_from_slice(&chunk);
         let mut consumed = 0;
-        for (index, byte) in buffer.iter().enumerate() {
+        for (index, byte) in buffer.iter().enumerate().skip(scanned) {
             if *byte != b'\n' {
                 continue;
             }
@@ -692,6 +685,7 @@ async fn sse_reply(mut response: reqwest::Response, id: u32) -> Result<Value, Er
             }
         }
         buffer.drain(..consumed);
+        scanned = buffer.len();
     }
     Err(Error::Unavailable)
 }
@@ -701,6 +695,55 @@ mod tests {
     use super::*;
     use axum::extract::Path;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn sse_reply_handles_fragmented_events_and_rejects_oversized_or_incomplete_responses() {
+        let app = Router::new().route(
+            "/{scenario}",
+            get(|Path(scenario): Path<String>| async move {
+                let chunks = match scenario.as_str() {
+                    "fragmented" => vec![
+                        b": keepalive\r\n\r\nda".to_vec(),
+                        b"ta: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":2,\"result\":{}}\r".to_vec(),
+                        b"\n\r\n".to_vec(),
+                    ],
+                    "incomplete" => {
+                        vec![b"data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}".to_vec()]
+                    }
+                    _ => vec![vec![b' '; MAX_RESPONSE], b"\n".to_vec()],
+                };
+                let stream = async_stream::stream! {
+                    for chunk in chunks {
+                        yield Ok::<_, std::convert::Infallible>(chunk);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(stream),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::transport::client_builder().build().unwrap();
+        for scenario in ["fragmented", "incomplete", "oversized"] {
+            let response = client
+                .get(format!("http://{address}/{scenario}"))
+                .send()
+                .await
+                .unwrap();
+            match scenario {
+                "fragmented" => assert_eq!(response_json(response, 2).await.unwrap(), json!({})),
+                _ => assert!(matches!(
+                    response_json(response, 2).await,
+                    Err(Error::Unavailable)
+                )),
+            }
+        }
+        server.abort();
+    }
 
     #[tokio::test]
     async fn authorization_runs_after_the_handshake_and_before_the_tool_request() {

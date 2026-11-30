@@ -269,16 +269,19 @@ mod tests {
         let claim_pool = pool.clone();
         let claiming =
             tokio::spawn(async move { db::claim(&claim_pool).await.unwrap().unwrap().0 });
-        let claimer_pid = wait_for_block(holder_pid).await;
+        wait_for_block(holder_pid).await;
         let expansion = publish(
             1,
             BTreeMap::from([(first.to_string(), 16), (second.to_string(), 12)]),
         );
-        wait_for_block(claimer_pid).await;
+        tokio::time::timeout(Duration::from_secs(2), expansion)
+            .await
+            .expect("a locked run must not hold up quota publication")
+            .unwrap()
+            .unwrap();
         holder.commit().await.unwrap();
         let claimed = claiming.await.unwrap();
         assert_eq!(claimed.id, first_run);
-        expansion.await.unwrap().unwrap();
         db::finish(&pool, &claimed, "completed", None, None, &[])
             .await
             .unwrap();

@@ -51,6 +51,7 @@ services:
     user: "${PSI_RUN_USER}"
     command: [api]
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
       <<: [*agent-common, *agent-redis, *agent-restore]
       PSI_AGENT_STARTUP_FILES_DIGEST: ${PSI_AGENT_API_STARTUP_FILES_DIGEST:-}

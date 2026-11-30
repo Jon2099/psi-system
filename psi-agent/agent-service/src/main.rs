@@ -9,6 +9,7 @@ mod db;
 mod deletion;
 mod gateway;
 mod history;
+mod lifecycle;
 mod model;
 mod policy;
 mod purchase;
