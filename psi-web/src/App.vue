@@ -954,12 +954,21 @@ const writeOrganizations = scopedWriter('account', 'psi')
           <span>财务权限</span>
         </button>
         <button v-if="financeOperationsAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'finance' && psiModule === 'finance-operations' ? 'page' : undefined"
-          @click="chooseDomain('finance', 'finance-operations')">财务办理</button>
+          @click="chooseDomain('finance', 'finance-operations')">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2Z" /><path d="M9 8h6M9 12h6M9 16h4" /></svg>
+          <span>财务办理</span>
+        </button>
 
         <button v-if="warehouseAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && psiModule === 'warehouse' ? 'page' : undefined"
-          @click="chooseDomain('psi', 'warehouse')">仓储作业</button>
+          @click="chooseDomain('psi', 'warehouse')">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9.5 12 4l9 5.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9.5Z" /><path d="M7 21v-8h10v8M7 17h10" /></svg>
+          <span>仓储作业</span>
+        </button>
         <button v-if="qualityAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && psiModule === 'quality' ? 'page' : undefined"
-          @click="chooseDomain('psi', 'quality')">质量管理</button>
+          @click="chooseDomain('psi', 'quality')">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1" /><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" /><path d="m9 14 2 2 4-4" /></svg>
+          <span>质量管理</span>
+        </button>
 
         <button v-if="enterpriseAdminLinks.length || inAccess && !accessLanding && domain !== 'account'" type="button"
           :aria-current="inAccess && !accessLanding && domain !== 'account' ? 'page' : undefined" @click="openEnterpriseAdmin">
