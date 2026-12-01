@@ -686,6 +686,54 @@ fn metric_clarification_carries_the_named_scope_and_original_week_across_a_later
 }
 
 #[test]
+fn metric_reply_merges_scope_changes_with_a_legacy_plan_and_keeps_their_origins() {
+    let warehouse = Uuid::new_v4();
+    let pending = window_plan(
+        "看看纯牛奶上周的情况",
+        None,
+        Filters {
+            warehouse_ids: vec![warehouse],
+            ..Default::default()
+        },
+    );
+    assert!(pending.awaiting_inventory_metric && pending.lookup.is_some());
+    let mut saved = serde_json::to_value(&pending).unwrap();
+    saved.as_object_mut().unwrap().remove("condition_sources");
+    let saved: Plan = serde_json::from_value(saved).unwrap();
+    let mut reply = window_plan(
+        "净报损，取消商品筛选，按仓库拆开",
+        Some(&saved),
+        Filters {
+            warehouse_ids: vec![Uuid::new_v4()],
+            ..Default::default()
+        },
+    );
+    let base = Uuid::new_v4();
+    reply.bind_task(Uuid::new_v4(), Some((base, &saved)));
+    assert_eq!(reply.window, saved.window);
+    assert!(reply.lookup.is_none());
+    assert_eq!(reply.calls[0].args["warehouse_ids"], json!([warehouse]));
+    assert!(reply.calls[0].args.get("sku_ids").is_none() && reply.filters.clear_sku_filter);
+    assert_eq!(reply.calls[0].args["group_by"], "warehouse");
+    assert_eq!(
+        reply.condition_sources[&Condition::Warehouse],
+        Source::Inherited { run_id: Some(base) }
+    );
+    assert_eq!(
+        reply.condition_sources[&Condition::Window],
+        Source::Inherited { run_id: Some(base) }
+    );
+    assert_eq!(
+        reply.condition_sources[&Condition::Product],
+        Source::Message
+    );
+    assert_eq!(
+        reply.condition_sources[&Condition::Grouping],
+        Source::Message
+    );
+}
+
+#[test]
 fn metric_clarification_preserves_both_named_filters_and_resolves_the_period_once() {
     for question in [
         "看看上周仓库「华南」商品「纯牛奶」的情况",

@@ -1,5 +1,5 @@
-use super::{Answer, Filters, Input, Plan, Tool};
-use psi_agent_framework::task::Origin;
+use super::{Answer, Filters, Plan, Tool};
+use psi_agent_framework::task::{Origin, merge_condition};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -88,39 +88,58 @@ pub fn visible_sources(sources: &ConditionSources, answer: &Answer) -> PublicCon
         .collect()
 }
 
-pub(crate) fn pending_filter_sources(
-    current: &Filters,
-    pending: &Filters,
-    run_id: Uuid,
-) -> ConditionSources {
-    [
-        (
+impl Filters {
+    pub(super) fn warehouse_scope(&self) -> Option<(&[Uuid], bool)> {
+        (!self.warehouse_ids.is_empty() || self.clear_warehouse_filter)
+            .then_some((&self.warehouse_ids, self.clear_warehouse_filter))
+    }
+
+    pub(super) fn product_scope(&self) -> Option<(&[Uuid], bool)> {
+        (!self.sku_ids.is_empty() || self.clear_sku_filter)
+            .then_some((&self.sku_ids, self.clear_sku_filter))
+    }
+
+    /// The two scope flags are part of the persisted contract. An explicitly empty
+    /// scope survives subsequent turns, including ones with a personal default.
+    pub(crate) fn inherit(&mut self, prior: Option<&Self>, base: Option<Uuid>) -> ConditionSources {
+        let mut sources = ConditionSources::new();
+        let mut scope =
+            |field, current: Option<(&[Uuid], bool)>, previous: Option<(&[Uuid], bool)>| {
+                let (ids, cleared) = merge_condition(&mut sources, field, current, previous, base)
+                    .unwrap_or_default();
+                (ids.to_vec(), cleared)
+            };
+        (self.warehouse_ids, self.clear_warehouse_filter) = scope(
             Condition::Warehouse,
-            warehouse_given(current),
-            warehouse_given(pending),
-        ),
-        (
+            self.warehouse_scope(),
+            prior.and_then(Self::warehouse_scope),
+        );
+        (self.sku_ids, self.clear_sku_filter) = scope(
             Condition::Product,
-            product_given(current),
-            product_given(pending),
-        ),
-        (
+            self.product_scope(),
+            prior.and_then(Self::product_scope),
+        );
+        self.inventory_grouping = merge_condition(
+            &mut sources,
             Condition::Grouping,
-            current.inventory_grouping.is_some(),
-            pending.inventory_grouping.is_some(),
-        ),
-    ]
-    .into_iter()
-    .filter(|&(_, explicit, prior)| !explicit && prior)
-    .map(|(condition, _, _)| {
-        (
-            condition,
-            Source::Inherited {
-                run_id: Some(run_id),
-            },
+            self.inventory_grouping,
+            prior.and_then(|filters| filters.inventory_grouping),
+            base,
+        );
+        self.reference = merge_condition(
+            &mut sources,
+            Condition::Reference,
+            self.reference.as_ref(),
+            prior.and_then(|filters| filters.reference.as_ref()),
+            base,
         )
-    })
-    .collect()
+        .cloned();
+        // A payment statement belongs to the current request.
+        if self.payment_statement.is_some() {
+            sources.insert(Condition::PaymentStatement, Source::Message);
+        }
+        sources
+    }
 }
 
 impl Plan {
@@ -128,49 +147,12 @@ impl Plan {
         self.condition_sources.insert(condition, source);
     }
 
-    pub(super) fn mark_input_filters(&mut self, input: &Input, prior: Option<&Plan>) {
-        use Condition::*;
-        let filter = &input.context;
-        let inherited_inventory = prior.is_some_and(|plan| {
-            plan.calls.iter().any(|call| {
-                matches!(
-                    call.tool,
-                    Tool::InventoryPeriodSummary | Tool::InventoryEvidencePage
-                )
-            }) && self.intent.is_some_and(|intent| intent.inventory())
-        });
-        for (field, explicit, present) in [
-            (
-                Warehouse,
-                warehouse_given(filter),
-                warehouse_given(&self.filters) || inherited_inventory,
-            ),
-            (
-                Product,
-                product_given(filter),
-                product_given(&self.filters) || inherited_inventory,
-            ),
-            (
-                Grouping,
-                filter.inventory_grouping.is_some(),
-                self.filters.inventory_grouping.is_some() || inherited_inventory,
-            ),
-            (
-                Reference,
-                filter.reference.is_some(),
-                self.filters.reference.is_some(),
-            ),
-            (
-                PaymentStatement,
-                filter.payment_statement.is_some(),
-                self.filters.payment_statement.is_some(),
-            ),
-        ] {
-            if explicit {
-                self.mark(field, Source::Message);
-            } else if prior.is_some() && present {
-                self.mark(field, Source::inherited());
-            }
+    pub(super) fn apply_warehouse_preference(&mut self, warehouse: Option<Uuid>) {
+        if self.filters.warehouse_scope().is_none()
+            && let Some(warehouse) = warehouse
+        {
+            self.filters.warehouse_ids.push(warehouse);
+            self.mark(Condition::Warehouse, Source::Preference);
         }
     }
 
@@ -185,8 +167,8 @@ impl Plan {
             (Intent, self.intent.is_some()),
             (Window, self.window.is_some()),
             (Comparison, self.comparison.is_some()),
-            (Warehouse, warehouse_given(&self.filters)),
-            (Product, product_given(&self.filters)),
+            (Warehouse, self.filters.warehouse_scope().is_some()),
+            (Product, self.filters.product_scope().is_some()),
             (Grouping, self.filters.inventory_grouping.is_some()),
             (Ranking, self.rank_by.is_some()),
             (Reference, self.filters.reference.is_some()),
@@ -198,25 +180,15 @@ impl Plan {
         }
     }
 
-    pub(super) fn mark_inventory_defaults(&mut self) {
+    pub(super) fn mark_inventory_scope(&mut self, source: Source) {
         for field in [
             Condition::Warehouse,
             Condition::Product,
             Condition::Grouping,
         ] {
-            self.condition_sources
-                .entry(field)
-                .or_insert(Source::Default);
+            self.condition_sources.entry(field).or_insert(source);
         }
     }
-}
-
-fn warehouse_given(filters: &Filters) -> bool {
-    !filters.warehouse_ids.is_empty() || filters.clear_warehouse_filter
-}
-
-fn product_given(filters: &Filters) -> bool {
-    !filters.sku_ids.is_empty() || filters.clear_sku_filter
 }
 
 #[cfg(test)]

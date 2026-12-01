@@ -79,23 +79,6 @@ impl Filters {
     pub fn clears_scope(&self) -> bool {
         self.clear_warehouse_filter || self.clear_sku_filter
     }
-
-    pub(crate) fn inherit(&mut self, prior: &Self) {
-        if self.warehouse_ids.is_empty() && !self.clear_warehouse_filter {
-            self.warehouse_ids.clone_from(&prior.warehouse_ids);
-            self.clear_warehouse_filter = prior.clear_warehouse_filter;
-        }
-        if self.sku_ids.is_empty() && !self.clear_sku_filter {
-            self.sku_ids.clone_from(&prior.sku_ids);
-            self.clear_sku_filter = prior.clear_sku_filter;
-        }
-        if self.reference.is_none() {
-            self.reference = prior.reference.clone();
-        }
-        if self.inventory_grouping.is_none() {
-            self.inventory_grouping = prior.inventory_grouping;
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -166,8 +149,16 @@ pub fn inventory_scope_input(input: &Input, grouping_enabled: bool) -> Input {
             false
         })
         .collect::<String>();
-    if removed && incoming.text.trim().is_empty() {
-        incoming.text = "继续".into();
+    if removed {
+        // A scope clause can follow a short metric reply ("净报损，取消商品筛选").
+        let question = incoming.text.trim_end_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '，' | ',' | '；' | ';')
+        });
+        if question.is_empty() {
+            incoming.text = "继续".into();
+        } else {
+            incoming.text.truncate(question.len());
+        }
     }
     incoming
 }
@@ -717,11 +708,16 @@ impl Plan {
             self.catalogue_target(kind)
                 .or_else(|| previous.catalogue_target(kind))
         };
-        let warehouse = (self.filters.warehouse_ids.is_empty()
-            && !self.filters.clear_warehouse_filter)
+        let warehouse = self
+            .filters
+            .warehouse_scope()
+            .is_none()
             .then(|| pending(CatalogueKind::Warehouse))
             .flatten();
-        let product = (self.filters.sku_ids.is_empty() && !self.filters.clear_sku_filter)
+        let product = self
+            .filters
+            .product_scope()
+            .is_none()
             .then(|| pending(CatalogueKind::Product))
             .flatten();
         if warehouse.is_some() && self.catalogue_target(CatalogueKind::Warehouse).is_none() {
@@ -963,9 +959,8 @@ impl Plan {
 
     fn bind_inventory(&mut self, input: &Input, choosing: bool) {
         let input_text = input.text.trim();
-        let explicit_warehouse =
-            !input.context.warehouse_ids.is_empty() || input.context.clear_warehouse_filter;
-        let explicit_sku = !input.context.sku_ids.is_empty() || input.context.clear_sku_filter;
+        let explicit_warehouse = input.context.warehouse_scope().is_some();
+        let explicit_sku = input.context.product_scope().is_some();
         let question = NAMED_FILTER.replace_all(input_text, " ");
         let ids = input_ids(&question);
         let raw_id = (ids.len() == 1).then(|| *ids.first().unwrap());
@@ -1056,17 +1051,12 @@ impl Plan {
                 return;
             }
         }
-        if choosing
-            && self.filters.warehouse_ids.is_empty()
-            && warehouse_name.is_none()
-            && !self.filters.clear_warehouse_filter
-        {
+        if choosing && self.filters.warehouse_scope().is_none() && warehouse_name.is_none() {
             self.require_warehouse_choice();
             return;
         }
-        if self.filters.sku_ids.is_empty()
+        if self.filters.product_scope().is_none()
             && sku_name.is_none()
-            && !self.filters.clear_sku_filter
             && input_text.contains("商品")
             && !input_text.contains("全部商品")
         {
@@ -1095,7 +1085,7 @@ impl Plan {
     }
 
     fn build_inventory_calls(&mut self) {
-        self.mark_inventory_defaults();
+        self.mark_inventory_scope(Source::Default);
         let mut calls = Vec::new();
         for period in self.window.iter().chain(self.comparison.iter()) {
             let mut args = json!({"start":period.start_inclusive,"end":period.end_exclusive,"timezone":period.timezone});

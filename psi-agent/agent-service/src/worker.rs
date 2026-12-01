@@ -58,6 +58,33 @@ struct Worker {
     reads: Arc<Semaphore>,
 }
 
+struct Delivery<'a> {
+    worker: &'a Worker,
+    run: &'a Run,
+    review: PolicyReview,
+    credential: Credential,
+}
+
+impl Delivery<'_> {
+    async fn commit(self, answer: &Answer, evidence: &[Evidence]) -> Result<(), Error> {
+        self.worker.policy.ensure_current(&self.review)?;
+        let status = if answer.coverage == "clarification" {
+            "clarification"
+        } else {
+            "completed"
+        };
+        db::finish(
+            &self.worker.db,
+            self.run,
+            status,
+            Some(answer),
+            None,
+            evidence,
+        )
+        .await
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct PreviousTurn {
     id: Uuid,
@@ -405,7 +432,6 @@ impl Worker {
                 }
             }
         }
-        let credential = self.credential(run, claim).await?;
         let receipt_posting = business::is_receipt_posting_request(&run.input.text);
         if run.contract_version >= db::PURCHASE_PAYMENT_ENTRY_CONTRACT
             && (receipt_posting
@@ -427,21 +453,16 @@ impl Worker {
             } else {
                 Answer::purchase_payment(order)
             };
-            let content = self.content(run, "delivery")?;
-            content.value(&run.input.0)?;
-            content.value(&answer)?;
-            let status = if answer.action.is_some() {
-                "completed"
-            } else {
-                "clarification"
-            };
+            let delivery = self.delivery(run, claim).await?;
+            delivery.review.value(&answer)?;
             if run.contract_version >= db::TASK_VERSION_CONTRACT && run.plan.is_none() {
                 let mut plan = Plan::empty(None, run.input.context.clone());
                 plan.bind_task(run.id, None);
                 db::save_plan(&self.db, run, &plan).await?;
             }
-            return db::finish(&self.db, run, status, Some(&answer), None, &[]).await;
+            return delivery.commit(&answer, &[]).await;
         }
+        let credential = self.credential(run, claim).await?;
         let op = AdmissionOperation {
             purpose: "run".into(),
             run_id: run.id.to_string(),
@@ -555,10 +576,8 @@ impl Worker {
             return self.finish_clarification(run, claim, &plan).await;
         }
         let (facts, mut evidence, missing) = results.finish();
-        let credential = self.credential(run, claim).await?;
-        let content = self.content(run, "delivery")?;
-        content.value(&run.input.0)?;
-        let mut answer = content.completed(facts, &mut evidence, missing)?;
+        let mut delivery = self.delivery(run, claim).await?;
+        let mut answer = delivery.review.completed(facts, &mut evidence, missing)?;
         if (run.contract_version >= db::BUSINESS_EXPLANATION_CONTRACT
             || run.contract_version >= db::RECALL_EXPLANATION_CONTRACT
                 && plan.intent == Some(Intent::RecallReason))
@@ -566,11 +585,12 @@ impl Worker {
             && run.model_route.is_some()
             && self.models.configured(run.org_id)
         {
-            let history = self.history(run, &credential, &op, run.input.start_new_task);
+            let history = self.history(run, &delivery.credential, &op, run.input.start_new_task);
             let request = business::explanation::Request::new(&run.input.text, &answer);
+            let revision = delivery.review.version();
             let text = match self
                 .models
-                .explain(&self.db, run, &history, &request, content.version())
+                .explain(&self.db, run, &history, &request, revision)
                 .await
             {
                 Ok(text) => text,
@@ -582,18 +602,18 @@ impl Worker {
                 ) => None,
                 Err(error) => return Err(error),
             };
-            self.credential(run, claim).await?;
-            let delivery = self.content(run, "delivery")?;
-            delivery.value(&run.input.0)?;
-            if delivery.version() != content.version() {
-                answer = delivery.completed(answer.facts, &mut evidence, answer.missing)?;
+            delivery = self.delivery(run, claim).await?;
+            if delivery.review.version() != revision {
+                answer = delivery
+                    .review
+                    .completed(answer.facts, &mut evidence, answer.missing)?;
             } else if let Some(text) = text
-                && delivery.allows_explanation(&text)?
+                && delivery.review.allows_explanation(&text)?
             {
                 answer.explanation = Some(business::explanation::Explanation::new(text, &answer));
             }
         }
-        db::finish(&self.db, run, "completed", Some(&answer), None, &evidence).await
+        delivery.commit(&answer, &evidence).await
     }
 
     async fn catalogue_result(
@@ -727,24 +747,8 @@ impl Worker {
             has_more_finance_rows: None,
             target: None,
         };
-        self.credential(run, claim).await?;
-        let content = self.content(run, "delivery")?;
-        content.value(&run.input.0)?;
-        let answer = content.clarification(answer)?;
-        let descriptors = if answer.candidates.is_empty() {
-            vec![]
-        } else {
-            vec![descriptor]
-        };
-        db::finish(
-            &self.db,
-            run,
-            "clarification",
-            Some(&answer),
-            None,
-            &descriptors,
-        )
-        .await
+        self.deliver_clarification(run, claim, answer, Some(descriptor))
+            .await
     }
 
     async fn finish_clarification(&self, run: &Run, claim: Uuid, plan: &Plan) -> Result<(), Error> {
@@ -763,11 +767,32 @@ impl Worker {
             answer.metric_window = plan.window.clone();
         }
         answer.choose_warehouse = plan.choose_warehouse;
-        self.credential(run, claim).await?;
-        let content = self.content(run, "delivery")?;
-        content.value(&run.input.0)?;
-        let answer = content.clarification(answer)?;
-        db::finish(&self.db, run, "clarification", Some(&answer), None, &[]).await
+        self.deliver_clarification(run, claim, answer, None).await
+    }
+
+    async fn deliver_clarification(
+        &self,
+        run: &Run,
+        claim: Uuid,
+        answer: Answer,
+        catalogue: Option<Evidence>,
+    ) -> Result<(), Error> {
+        let delivery = self.delivery(run, claim).await?;
+        let answer = delivery.review.clarification(answer)?;
+        let catalogue = catalogue.filter(|_| !answer.candidates.is_empty());
+        delivery.commit(&answer, catalogue.as_slice()).await
+    }
+
+    async fn delivery<'a>(&'a self, run: &'a Run, claim: Uuid) -> Result<Delivery<'a>, Error> {
+        let credential = self.credential(run, claim).await?;
+        let review = self.content(run, "delivery")?;
+        review.value(&run.input.0)?;
+        Ok(Delivery {
+            worker: self,
+            run,
+            review,
+            credential,
+        })
     }
 
     async fn result(
@@ -1454,41 +1479,34 @@ impl Worker {
             ));
         }
 
-        let mut complete = sources.len() <= recall::SEARCH_LIMIT;
-        let mut visible = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for source in sources.into_iter().take(recall::SEARCH_LIMIT) {
-            let Some((offer, evidence)) = source.offer(review) else {
-                continue;
-            };
-            let key = source.key();
-            if seen.contains(&key) {
-                continue;
-            }
-            match history.recall_visibility(source.id, &evidence).await? {
-                Visibility::Allowed { .. } => {
-                    seen.insert(key.clone());
-                    visible.push((source, offer, key));
-                    if visible.len() == recall::CHOICE_LIMIT {
-                        break;
-                    }
-                }
-                Visibility::Hidden => {}
-                Visibility::Unavailable => complete = false,
-            }
-        }
-        let plan = match version_recall::resolve(
-            visible,
-            |(_, _, key)| key.clone(),
+        let matches = version_recall::resolve_checked(
+            sources.into_iter(),
+            recall::SEARCH_LIMIT,
             recall::CHOICE_LIMIT,
-            complete,
-        ) {
-            version_recall::Recall::Selected((source, _, _)) => {
+            |source| {
+                let (offer, evidence) = source.offer(review)?;
+                Some((source.key(), async move {
+                    history
+                        .recall_visibility(source.id, &evidence)
+                        .await
+                        .map(|visibility| match visibility {
+                            Visibility::Allowed { .. } => {
+                                version_recall::Visibility::Visible((source, offer))
+                            }
+                            Visibility::Hidden => version_recall::Visibility::Hidden,
+                            Visibility::Unavailable => version_recall::Visibility::Unavailable,
+                        })
+                }))
+            },
+        )
+        .await?;
+        let plan = match matches {
+            version_recall::Recall::Selected((source, _)) => {
                 Self::resume_inventory(run, input, source, &history.credential.scopes)?
             }
             version_recall::Recall::Clarify(options) => Plan::history_clarification(
                 input.context,
-                options.into_iter().map(|(_, offer, _)| offer).collect(),
+                options.into_iter().map(|(_, offer)| offer).collect(),
             ),
             version_recall::Recall::Missing => Plan::history_clarification(input.context, vec![]),
         };
@@ -1536,12 +1554,11 @@ impl Worker {
         {
             return Err(changed());
         }
-        let pending_sources = business::conditions::pending_filter_sources(
-            &input.context,
-            &pending.filters,
-            bound.id,
-        );
-        input.context.inherit(&pending.filters);
+        let mut pending_sources = input
+            .context
+            .inherit(Some(&pending.filters), Some(bound.id));
+        pending_sources
+            .retain(|_, source| matches!(source, business::conditions::Source::Inherited { .. }));
         let revision = PlanRevision {
             history: bound.anchor.history_revision,
             policy: review.version(),

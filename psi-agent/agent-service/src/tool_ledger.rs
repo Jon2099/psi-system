@@ -67,7 +67,22 @@ pub async fn occupied(db: &mut PgConnection, run: &Run) -> Result<i64> {
 }
 
 pub async fn reserve_batch(db: &PgPool, run: &Run, step: i16, calls: &[Call]) -> Result<()> {
-    if calls.len() > LIMIT as usize || !calls.is_empty() && !(0..=LIMIT as i16).contains(&step) {
+    let plan_digest = digest(serde_json::to_vec(calls).expect("serializable tool batch"));
+    let mut tx = db.begin().await?;
+    db::fence(&mut tx, run).await?;
+    let previous = sqlx::query_scalar::<_, Vec<u8>>(
+        "select plan_digest from agent_tool_batch where run_id=$1 and step_no=$2",
+    )
+    .bind(run.id)
+    .bind(step)
+    .fetch_optional(&mut *tx)
+    .await?;
+    // A changed continuation must conflict even when it also exceeds the budget.
+    if previous.as_ref().is_some_and(|saved| saved != &plan_digest) {
+        return Err(Error::Conflict("TOOL_PLAN_CHANGED"));
+    }
+    let last_step = if calls.is_empty() { LIMIT + 1 } else { LIMIT };
+    if calls.len() > LIMIT as usize || !(0..=last_step as i16).contains(&step) {
         return Err(Error::Budget);
     }
     let mut unique = BTreeSet::new();
@@ -90,31 +105,14 @@ pub async fn reserve_batch(db: &PgPool, run: &Run, step: i16, calls: &[Call]) ->
         };
         entries.push((index as i16, identity, legacy));
     }
-    let plan_digest = digest(serde_json::to_vec(calls).expect("serializable tool batch"));
-    let mut tx = db.begin().await?;
-    db::fence(&mut tx, run).await?;
-    if let Some(previous) = sqlx::query_scalar::<_, Vec<u8>>(
-        "select plan_digest from agent_tool_batch where run_id=$1 and step_no=$2",
-    )
-    .bind(run.id)
-    .bind(step)
-    .fetch_optional(&mut *tx)
-    .await?
-    {
-        return if previous == plan_digest {
-            Ok(())
-        } else {
-            Err(Error::Conflict("TOOL_PLAN_CHANGED"))
-        };
-    }
-    if calls.is_empty() {
+    if previous.is_some() || calls.is_empty() && run.contract_version < db::BATCH_END_CONTRACT {
         return Ok(());
     }
     let pending = entries
         .iter()
         .filter(|(_, _, receipt)| receipt.is_none())
         .count() as i64;
-    if occupied(&mut tx, run).await? + pending > LIMIT {
+    if !calls.is_empty() && occupied(&mut tx, run).await? + pending > LIMIT {
         return Err(Error::Budget);
     }
     sqlx::query("insert into agent_tool_batch(run_id,step_no,plan_digest) values($1,$2,$3)")
@@ -123,6 +121,10 @@ pub async fn reserve_batch(db: &PgPool, run: &Run, step: i16, calls: &[Call]) ->
         .bind(plan_digest)
         .execute(&mut *tx)
         .await?;
+    if calls.is_empty() {
+        tx.commit().await?;
+        return Ok(());
+    }
     let mut insert = QueryBuilder::new(
         "insert into agent_tool_call
         (run_id,step_no,position,request_digest,attempts,last_epoch,result_digest,snapshot) ",
@@ -302,6 +304,10 @@ mod tests {
     use uuid::Uuid;
 
     async fn queued(pool: &PgPool, used: i32) -> Run {
+        queued_with_contract(pool, used, db::CURRENT_CONTRACT).await
+    }
+
+    async fn queued_with_contract(pool: &PgPool, used: i32, contract: i16) -> Run {
         let org = Uuid::new_v4();
         let conversation = Uuid::new_v4();
         let run = Uuid::new_v4();
@@ -324,7 +330,7 @@ mod tests {
             values($1,$2,$3,1,$4,$5,'test','{\"text\":\"核对库存\"}',clock_timestamp(),
             clock_timestamp()+interval '60 seconds','Asia/Shanghai',0,1,$6,'queued',$7)")
             .bind(run).bind(conversation).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4())
-            .bind(db::CURRENT_CONTRACT).bind(used).execute(pool).await.unwrap();
+            .bind(contract).bind(used).execute(pool).await.unwrap();
         db::claim(pool).await.unwrap().unwrap().0
     }
 
@@ -577,6 +583,7 @@ mod tests {
         let calls = [inventory(), order()];
         reserve_batch(&pool, &run, BUSINESS, &calls).await.unwrap();
         reserve_batch(&pool, &run, BUSINESS, &calls).await.unwrap();
+        reserve_batch(&pool, &run, BUSINESS + 1, &[]).await.unwrap();
         assert!(matches!(
             reserve_batch(&pool, &run, BUSINESS, &[]).await,
             Err(Error::Conflict("TOOL_PLAN_CHANGED"))
@@ -627,6 +634,13 @@ mod tests {
         reserve_batch(&pool, &successor, BUSINESS, &calls)
             .await
             .unwrap();
+        reserve_batch(&pool, &successor, BUSINESS + 1, &[])
+            .await
+            .unwrap();
+        assert!(matches!(
+            reserve_batch(&pool, &successor, BUSINESS + 1, &[order()]).await,
+            Err(Error::Conflict("TOOL_PLAN_CHANGED"))
+        ));
         assert!(
             matches!(start(&pool,&successor,at,&calls[0]).await.unwrap(),Start::Receipt(value) if value==saved)
         );
@@ -650,6 +664,59 @@ mod tests {
             (select count(*) from agent_tool_batch where run_id=$1),
             (select count(*) from agent_event where run_id=$1 and kind='tool_status') from agent_run where id=$1")
             .bind(run.id).fetch_one(&pool).await.unwrap();
-        assert_eq!(counts, (4, 1, 4));
+        assert_eq!(counts, (4, 2, 4));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires an isolated local PostgreSQL instance with database creation enabled"]
+    async fn exhausted_budget_allows_only_an_empty_end_marker_after_the_last_step(pool: PgPool) {
+        let run = queued(&pool, 0).await;
+        let end = LIMIT as i16 + 1;
+        for step in BUSINESS..end {
+            let call = order();
+            let at = Position { step, index: 0 };
+            reserve_batch(&pool, &run, step, std::slice::from_ref(&call))
+                .await
+                .unwrap();
+            send(&pool, &run, at, &call, false).await.unwrap();
+            record(&pool, &run, at, &call, &json!({}), false)
+                .await
+                .unwrap();
+        }
+        let calls = [order()];
+        assert!(matches!(
+            reserve_batch(&pool, &run, end, &calls).await,
+            Err(Error::Budget)
+        ));
+        reserve_batch(&pool, &run, end, &[]).await.unwrap();
+        reserve_batch(&pool, &run, end, &[]).await.unwrap();
+        assert!(matches!(
+            reserve_batch(&pool, &run, end, &calls).await,
+            Err(Error::Conflict("TOOL_PLAN_CHANGED"))
+        ));
+        assert!(matches!(
+            reserve_batch(&pool, &run, end + 1, &[]).await,
+            Err(Error::Budget)
+        ));
+        let counts: (i32, i64, i64, i64) = sqlx::query_as("select tool_attempts,
+            (select count(*) from agent_tool_batch where run_id=$1),
+            (select count(*) from agent_tool_call where run_id=$1),
+            (select count(*) from agent_event where run_id=$1 and kind='tool_status') from agent_run where id=$1")
+            .bind(run.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(counts, (LIMIT as i32, LIMIT + 1, LIMIT, LIMIT));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires an isolated local PostgreSQL instance with database creation enabled"]
+    async fn older_runs_keep_their_original_end_of_plan_contract(pool: PgPool) {
+        let run = queued_with_contract(&pool, 0, db::BATCH_END_CONTRACT - 1).await;
+        reserve_batch(&pool, &run, BUSINESS, &[]).await.unwrap();
+        reserve_batch(&pool, &run, BUSINESS, &[order()])
+            .await
+            .unwrap();
+        assert!(matches!(
+            reserve_batch(&pool, &run, BUSINESS, &[]).await,
+            Err(Error::Conflict("TOOL_PLAN_CHANGED"))
+        ));
     }
 }

@@ -243,19 +243,46 @@ pub(crate) fn plan_query(
             || previous.intent.is_some_and(Intent::inventory)
                 && intent.is_some_and(Intent::inventory)
     });
-    let mut filters = input.context.clone();
-    if let Some(prior) = inherited {
-        filters.inherit(&prior.filters);
-    }
-    if follows_sales && filters.reference.is_none() {
-        filters.reference = previous_sales_order.map(|id| Reference {
+    // A metric reply answers the pending question. The UI can still carry unrelated
+    // selections; only explicit scope removals and grouping apply to that original query.
+    let mut filters = if pending_metric.is_some() {
+        Filters {
+            clear_warehouse_filter: input.context.clear_warehouse_filter,
+            clear_sku_filter: input.context.clear_sku_filter,
+            inventory_grouping: input.context.inventory_grouping,
+            ..Filters::default()
+        }
+    } else {
+        input.context.clone()
+    };
+    let filter_base = pending_metric.or(inherited);
+    let sources = filters.inherit(filter_base.map(|previous| &previous.filters), None);
+    let mut plan = Plan::empty(intent, filters);
+    plan.uses_previous = inherited.is_some() || pending_metric.is_some();
+    plan.condition_sources = sources;
+    if follows_sales
+        && plan.filters.reference.is_none()
+        && let Some(id) = previous_sales_order
+    {
+        plan.filters.reference = Some(Reference {
             kind: ReferenceKind::SalesOrder,
             id,
         });
+        plan.mark(Condition::Reference, Source::inherited());
     }
-    let mut plan = Plan::empty(intent, filters);
-    plan.uses_previous = inherited.is_some() || pending_metric.is_some();
-    plan.mark_input_filters(input, inherited);
+    if intent.is_some_and(Intent::inventory)
+        && inherited.is_some_and(|previous| {
+            previous.calls.iter().any(|call| {
+                matches!(
+                    call.tool,
+                    Tool::InventoryPeriodSummary | Tool::InventoryEvidencePage
+                )
+            })
+        })
+    {
+        // A completed stock query also established its unrestricted scope and total grouping.
+        plan.mark_inventory_scope(Source::inherited());
+    }
     if intent.is_some() {
         let source = if continue_confirmed && previous_intent == intent {
             Source::inherited()
@@ -306,29 +333,17 @@ pub(crate) fn plan_query(
     }
     let zone = input.timezone.unwrap_or(timezone);
     if let Some(previous) = pending_metric {
-        plan.filters = previous.filters.clone();
-        let intent_source = plan.condition_sources.remove(&Condition::Intent);
-        plan.condition_sources
-            .clone_from(&previous.condition_sources);
+        if let Some(statement) = &previous.filters.payment_statement {
+            plan.filters.payment_statement = Some(statement.clone());
+            plan.mark(Condition::PaymentStatement, Source::inherited());
+        }
         plan.window = previous.window.clone();
         plan.comparison = previous.comparison.clone();
-        plan.mark_inherited_conditions();
-        if let Some(source) = intent_source {
-            plan.mark(Condition::Intent, source);
+        if plan.window.is_some() {
+            plan.mark(Condition::Window, Source::inherited());
         }
-        if input.context.inventory_grouping.is_some() {
-            plan.filters.inventory_grouping = input.context.inventory_grouping;
-            plan.mark(Condition::Grouping, Source::Message);
-        }
-        if input.context.clear_warehouse_filter {
-            plan.filters.warehouse_ids.clear();
-            plan.filters.clear_warehouse_filter = true;
-            plan.mark(Condition::Warehouse, Source::Message);
-        }
-        if input.context.clear_sku_filter {
-            plan.filters.sku_ids.clear();
-            plan.filters.clear_sku_filter = true;
-            plan.mark(Condition::Product, Source::Message);
+        if plan.comparison.is_some() {
+            plan.mark(Condition::Comparison, Source::inherited());
         }
         plan.inherit_catalogue_targets(previous);
         if intent.is_some() {
@@ -362,13 +377,7 @@ pub(crate) fn plan_query(
                 }
                 Resolution::Absent => {}
             }
-            if plan.filters.warehouse_ids.is_empty()
-                && !plan.filters.clear_warehouse_filter
-                && let Some(warehouse) = default_warehouse
-            {
-                plan.filters.warehouse_ids.push(warehouse);
-                plan.mark(Condition::Warehouse, Source::Preference);
-            }
+            plan.apply_warehouse_preference(default_warehouse);
             plan.bind_inventory(input, false);
             if plan.clarification.is_some() {
                 return plan;
@@ -497,15 +506,11 @@ pub(crate) fn plan_query(
                     .as_ref()
                     .is_some_and(|call| call.args["kind"] == "warehouse")
         });
-        if plan.filters.warehouse_ids.is_empty()
-            && !plan.filters.clear_warehouse_filter
-            && !choosing
+        if !choosing
             && !pending_warehouse
             && (inherited.is_none() || plan.filters.inventory_grouping.is_none())
-            && let Some(warehouse) = default_warehouse
         {
-            plan.filters.warehouse_ids.push(warehouse);
-            plan.mark(Condition::Warehouse, Source::Preference);
+            plan.apply_warehouse_preference(default_warehouse);
         }
         plan.bind_inventory(input, choosing);
         if let Some(previous) = inherited {

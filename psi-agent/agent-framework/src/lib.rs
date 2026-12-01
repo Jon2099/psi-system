@@ -39,6 +39,8 @@ pub trait ToolPort<Call: Sync>: Sync {
 
     fn identity(&self, call: &Call) -> Self::Identity;
 
+    /// Record the ordered calls at this step, including an empty end marker.
+    /// An identical replay costs nothing. A different plan at the same step conflicts.
     fn reserve<'a>(
         &'a self,
         step: i16,
@@ -61,9 +63,6 @@ pub async fn drive<Call: Sync, Port: ToolPort<Call>>(
     plan: &[Call],
     port: &Port,
 ) -> Result<Vec<Result<Port::Receipt, Port::Error>>, Port::Error> {
-    if plan.is_empty() {
-        return Ok(vec![]);
-    }
     port.reserve(step, plan).await?;
     let mut results: Vec<_> = (0..plan.len()).map(|_| None).collect();
     let mut calls = plan.iter().enumerate();
@@ -102,6 +101,8 @@ pub struct BatchError<E> {
 
 /// Replay from the first batch. The port returns the usable receipts for recorded
 /// positions. The domain callback observes a complete batch before proposing more work.
+/// An empty continuation records normal completion. Returning `None` stops immediately,
+/// for example when current permissions require new input before more tools may run.
 pub async fn drive_batches<Call: Sync, Port: ToolPort<Call>>(
     first_step: i16,
     mut batch: Vec<Call>,
@@ -115,10 +116,13 @@ pub async fn drive_batches<Call: Sync, Port: ToolPort<Call>>(
         .iter()
         .map(|call| port.identity(call))
         .collect::<std::collections::BTreeSet<_>>();
-    while !batch.is_empty() {
+    loop {
         let result = drive(step, &batch, port)
             .await
             .map_err(|error| BatchError { step, error })?;
+        if batch.is_empty() {
+            return Ok(());
+        }
         let Some(mut next) = decide(batch.into_iter().zip(result).collect())
             .map_err(|error| BatchError { step, error })?
         else {
@@ -129,10 +133,6 @@ pub async fn drive_batches<Call: Sync, Port: ToolPort<Call>>(
         batch = next;
         step += 1;
     }
-    // An empty continuation must also agree with the persisted plan on replay.
-    port.reserve(step, &[])
-        .await
-        .map_err(|error| BatchError { step, error })
 }
 
 #[cfg(test)]
@@ -267,5 +267,35 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!((rejected.step, rejected.error), (2, "changed plan"));
+
+        let extended = drive_batches(1, vec![7, 2], &port, |rows| {
+            Ok(Some(if rows[0].0 == 7 { vec![3, 8] } else { vec![9] }))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!((extended.step, extended.error), (3, "changed plan"));
+        assert_eq!(port.sends.load(SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn early_stop_leaves_the_next_step_unclaimed_and_can_shorten_a_replay() {
+        let port = ReplayPort::default();
+        drive_batches(1, vec![7], &port, |_| Ok(None))
+            .await
+            .unwrap();
+        drive_batches(1, vec![7], &port, |rows| {
+            Ok(Some(if rows[0].0 == 7 { vec![8] } else { vec![] }))
+        })
+        .await
+        .unwrap();
+        let mut visited = Vec::new();
+        drive_batches(1, vec![7], &port, |rows| {
+            visited.push(rows[0].0);
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        assert_eq!(visited, [7]);
+        assert_eq!(port.sends.load(SeqCst), 2);
     }
 }

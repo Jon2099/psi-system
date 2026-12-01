@@ -1,6 +1,7 @@
 //! Attach a stable task identity to each new or continued run.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -27,6 +28,27 @@ impl<Id: Copy> Origin<Id> {
             *run_id = Some(base);
         }
     }
+}
+
+/// Select a condition and record the origin of that same value. Hosts represent an
+/// explicit removal as a present value and omit a field only when it was unspecified.
+pub fn merge_condition<K: Ord, T, Id>(
+    sources: &mut BTreeMap<K, Origin<Id>>,
+    field: K,
+    current: Option<T>,
+    inherited: Option<T>,
+    base: Option<Id>,
+) -> Option<T> {
+    let (value, source) = match (current, inherited) {
+        (Some(value), _) => (value, Origin::Message),
+        (None, Some(value)) => (value, Origin::Inherited { run_id: base }),
+        (None, None) => {
+            sources.remove(&field);
+            return None;
+        }
+    };
+    sources.insert(field, source);
+    Some(value)
 }
 
 #[derive(Debug, PartialEq, Eq)]
