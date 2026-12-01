@@ -146,6 +146,11 @@ def smoke():
     def write(path, data, expected, key, method="POST"):
         return call(admin_browser, path, expected, method, data, token=admin_token, key=key)[2]
 
+    for audience in ("psi-account-admin", "agent-api"):
+        result = write("/admin/v1/clients", {"client_id": "smoke-managed", "name": "Managed", "kind": "public",
+                       "redirect_uris": [REDIRECT], "audiences": [audience], "allow_refresh": False},
+                       403, f"managed-{audience}")
+        assert result["code"] == "CLIENT_MANAGED_BY_OPERATOR"
     for name, audience in (("smoke-stock", "psi-api"), ("smoke-finance", "finance-api")):
         write("/admin/v1/clients", {"client_id": name, "name": name, "kind": "public",
                                    "redirect_uris": [REDIRECT], "post_logout_redirect_uris": [LOGOUT],

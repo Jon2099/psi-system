@@ -355,7 +355,7 @@ async fn grpc_and_mcp_use_workload_identity_and_live_permissions() -> anyhow::Re
     .await?;
     assert_eq!(
         membership["result"]["structuredContent"]["data"],
-        json!({"org_id":org,"active":true})
+        json!({"org_id":org,"active":true,"roles":["viewer"]})
     );
     let query = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
         "name":"finance_open_items","arguments":{"book":"customer","posting_id":posting}

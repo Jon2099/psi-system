@@ -1908,6 +1908,7 @@ name = "psi-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "psi-application",
  "psi-clock",
  "psi-grpc",

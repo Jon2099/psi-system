@@ -37,6 +37,13 @@ pub fn reserved_workload(id: &str) -> bool {
     matches!(id, crate::delegation::WORKER | crate::delegation::GATEWAY)
 }
 
+fn managed_audience(audience: &str) -> bool {
+    matches!(
+        audience,
+        crate::admin::ADMIN_AUDIENCE | crate::delegation::ROOT
+    )
+}
+
 pub fn identifier(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
@@ -309,6 +316,9 @@ async fn create(State(app): State<App>, headers: HeaderMap, Json(body): Json<Cre
     {
         return Err(Failure::api(422, "INVALID_CLIENT"));
     }
+    if body.audiences.iter().any(|aud| managed_audience(aud)) {
+        return Err(Failure::api(403, "CLIENT_MANAGED_BY_OPERATOR"));
+    }
     let secret = (body.kind == "confidential").then(random_token);
     let row: Option<Client> = sqlx::query_as(
         "insert into oauth_client(client_id,name,kind,secret_hash,allow_refresh)
@@ -353,6 +363,18 @@ async fn checked(cmd: &mut Command, id: &str, expected_version: i64) -> Reply<Cl
     let row = lookup(&mut cmd.tx, id, Lock::Update)
         .await?
         .ok_or(absent())?;
+    let managed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM client_audience
+        WHERE client_id=$1 AND audience IN ($2,$3))",
+    )
+    .bind(id)
+    .bind(crate::admin::ADMIN_AUDIENCE)
+    .bind(crate::delegation::ROOT)
+    .fetch_one(&mut *cmd.tx)
+    .await?;
+    if managed {
+        return Err(Failure::api(403, "CLIENT_MANAGED_BY_OPERATOR"));
+    }
     version(row.version, expected_version)?;
     Ok(row)
 }
@@ -580,6 +602,9 @@ async fn audience(
         return Ok(response);
     }
     checked(&mut cmd, &id, body.expected_version).await?;
+    if managed_audience(&audience) {
+        return Err(Failure::api(403, "CLIENT_MANAGED_BY_OPERATOR"));
+    }
     if !app.resources.values().any(|aud| aud == &audience) {
         return Err(Failure::api(422, "INVALID_AUDIENCE"));
     }

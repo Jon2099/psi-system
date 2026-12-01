@@ -10,6 +10,7 @@ import { AgentKeyUnavailable } from './agent-keys'
 import { businessReceiptStorage, claimBusinessReceipt, clearBusinessReceipts } from './business-receipts'
 import { businessRenewalLead } from './business-refresh'
 import { AuthorizationResumeRejected, AuthorizationWindowError, authorizeAdditional, authorizeAgent, beginLogout, forgetAuthorization, forgetPageSession, forgetRememberedAuthorizations, handleCallback, handleLogoutCallback, hasPendingLogout, logoutGeneration, logoutGenerationKey, recordLogout, rememberedAuthorizations, rememberedDomain, rememberAuthorization, rememberSession, resumeBusiness, signIn, signOut } from './auth'
+import { uuid } from './authorization-memory'
 import { agentPath, agentPreferencesPath, serviceNames, servicePaths } from './config'
 import { acceptLocation, clearScopedFilters, isWorkbenchPath, locationChanged, navigate, restoreAcceptedLocation } from './navigation'
 import AgentView from './AgentView.vue'
@@ -32,7 +33,11 @@ const credentials = shallowRef<Partial<Record<Domain, Credential>>>({})
 const directories = shallowRef<Partial<Record<Domain, Organization[]>>>({})
 const failure = shallowRef<Partial<Record<Domain, string>>>({})
 const loadingDomains = shallowRef<Domain[]>([])
-const orgId = ref(new URLSearchParams(location.search).get('org') || '')
+function locationOrganization(): string {
+  const id = new URLSearchParams(location.search).get('org') ?? ''
+  return uuid.test(id) ? id.toLowerCase() : ''
+}
+const orgId = ref(locationOrganization())
 const accessPath = '/access'
 const accountAdminPath = '/access/accounts'
 const organizationAdminPath = '/access/organizations'
@@ -146,6 +151,7 @@ const organizations = computed<Workspace[]>(() => {
 })
 const workspace = computed(() => organizations.value.find(item => item.id === orgId.value))
 const psiAccess = shallowRef<Access>()
+const navigationAccess = shallowRef<Promise<Access>>()
 const psiAccessPending = ref(false)
 const psiAccessError = ref('')
 const psiAccessRefresh = ref(0)
@@ -315,7 +321,9 @@ function openEnterpriseAdmin() {
 }
 
 function openStockSource(href: string | undefined): void {
-  if (href) chooseDomain('psi', 'purchase', '', new URL(href, location.origin))
+  if (!href) return
+  const target = new URL(href, location.origin)
+  if (target.origin === location.origin) chooseDomain('psi', 'purchase', '', target)
 }
 
 function openAgentRecord(href: string): void {
@@ -518,10 +526,13 @@ watch([() => workspace.value?.domains.includes('psi') ? orgId.value : '',
   if (psiAccess.value?.org_id !== org) psiAccess.value = undefined
   psiAccessPending.value = !!org
   psiAccessError.value = ''
+  navigationAccess.value = undefined
   if (!org) return
   const request = new AbortController()
   onCleanup(() => request.abort())
-  void read<Access>('psi', org, 'me/access', request.signal).then(access => {
+  const accessRequest = read<Access>('psi', org, 'me/access', request.signal)
+  navigationAccess.value = accessRequest
+  void accessRequest.then(access => {
     if (!request.signal.aborted) psiAccess.value = access
   }).catch(error => {
     if (!request.signal.aborted) {
@@ -797,7 +808,7 @@ onMounted(async () => {
       rememberAuthorization(result.domain, result.credential)
       credentials.value = { [result.domain]: result.credential }
       domain.value = result.domain
-      orgId.value = new URLSearchParams(location.search).get('org') || ''
+      orgId.value = locationOrganization()
       agentPage.value = currentAgentPage()
       psiModule.value = currentPsiModule()
       payoutOrder.value = result.domain === 'finance' ? new URLSearchParams(location.search).get('payout_order') || '' : ''
@@ -1124,7 +1135,7 @@ const writeOrganizations = scopedWriter('account', 'psi')
 
               <PurchaseReceipts v-else-if="purchaseAccess && domain === 'psi' && psiModule === 'purchase'"
                 :key="`${orgId}:${navigationRevision}`" ref="purchasePage" :read="readInventory" :write="writePurchase"
-                :organization-name="workspace?.name" :agent-enabled="!!agentPath" :assistant-open="agentOverPurchase"
+                :initial-access="navigationAccess" :organization-name="workspace?.name" :agent-enabled="!!agentPath" :assistant-open="agentOverPurchase"
                 @ask="openAgentPanel" @close-assistant="closeAgentPanel">
                 <template #assistant>
                   <AgentView v-if="agentOverPurchase && agentPanelProps" :key="orgId" v-bind="agentPanelProps"
@@ -1133,8 +1144,8 @@ const writeOrganizations = scopedWriter('account', 'psi')
                 </template>
               </PurchaseReceipts>
               <SalesFulfillment v-else-if="salesAccess && domain === 'psi' && psiModule === 'sales'"
-                :key="`${orgId}:${navigationRevision}`" ref="salesPage" :read="readInventory" :write="writePurchase" />
-              <InventoryView v-else-if="inventoryAccess && domain === 'psi' && psiModule === 'inventory'" :key="`${orgId}:${navigationRevision}`" :read="readInventory"
+                :key="`${orgId}:${navigationRevision}`" ref="salesPage" :initial-access="navigationAccess" :read="readInventory" :write="writePurchase" />
+              <InventoryView v-else-if="inventoryAccess && domain === 'psi' && psiModule === 'inventory'" :key="`${orgId}:${navigationRevision}`" :initial-access="navigationAccess" :read="readInventory"
                 :agent-enabled="!!agentPath" @ask="openAgentPanel" @open-source="openStockSource" />
               <div v-else-if="workspace?.domains.includes('psi') && domain === 'psi'" class="welcome">
                 <h1>进销存权限</h1>

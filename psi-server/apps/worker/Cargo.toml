@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+futures-util = "0.3"
 psi-clock = { path = "../../crates/clock" }
 psi-observability = { path = "../../crates/observability" }
 anyhow.workspace = true

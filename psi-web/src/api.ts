@@ -1,5 +1,6 @@
 // @env browser
 import type { Credential, Domain, Page } from './types'
+import { retryAfterMs } from './retry-after'
 import { servicePaths } from './config'
 
 export class ApiError extends Error {
@@ -63,7 +64,7 @@ export async function request<T>(
   if (!response.ok) {
     const body = await response.json().catch(() => null)
     const requestId = response.headers.get('x-request-id') ?? (typeof body?.request_id === 'string' ? body.request_id : undefined)
-    throw new ApiError(response.status, body?.code, undefined, body?.details, requestId)
+    throw new ApiError(response.status, body?.code, retryAfterMs(response.headers.get('retry-after')), body?.details, requestId)
   }
   return response.json()
 }

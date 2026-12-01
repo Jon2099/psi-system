@@ -39,6 +39,7 @@ struct State {
     login_db: PgPool,
     ticket_read_slots: Semaphore,
     authorize_limit: authorize_limit::Limit,
+    token_limit: authorize_limit::Limit,
     issuer: String,
     keys: SigningKeys,
     admission_keys: dpop::AdmissionKeys,
@@ -313,6 +314,7 @@ async fn main() -> Result<()> {
         login_db: pool(&url, 4).await?,
         ticket_read_slots: Semaphore::new(4),
         authorize_limit: authorize_limit::Limit::new(),
+        token_limit: authorize_limit::Limit::new(),
         keys: signing_keys().await?,
         admission_keys: dpop::admission_keys()?,
         nonce_keys: dpop::NonceKeys::load()?,
@@ -425,6 +427,8 @@ async fn main() -> Result<()> {
 }
 
 async fn shutdown() {
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
     #[cfg(unix)]
     {
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

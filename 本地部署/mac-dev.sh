@@ -70,7 +70,7 @@ fi
 if [[ "$action" == web ]]; then
   export PSI_MAC_DEV=1 VITE_ACCOUNT_ISSUER="$ACCOUNT_ISSUER" VITE_OIDC_CLIENT_ID="${PSI_DEV_OIDC_CLIENT_ID:-psi-mac-dev-web}"
   export VITE_AGENT_PATH=/agent/api/v1 VITE_FINANCE_PATH=/finance/api/v1
-  export VITE_AGENT_SCOPES='offline_access psi.inventory.read psi.lot.read psi.order.read finance.items.read finance.allocations.read finance.instructions.read finance.differences.read account.self.read'
+  export VITE_AGENT_SCOPES='offline_access psi.inventory.read psi.lot.read psi.order.read psi.member.read finance.items.read finance.allocations.read finance.instructions.read finance.differences.read finance.member.read account.self.read'
   exec npm --prefix "$workspace/psi-web" run dev -- --host 127.0.0.1 --port 5173 --strictPort
 fi
 

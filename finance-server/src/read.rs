@@ -625,6 +625,22 @@ async fn read_resource(
     }
     for (key, val) in &params {
         match key.as_str() {
+            "posting_id" | "partner_id" | "line_id"
+                if historical.is_none() && matches!(resource, Resource::Open) =>
+            {
+                let source = match key.as_str() {
+                    "posting_id" => "open_item WHERE posting_id=",
+                    "line_id" => "open_item WHERE line_id=",
+                    _ => "clearing_item WHERE partner_id=",
+                };
+                query
+                    .push(" AND id IN (SELECT id FROM ")
+                    .push(source)
+                    .push_bind(Uuid::parse_str(val).expect("validated UUID"))
+                    .push(" AND org_id=")
+                    .push_bind(actor.org)
+                    .push(")");
+            }
             "settlement_id" if matches!(resource, Resource::Allocation) => {
                 let item = Uuid::parse_str(val).expect("validated UUID").to_string();
                 query

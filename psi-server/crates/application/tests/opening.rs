@@ -73,6 +73,19 @@ async fn counts(db: &PgPool) -> sqlx::Result<(i64, i64, i64, i64, i64)> {
         (SELECT count(*) FROM posting),(SELECT count(*) FROM report_dirty)").fetch_one(db).await
 }
 
+#[tokio::test]
+async fn rejects_oversized_opening_before_acquiring_a_connection() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap();
+    pool.close().await;
+    let rows = vec![row("qualified", "1", "10"); 2001];
+    assert!(matches!(
+        opening::create(&pool, command(3, "oversize"), source("20010", rows)).await,
+        Err(Error::Invalid)
+    ));
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn validation_keeps_evidence_without_inventory(db: PgPool) -> sqlx::Result<()> {
     setup(&db).await?;

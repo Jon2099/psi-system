@@ -66,6 +66,12 @@ impl TokenService for Issuer {
     ) -> Result<Response<IntrospectResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
+    async fn authorize_organization_admin(
+        &self,
+        _: Request<AuthorizeOrganizationAdminRequest>,
+    ) -> Result<Response<AuthorizeOrganizationAdminResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
     async fn get_verification_keys(
         &self,
         _: Request<GetVerificationKeysRequest>,

@@ -66,7 +66,8 @@ pub async fn create(db: &PgPool, cmd: Command<'_>, mut input: Create) -> Result<
         "expires_on",
         "serial_no",
     ];
-    if input.rows.is_empty()
+    const MAX_IMPORT_ROWS: usize = 2_000;
+    if !(1..=MAX_IMPORT_ROWS).contains(&input.rows.len())
         || input.source_ref.trim().is_empty()
         || !input.total_minor.bytes().all(|b| b.is_ascii_digit())
     {

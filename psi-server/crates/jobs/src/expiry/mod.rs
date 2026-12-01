@@ -25,6 +25,19 @@ async fn publish(
     channels: Option<&crate::notifications::Dispatcher>,
 ) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
+    // Holding this schedule row fences the entire scan, even if the initial
+    // claim expires mid-scan. Other workers skip the row until commit.
+    let owned: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM job_schedule WHERE org_id=$1
+        AND job_name='expiry_scan' AND lease_id=$2 AND lease_until>clock_timestamp() FOR UPDATE",
+    )
+    .bind(org)
+    .bind(lease)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if owned.is_none() {
+        return Ok(false);
+    }
     sqlx::query(include_str!("lots.sql"))
         .bind(org)
         .bind(at)
@@ -61,7 +74,7 @@ async fn publish(
     .await?;
     let done=sqlx::query("UPDATE job_schedule SET last_status='succeeded',last_error=NULL,last_finished_at=clock_timestamp(),
         lease_id=NULL,lease_until=NULL,next_run_at=clock_timestamp()+interval '15 minutes'
-        WHERE org_id=$1 AND job_name='expiry_scan' AND lease_id=$2 AND lease_until>clock_timestamp()")
+        WHERE org_id=$1 AND job_name='expiry_scan' AND lease_id=$2")
         .bind(org).bind(lease).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         tx.rollback().await?;

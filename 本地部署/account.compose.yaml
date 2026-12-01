@@ -7,8 +7,8 @@ services:
     restart: unless-stopped
     environment:
       ACCOUNT_ISSUER: ${PSI_ACCOUNT_ISSUER:?run setup.py}
-      ACCOUNT_DATABASE_URL: postgres://psi_account_runtime:${PSI_RUNTIME_PASSWORD}@postgres:5432/psi_account
-      ACCOUNT_PROXY_TOKEN: ${PSI_ACCOUNT_PROXY_TOKEN}
+      ACCOUNT_DATABASE_URL: postgres://psi_account_runtime:${PSI_RUNTIME_PASSWORD:?run setup.py}@postgres:5432/psi_account
+      ACCOUNT_PROXY_TOKEN: ${PSI_ACCOUNT_PROXY_TOKEN:?run setup.py}
       ACCOUNT_DPOP_NONCE_KEY: ${PSI_ACCOUNT_DPOP_NONCE_KEY:-}
       ACCOUNT_DPOP_PREVIOUS_NONCE_KEY: ${PSI_ACCOUNT_DPOP_PREVIOUS_NONCE_KEY:-}
       ACCOUNT_DPOP_INTAKE_AFTER: ${PSI_ACCOUNT_DPOP_INTAKE_AFTER:-}
@@ -16,9 +16,9 @@ services:
       ACCOUNT_ALLOWED_ORIGINS: ${PSI_ACCOUNT_ALLOWED_ORIGINS:-}
       ACCOUNT_CONSENT_ORGANIZATIONS_JSON: ${PSI_ACCOUNT_CONSENT_ORGANIZATIONS_JSON:-}
       ACCOUNT_WORKBENCH_ORIGIN: ${PSI_ACCOUNT_WORKBENCH_ORIGIN:-}
-      ACCOUNT_HMAC_KEY: ${PSI_ACCOUNT_HMAC_KEY}
-      ACCOUNT_NAME_HMAC_KEY: ${PSI_ACCOUNT_NAME_HMAC_KEY}
-      ACCOUNT_RATE_HMAC_KEY: ${PSI_ACCOUNT_RATE_HMAC_KEY}
+      ACCOUNT_HMAC_KEY: ${PSI_ACCOUNT_HMAC_KEY:?run setup.py}
+      ACCOUNT_NAME_HMAC_KEY: ${PSI_ACCOUNT_NAME_HMAC_KEY:?run setup.py}
+      ACCOUNT_RATE_HMAC_KEY: ${PSI_ACCOUNT_RATE_HMAC_KEY:?run setup.py}
       ACCOUNT_GRPC_BIND: 0.0.0.0:50051
       ACCOUNT_MCP_BIND: 0.0.0.0:9443
       ACCOUNT_MTLS_CA: /run/psi/workload-ca.crt
@@ -51,7 +51,7 @@ services:
     restart: unless-stopped
     environment:
       PSI_ACCOUNT_HOST: ${PSI_ACCOUNT_HOST}
-      PSI_ACCOUNT_PROXY_TOKEN: ${PSI_ACCOUNT_PROXY_TOKEN}
+      PSI_ACCOUNT_PROXY_TOKEN: ${PSI_ACCOUNT_PROXY_TOKEN:?run setup.py}
     ports:
       - "${PSI_ACCOUNT_BIND_IP:-127.0.0.1}:${PSI_HTTPS_PORT}:443"
     volumes:
@@ -68,8 +68,8 @@ services:
     restart: "no"
     environment:
       ACCOUNT_INITIAL_ADMIN_PASSWORD: ${ACCOUNT_INITIAL_ADMIN_PASSWORD:-}
-      ACCOUNT_NAME_HMAC_KEY: ${PSI_ACCOUNT_NAME_HMAC_KEY}
-      ACCOUNT_MAINTENANCE_DATABASE_URL: postgres://psi_account_migrator:${PSI_MIGRATION_PASSWORD}@postgres:5432/psi_account
+      ACCOUNT_NAME_HMAC_KEY: ${PSI_ACCOUNT_NAME_HMAC_KEY:?run setup.py}
+      ACCOUNT_MAINTENANCE_DATABASE_URL: postgres://psi_account_migrator:${PSI_MIGRATION_PASSWORD:?run setup.py}@postgres:5432/psi_account
     depends_on:
       flyway:
         condition: service_completed_successfully
@@ -80,7 +80,7 @@ services:
     command: [maintain-loop]
     restart: unless-stopped
     environment:
-      ACCOUNT_MAINTENANCE_DATABASE_URL: postgres://psi_account_cleanup:${PSI_CLEANUP_PASSWORD}@postgres:5432/psi_account
+      ACCOUNT_MAINTENANCE_DATABASE_URL: postgres://psi_account_cleanup:${PSI_CLEANUP_PASSWORD:?run setup.py}@postgres:5432/psi_account
     depends_on:
       account:
         condition: service_healthy

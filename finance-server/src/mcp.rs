@@ -33,7 +33,6 @@ use serde_json::{Value, json};
 use std::{io::Cursor, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Semaphore};
 use uuid::Uuid;
-use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 const AUDIENCE: &str = "finance-mcp";
 const GATEWAY: &str = "agent-gateway";
@@ -495,11 +494,8 @@ pub async fn run_mcp(
                     let _permit=permit;
                     let Ok(Ok(stream))=tokio::time::timeout(Duration::from_secs(5),acceptor.accept(stream)).await else {return};
                     let is_gateway=stream.get_ref().1.peer_certificates().and_then(|chain|chain.first())
-                        .and_then(|cert|parse_x509_certificate(cert.as_ref()).ok())
-                        .and_then(|(_,cert)|cert.subject_alternative_name().ok().flatten()
-                           .map(|names|names.value.general_names.iter()
-                                .any(|name|matches!(name,GeneralName::URI("spiffe://psi.local/agent-gateway")))))
-                        .unwrap_or(false);
+                        .and_then(|cert| crate::events::workload_identity(cert.as_ref()).ok())
+                        == Some("agent-gateway");
                     if is_gateway {
                         let _=Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream),service).await;
                     }

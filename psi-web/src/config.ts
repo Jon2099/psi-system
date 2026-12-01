@@ -16,7 +16,7 @@ export const agentPath: string | undefined = import.meta.env.VITE_AGENT_PATH || 
 export const agentPreferencesPath = '/agent/preferences'
 export const agentAudience = 'agent-api'
 export const agentScopes: string = import.meta.env.VITE_AGENT_SCOPES || [
-  'psi.inventory.read', 'psi.lot.read', 'psi.order.read', 'finance.items.read',
-  'finance.allocations.read', 'finance.instructions.read', 'finance.differences.read',
+  'psi.inventory.read', 'psi.lot.read', 'psi.order.read', 'psi.member.read', 'finance.items.read',
+  'finance.allocations.read', 'finance.instructions.read', 'finance.differences.read', 'finance.member.read',
   'account.self.read',
 ].join(' ')

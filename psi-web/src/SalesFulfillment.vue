@@ -69,7 +69,7 @@ interface Shipment {
 type CommandKind = 'create' | 'confirm' | 'reserve' | 'register' | 'post' | 'cancel' | 'close-remainder' | 'reopen' | 'release' | 'reallocate' | 'return-draft' | 'return-post'
 interface Command { kind: CommandKind, path: string, key: string, payload: string, uncertain?: boolean }
 
-const props = defineProps<{ read: ScopedRead, write: Write }>()
+const props = defineProps<{ initialAccess?: Promise<Access>, read: ScopedRead, write: Write }>()
 const life = new AbortController()
 let listing = new AbortController()
 let detail = new AbortController()
@@ -218,7 +218,7 @@ async function initialize(): Promise<void> {
   loading.value = true
   listError.value = ''
   try {
-    access.value = await props.read<Access>('me/access', life.signal)
+    access.value = await (props.initialAccess ?? props.read<Access>('me/access', life.signal))
     life.signal.throwIfAborted()
     if (!can('sales.read')) {
       list.value = undefined

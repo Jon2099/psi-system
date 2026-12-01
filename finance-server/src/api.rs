@@ -498,6 +498,7 @@ async fn receipt(
     op: Write,
     key: &str,
     hash: &[u8],
+    legacy_hash: Option<&[u8]>,
     request_id: Uuid,
 ) -> Result<Option<Answer>> {
     let record: Option<(Vec<u8>, i32, Value)> = sqlx::query_as(
@@ -512,7 +513,7 @@ async fn receipt(
     .await?;
     record
         .map(|(prior, status, value)| {
-            if prior != hash {
+            if prior != hash && Some(prior.as_slice()) != legacy_hash {
                 return Err(Error::conflict("IDEMPOTENCY_CONFLICT"));
             }
             if let Some(correlation_id) = value["correlation_id"].as_str() {
@@ -525,6 +526,27 @@ async fn receipt(
             ))
         })
         .transpose()
+}
+
+fn receipt_hashes(
+    operation: &str,
+    target: Option<Uuid>,
+    body: &mut Value,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    let command_hash = |body: &Value| {
+        auth::digest(&serde_json::to_vec(&json!([target, body])).expect("command JSON"))
+    };
+    let legacy_hash = if operation == "bank_match.create" {
+        // An exact replay of a receipt written before canonicalization must still work.
+        let original = command_hash(body);
+        if let Some(lines) = body.get_mut("lines").and_then(Value::as_array_mut) {
+            lines.sort_by_cached_key(|line| line.to_string());
+        }
+        Some(original)
+    } else {
+        None
+    };
+    (command_hash(body), legacy_hash)
 }
 
 async fn write_handler(
@@ -559,12 +581,22 @@ async fn write_handler(
         roles.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
         roles.dedup();
     }
-    let hash = auth::digest(&serde_json::to_vec(&json!([target, body])).expect("command JSON"));
+    let (hash, legacy_hash) = receipt_hashes(op.name, target, &mut body);
     if matches!(op.name, "member.create" | "trade.retry") {
         let mut conn = app.db.acquire().await?;
         let actor = auth::actor(&mut conn, &identity, org, false).await?;
         actor.require(op.roles)?;
-        if let Some(replay) = receipt(&mut conn, &actor, op, key, &hash, request_id).await? {
+        if let Some(replay) = receipt(
+            &mut conn,
+            &actor,
+            op,
+            key,
+            &hash,
+            legacy_hash.as_deref(),
+            request_id,
+        )
+        .await?
+        {
             return Ok(replay);
         }
         drop(conn);
@@ -585,7 +617,17 @@ async fn write_handler(
         &format!("finance-command:{org}:{}:{}:{key}", actor.id, op.name),
     )
     .await?;
-    if let Some(replay) = receipt(&mut tx, &actor, op, key, &hash, request_id).await? {
+    if let Some(replay) = receipt(
+        &mut tx,
+        &actor,
+        op,
+        key,
+        &hash,
+        legacy_hash.as_deref(),
+        request_id,
+    )
+    .await?
+    {
         return Ok(replay);
     }
     let (status, response, subject) =
@@ -688,8 +730,27 @@ async fn command(
 }
 
 #[cfg(test)]
-mod error_response_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn bank_match_receipt_accepts_reordered_lines_and_preserves_the_old_hash() {
+        let mut first = json!({"lines":[{"settlement_id":"b","signed_minor":"300"},{"settlement_id":"a","signed_minor":"50"}]});
+        let old = auth::digest(&serde_json::to_vec(&json!([null, first])).unwrap());
+        let mut retry = first.clone();
+        retry["lines"].as_array_mut().unwrap().reverse();
+        let (canonical, legacy) = receipt_hashes("bank_match.create", None, &mut first);
+        assert_eq!(legacy, Some(old));
+        assert_eq!(
+            receipt_hashes("bank_match.create", None, &mut retry).0,
+            canonical
+        );
+        retry["lines"][0]["signed_minor"] = json!("51");
+        assert_ne!(
+            receipt_hashes("bank_match.create", None, &mut retry).0,
+            canonical
+        );
+    }
 
     #[tokio::test]
     async fn adds_request_metadata_to_fresh_and_replayed_business_errors() -> anyhow::Result<()> {

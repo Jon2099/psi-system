@@ -60,12 +60,22 @@ impl Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.status, Json(self.body())).into_response()
+        let mut response = (self.status, Json(self.body())).into_response();
+        if self.code == "HISTORY_SNAPSHOT_RATE_LIMIT" {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("60"),
+            );
+        }
+        response
     }
 }
 
 impl From<sqlx::Error> for Error {
     fn from(value: sqlx::Error) -> Self {
+        if value.as_database_error().and_then(|e| e.code()).as_deref() == Some("P7502") {
+            return Self::new(StatusCode::TOO_MANY_REQUESTS, "HISTORY_SNAPSHOT_RATE_LIMIT");
+        }
         tracing::error!(error = %value, "finance database operation failed");
         Self::unavailable("DATABASE_UNAVAILABLE")
     }

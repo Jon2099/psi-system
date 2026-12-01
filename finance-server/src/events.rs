@@ -759,6 +759,28 @@ struct Rpc {
     orgs: HashSet<Uuid>,
 }
 
+#[allow(clippy::result_large_err)]
+pub(crate) fn workload_identity(leaf: &[u8]) -> std::result::Result<&str, Status> {
+    let (_, cert) =
+        parse_x509_certificate(leaf).map_err(|_| Status::unauthenticated("INVALID_CERTIFICATE"))?;
+    let names = cert
+        .subject_alternative_name()
+        .map_err(|_| Status::unauthenticated("INVALID_CERTIFICATE"))?
+        .ok_or_else(|| Status::permission_denied("WORKLOAD_NOT_ALLOWED"))?;
+    let mut uris = names
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::URI(uri) => Some(*uri),
+            _ => None,
+        });
+    uris.next()
+        .filter(|_| uris.next().is_none())
+        .and_then(|uri| uri.strip_prefix("spiffe://psi.local/"))
+        .ok_or_else(|| Status::permission_denied("WORKLOAD_NOT_ALLOWED"))
+}
+
 pub(crate) fn require_peer<T>(
     request: &Request<T>,
     identities: &[&str],
@@ -769,16 +791,35 @@ pub(crate) fn require_peer<T>(
     let leaf = certificates
         .first()
         .ok_or_else(|| Status::unauthenticated("CERTIFICATE_REQUIRED"))?;
-    let (_, cert) = parse_x509_certificate(leaf.as_ref())
-        .map_err(|_| Status::unauthenticated("INVALID_CERTIFICATE"))?;
-    let alt = cert
-        .subject_alternative_name()
-        .map_err(|_| Status::unauthenticated("INVALID_CERTIFICATE"))?;
-    if !alt.is_some_and(|alt| alt.value.general_names.iter().any(|san|
-        matches!(san, GeneralName::URI(uri) if identities.iter().any(|identity|uri.strip_prefix("spiffe://psi.local/")==Some(*identity))))) {
+    let peer = workload_identity(leaf.as_ref())?;
+    if !identities.contains(&peer) {
         return Err(Status::permission_denied("WORKLOAD_NOT_ALLOWED"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod workload_tests {
+    use super::workload_identity;
+    use rcgen::{CertificateParams, KeyPair, SanType};
+
+    #[test]
+    fn a_workload_certificate_identifies_exactly_one_uri() {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        assert!(workload_identity(cert.der()).is_err());
+        params.subject_alt_names.push(SanType::URI(
+            "spiffe://psi.local/agent-gateway".try_into().unwrap(),
+        ));
+        let cert = params.self_signed(&key).unwrap();
+        assert_eq!(workload_identity(cert.der()).unwrap(), "agent-gateway");
+        params
+            .subject_alt_names
+            .push(SanType::URI("spiffe://psi.local/other".try_into().unwrap()));
+        let cert = params.self_signed(&key).unwrap();
+        assert!(workload_identity(cert.der()).is_err());
+    }
 }
 
 impl Rpc {

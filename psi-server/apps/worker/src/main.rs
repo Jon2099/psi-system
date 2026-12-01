@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
+use futures_util::FutureExt;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use std::panic::AssertUnwindSafe;
 use std::{env, fs, time::Duration};
-use tokio::signal::unix::{SignalKind, signal};
 
 fn setting(key: &str) -> Result<String> {
     env::var(key).with_context(|| format!("{key} is required"))
@@ -19,10 +20,22 @@ async fn run_job<F, Fut>(
 {
     while !*shutdown.borrow() {
         if clock.healthy() {
-            match next().await {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => tracing::error!(job=name,%error,"worker job failed"),
+            let task = AssertUnwindSafe(async { next().await }).catch_unwind();
+            tokio::pin!(task);
+            let result = tokio::select! {
+                result = &mut task => result,
+                _ = shutdown.changed() => {
+                    if tokio::time::timeout(Duration::from_secs(20), &mut task).await.is_err() {
+                        tracing::warn!(job=name, "worker job drain deadline reached");
+                    }
+                    return;
+                }
+            };
+            match result {
+                Ok(Ok(true)) => continue,
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) => tracing::error!(job=name,%error,"worker job failed"),
+                Err(_) => tracing::error!(job = name, "worker job panicked"),
             }
         }
         tokio::select! {
@@ -72,11 +85,14 @@ async fn main() -> Result<()> {
         Some(sender) => sender.deliver_next(&db, channel, &clock).await,
         None => Ok(false),
     };
-    let mut term = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let signal_stop = async {
-        tokio::select! {_=term.recv()=>{},_=interrupt.recv()=>{}}
+        #[cfg(unix)]
+        tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
         stop.send_replace(true);
     };
     let scrape_addr = env::var("PSI_METRICS_ADDR")

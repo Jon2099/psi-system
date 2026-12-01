@@ -143,7 +143,7 @@ services:
       args:
         VITE_PSI_PATH: ${PSI_AGENT_PSI_PATH-/api/v1}
         VITE_FINANCE_PATH: ${PSI_AGENT_FINANCE_PATH:-}
-        VITE_AGENT_SCOPES: ${PSI_AGENT_WEB_SCOPES:-offline_access psi.inventory.read psi.lot.read psi.order.read account.self.read}
+        VITE_AGENT_SCOPES: ${PSI_AGENT_WEB_SCOPES:-offline_access psi.inventory.read psi.lot.read psi.order.read psi.member.read account.self.read}
         VITE_ACCOUNT_ISSUER: ${PSI_WORKBENCH_ACCOUNT_ISSUER:-}
         VITE_BUSINESS_REFRESH: ${PSI_WORKBENCH_BUSINESS_REFRESH:-true}
         VITE_OIDC_CLIENT_ID: ${PSI_WORKBENCH_OIDC_CLIENT_ID:-}

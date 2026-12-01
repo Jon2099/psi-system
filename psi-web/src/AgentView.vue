@@ -843,15 +843,17 @@ function track(runId: string, resume = false): void {
   pausedProgress.delete(runId)
   const progress = (text: string) => { stage.value = { ...stage.value, [runId]: text } }
   let failedChecks = 0
+  let reconnectDelay = 400
   let checkDetailsFirst = resume
   if (resume) progress('正在更新处理进度')
   void (async () => {
     while (!signal.aborted) {
       const canStream = !checkDetailsFirst && !entry.pollDetails && !entry.terminalEvent && performance.now() >= entry.retryStreamAt
-      let retryDelay = canStream || checkDetailsFirst ? 400 : 1800
+      let retryDelay = canStream ? reconnectDelay : checkDetailsFirst ? 400 : 1800
       checkDetailsFirst = false
       const previousCursor = entry.cursor
       if (canStream) {
+        const connectedAt = performance.now()
         try {
           const response = await api.fetch(`runs/${runId}/events`, signal, { cursor: entry.cursor, stream: true })
           await consumeEvents(response, (id, type, data) => {
@@ -883,6 +885,7 @@ function track(runId: string, resume = false): void {
           progress(entry.pollDetails || limited ? '正在更新处理进度' : '连接中断，正在恢复进度')
           retryDelay = 1800
         }
+        reconnectDelay = performance.now() - connectedAt >= 5000 ? 400 : Math.min(1800, reconnectDelay * 2)
       }
       const advanced = entry.cursor !== previousCursor
       if (advanced) failedChecks = 0

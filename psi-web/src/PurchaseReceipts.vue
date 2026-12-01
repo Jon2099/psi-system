@@ -23,7 +23,7 @@ interface Command {
   uncertain?: boolean
 }
 
-const props = defineProps<{ read: ScopedRead, write: Write, organizationName?: string, agentEnabled?: boolean, assistantOpen?: boolean }>()
+const props = defineProps<{ initialAccess?: Promise<Access>, read: ScopedRead, write: Write, organizationName?: string, agentEnabled?: boolean, assistantOpen?: boolean }>()
 const emit = defineEmits<{ ask: [value: { context: Context, label: string }, trigger: HTMLButtonElement], closeAssistant: [] }>()
 const read = props.read
 const write = props.write
@@ -563,7 +563,7 @@ async function initialize(): Promise<void> {
   loading.value = true
   listError.value = ''
   try {
-    access.value = await read<Access>('me/access', life.signal)
+    access.value = await (props.initialAccess ?? read<Access>('me/access', life.signal))
     if (!canRead.value) return
     const list = await allPages<Warehouse>((path, query) => read(path, life.signal, query), 'warehouses')
     warehouses.value = new Map(list.map(item => [item.id, item]))

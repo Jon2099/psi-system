@@ -8,7 +8,7 @@ import { displayLocalTimestamp, displayTimestamp, quantity, stockDocuments, trac
 import { navigate } from './navigation'
 import TransitTransfers from './TransitTransfers.vue'
 
-const props = defineProps<{ read: <T>(path: string, signal: AbortSignal, query?: Query) => Promise<T>, agentEnabled?: boolean }>()
+const props = defineProps<{ initialAccess?: Promise<Access>, read: <T>(path: string, signal: AbortSignal, query?: Query) => Promise<T>, agentEnabled?: boolean }>()
 const emit = defineEmits<{
   ask: [value: { context: Context, label: string }, trigger: HTMLButtonElement]
   openSource: [href: string | undefined]
@@ -127,7 +127,7 @@ async function filter(): Promise<void> {
   await loadPage()
 }
 
-async function loadPage(): Promise<void> {
+async function loadPage(initialAccess?: Promise<Access>): Promise<void> {
   pending.abort()
   pending = new AbortController()
   const signal = pending.signal
@@ -136,7 +136,7 @@ async function loadPage(): Promise<void> {
   error.value = ''
   result.value = undefined
   try {
-    const granted = await read<Access>('me/access', signal)
+    const granted = await (initialAccess ?? read<Access>('me/access', signal))
     signal.throwIfAborted()
     access.value = granted
     const cursor = cursorStack.value.at(-1)
@@ -145,7 +145,7 @@ async function loadPage(): Promise<void> {
     })
     signal.throwIfAborted()
     // Cost remains hidden when the independently read capability is absent.
-    if (!granted.field_access.cost) {
+    if (!granted.field_access?.cost) {
       for (const row of page.items) delete row.value_minor
     }
     result.value = page
@@ -178,7 +178,7 @@ async function resolveProduct(id: string, signal: AbortSignal): Promise<void> {
   catch { /* The inventory result stays usable when the product catalogue is unavailable. */ }
 }
 
-async function refreshScope(): Promise<void> {
+async function refreshScope(initialAccess?: Promise<Access>): Promise<void> {
   base.abort()
   base = new AbortController()
   const signal = base.signal
@@ -204,7 +204,7 @@ async function refreshScope(): Promise<void> {
       loading.value = false
       return
     }
-    await loadPage()
+    await loadPage(initialAccess)
   }
   catch (cause) {
     if (!signal.aborted) {
@@ -351,7 +351,7 @@ function returnToPage(): void {
 }
 
 onMounted(() => {
-  void refreshScope()
+  void refreshScope(props.initialAccess)
   document.addEventListener('visibilitychange', returnToPage)
 })
 onUnmounted(() => {
@@ -370,7 +370,7 @@ onUnmounted(() => {
         </p>
         <p v-if="clearedRows && clearedRows === result?.items.length" class="subline">本页无实物，已清空的库存桶仍可追溯。</p>
       </div>
-      <button type="button" :disabled="loading" @click="refreshScope">
+      <button type="button" :disabled="loading" @click="refreshScope()">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>
         <span>刷新库存</span>
       </button>
@@ -428,7 +428,7 @@ onUnmounted(() => {
           <thead><tr>
             <th scope="col">商品</th><th scope="col">仓库</th><th scope="col">批次／序列号</th><th scope="col">状态</th>
             <th scope="col" class="number">在库</th><th scope="col" class="number">预留</th><th scope="col" class="number">可配</th>
-            <th scope="col">到期日</th><th v-if="access?.field_access.cost" scope="col" class="number">货值</th>
+            <th scope="col">到期日</th><th v-if="access?.field_access?.cost" scope="col" class="number">货值</th>
             <th scope="col" class="number"><span class="visually-hidden">操作</span></th>
           </tr></thead>
           <tbody>
@@ -451,7 +451,7 @@ onUnmounted(() => {
               <td class="number">{{ quantity(row.reserved) }}</td>
               <td class="number available">{{ quantity(row.available_qty) }}</td>
               <td>{{ row.expires_on || '—' }}<small v-if="row.expires_on" class="date-status">{{ row.date_verified_at ? '已核验' : '待核验' }}</small></td>
-              <td v-if="access?.field_access.cost" class="number">{{ yuan(row.value_minor) }}</td>
+              <td v-if="access?.field_access?.cost" class="number">{{ yuan(row.value_minor) }}</td>
               <td class="row-actions"><button v-if="row.lot_id || row.serial_id" type="button" class="text-button"
                   aria-haspopup="dialog" @click="showTrace(row, $event)">追溯</button>
                 <button v-if="agentEnabled" type="button" class="text-button" @click="emit('ask', {
@@ -465,7 +465,7 @@ onUnmounted(() => {
       </div>
       <div v-if="loading || error || !result?.items.length" class="empty" role="status">
         {{ loading ? '正在读取库存…' : error || '当前筛选范围没有库存记录。' }}
-        <button v-if="error && !warehouseUnavailable" ref="retryRead" type="button" @click="refreshScope">重新读取</button>
+        <button v-if="error && !warehouseUnavailable" ref="retryRead" type="button" @click="refreshScope()">重新读取</button>
       </div>
       <footer v-if="result || loading" class="table-footer">
         <span v-if="result">读取于 <time :datetime="result.read_at">{{ displayTimestamp(result.read_at) }}</time></span>

@@ -49,10 +49,6 @@ async fn lock_sources(db: &mut PgConnection, org: Uuid, h: &Original) -> Result<
         OR l.id IN (SELECT original_line_id FROM return_source WHERE org_id=$1 AND doc_line_id=ANY($2))
         OR l.id IN (SELECT source_stock_line_id FROM inspection WHERE org_id=$1 AND disposition_doc_id=$3))
         ORDER BY l.id FOR UPDATE").bind(org).bind(&h.lines).bind(h.doc_id).fetch_all(&mut *db).await?;
-    if h.kind == "shipment" {
-        sqlx::query("SELECT id FROM reservation WHERE org_id=$1 AND id IN (SELECT reservation_id FROM shipment_source
-            WHERE org_id=$1 AND doc_line_id=ANY($2)) ORDER BY id FOR UPDATE").bind(org).bind(&h.lines).fetch_all(&mut *db).await?;
-    }
     sqlx::query("SELECT id FROM lot WHERE org_id=$1 AND id IN (SELECT lot_id FROM stock_entry WHERE org_id=$1 AND posting_id=$2)
         ORDER BY id FOR UPDATE").bind(org).bind(h.id).fetch_all(&mut *db).await?;
     let scopes:Vec<(Uuid,Uuid)>=sqlx::query_as("SELECT DISTINCT warehouse_id,sku_id FROM stock_entry WHERE org_id=$1 AND posting_id=$2 ORDER BY 1,2")
@@ -62,6 +58,11 @@ async fn lock_sources(db: &mut PgConnection, org: Uuid, h: &Original) -> Result<
     }
     sqlx::query("SELECT id FROM stock_balance WHERE org_id=$1 AND id IN (SELECT bucket_id FROM stock_entry WHERE org_id=$1 AND posting_id=$2)
         ORDER BY id FOR UPDATE").bind(org).bind(h.id).fetch_all(&mut *db).await?;
+    // Match shipment and release: lot, stock scope, balance, then reservation.
+    if h.kind == "shipment" {
+        sqlx::query("SELECT id FROM reservation WHERE org_id=$1 AND id IN (SELECT reservation_id FROM shipment_source
+            WHERE org_id=$1 AND doc_line_id=ANY($2)) ORDER BY id FOR UPDATE").bind(org).bind(&h.lines).fetch_all(&mut *db).await?;
+    }
     Ok(())
 }
 

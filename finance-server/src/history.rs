@@ -579,6 +579,20 @@ mod wal_tests {
                 .bind(cutoff)
         };
         let issued = issued_cutoff().fetch_one(&mut *conn).await?;
+        // Fill the remaining quota without depending on the wall clock crossing a minute.
+        sqlx::query("UPDATE finance_history_issue_window SET issued=60,minute=date_trunc('minute',now())+interval '1 minute' WHERE org_id=$1")
+            .bind(org).execute(&mut *conn).await?;
+        let other_cutoff = cutoff - chrono::Duration::microseconds(1);
+        let rejected = issue(&mut conn, org, other_cutoff).await.unwrap_err();
+        ensure!(rejected.code == "HISTORY_SNAPSHOT_RATE_LIMIT");
+        let orphan: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM finance_snapshot WHERE org_id=$1 AND cutoff=$2)",
+        )
+        .bind(org)
+        .bind(other_cutoff)
+        .fetch_one(&mut *conn)
+        .await?;
+        ensure!(!orphan, "rate-limited snapshot was committed");
         conn.close().await?;
 
         let mut restarted = db.acquire().await?;

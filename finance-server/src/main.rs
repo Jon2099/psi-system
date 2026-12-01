@@ -68,11 +68,23 @@ async fn main() -> anyhow::Result<()> {
         _ => "FINANCE_DATABASE_URL",
     };
     let database_url = required(database_setting)?;
-    let db = PgPoolOptions::new()
+    let pool = PgPoolOptions::new()
         .max_connections(16)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect(&database_url)
-        .await?;
+        .acquire_timeout(Duration::from_secs(5));
+    let pool = if matches!(action.as_str(), "api" | "serve" | "worker") {
+        pool.after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET statement_timeout='15s'")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("SET lock_timeout='3s'").execute(conn).await?;
+                Ok(())
+            })
+        })
+    } else {
+        pool
+    };
+    let db = pool.connect(&database_url).await?;
     if action == "migrate" {
         return migrate(&db, simulation).await;
     }

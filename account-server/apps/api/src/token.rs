@@ -206,11 +206,24 @@ async fn revoke_grant(
     Ok(())
 }
 
+fn token_permit<'a>(app: &'a App, headers: &HeaderMap) -> Reply<tokio::sync::SemaphorePermit<'a>> {
+    app.token_limit
+        .acquire(crate::browser::trusted_source(app, headers))
+        .map_err(|seconds| {
+            Failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error":"rate_limit_exceeded"}),
+                Some(seconds),
+            )
+        })
+}
+
 pub async fn token(
     State(app): State<App>,
     headers: HeaderMap,
     Form(mut request): Form<TokenRequest>,
 ) -> Reply {
+    let _permit = token_permit(&app, &headers)?;
     let is_code = match request.grant_type.as_deref() {
         Some("authorization_code") => true,
         Some("refresh_token") => false,
@@ -446,6 +459,7 @@ pub async fn revoke(
     headers: HeaderMap,
     Form(body): Form<RevokeRequest>,
 ) -> Reply {
+    let _permit = token_permit(&app, &headers)?;
     let (id, secret) = credentials(&headers, body.client_id, body.client_secret)?;
     let mut tx = app.db.begin().await?;
     authenticated_client(&mut tx, &id, secret.as_deref()).await?;

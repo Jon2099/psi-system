@@ -60,7 +60,10 @@ impl HttpMetrics {
             5 => 2,
             _ => 3,
         };
-        let mut samples = self.0.lock().expect("HTTP metric counters");
+        let mut samples = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let histogram = &mut samples[operation][outcome];
         let micros = elapsed.as_micros();
         let index = BUCKETS.partition_point(|ms| u128::from(*ms) * 1000 < micros);
@@ -72,7 +75,10 @@ impl HttpMetrics {
     }
 
     fn write(&self, body: &mut String) {
-        let samples = *self.0.lock().expect("HTTP metric counters");
+        let samples = *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = "psi_http_request_duration_seconds";
         describe(
             body,
