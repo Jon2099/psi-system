@@ -1,3 +1,5 @@
+//! Chinese time expressions and business calendar windows.
+
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
 use chrono_tz::Tz;
 use regex::Regex;
@@ -425,19 +427,148 @@ mod tests {
     }
 
     #[test]
+    fn resolves_calendar_months_and_years_at_local_boundaries() {
+        let tz = chrono_tz::Asia::Shanghai;
+        let local_time = |year, month, day, minute| {
+            tz.with_ymd_and_hms(year, month, day, 0, minute, 0)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let new_year = local_time(2027, 1, 1, 1);
+        let new_year_start = local_time(2027, 1, 1, 0);
+        for (text, anchor, start, end) in [
+            (
+                "上个月",
+                new_year,
+                local_time(2026, 12, 1, 0),
+                new_year_start,
+            ),
+            ("去年", new_year, local_time(2026, 1, 1, 0), new_year_start),
+            ("今天", new_year, new_year_start, new_year),
+            (
+                "上个月",
+                local_time(2024, 3, 1, 0),
+                local_time(2024, 2, 1, 0),
+                local_time(2024, 3, 1, 0),
+            ),
+            (
+                "上个月",
+                local_time(2025, 3, 1, 0),
+                local_time(2025, 2, 1, 0),
+                local_time(2025, 3, 1, 0),
+            ),
+        ] {
+            assert_eq!(
+                resolve(text, anchor, tz, Weekday::Mon, 7, None),
+                Resolution::Resolved(Window {
+                    start_inclusive: start,
+                    end_exclusive: end,
+                    timezone: tz,
+                    received_at: anchor,
+                    expression: text.into(),
+                    turn: 7,
+                    calendar_revision: None,
+                }),
+                "{text} at {anchor}"
+            );
+        }
+    }
+
+    #[test]
+    fn selects_only_an_adjacent_previous_accounting_period() {
+        let day = |month, day| NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+        let january = AccountingPeriod {
+            start: day(1, 1),
+            end: day(2, 1),
+        };
+        let february = AccountingPeriod {
+            start: day(2, 1),
+            end: day(3, 1),
+        };
+        let march = AccountingPeriod {
+            start: day(3, 1),
+            end: day(4, 1),
+        };
+        let periods = [january, february, march];
+        for (date, expected) in [
+            (day(1, 1), None),
+            (day(2, 1), Some(january)),
+            (day(2, 28), Some(january)),
+            (day(3, 1), Some(february)),
+            (day(4, 1), None),
+        ] {
+            assert_eq!(
+                previous_accounting_period(&periods, date),
+                expected,
+                "{date}"
+            );
+        }
+        assert_eq!(
+            previous_accounting_period(&[january, march], day(3, 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn accounting_window_requires_a_positive_period_closed_at_admission() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 2, 1).unwrap();
+        let closed_at = "2026-01-31T16:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let tz = chrono_tz::Asia::Shanghai;
+        let expression = "上一财务账期";
+        let period = AccountingPeriod { start, end };
+        assert_eq!(
+            period.window(closed_at, tz, 7, 3, expression),
+            Some(Window {
+                start_inclusive: "2025-12-31T16:00:00Z".parse().unwrap(),
+                end_exclusive: closed_at,
+                timezone: tz,
+                received_at: closed_at,
+                expression: expression.into(),
+                turn: 7,
+                calendar_revision: Some(3),
+            }),
+        );
+        assert_eq!(
+            period.window(closed_at - Duration::nanoseconds(1), tz, 7, 3, expression),
+            None
+        );
+        for invalid in [
+            AccountingPeriod { start, end: start },
+            AccountingPeriod {
+                start: end,
+                end: start,
+            },
+        ] {
+            assert_eq!(invalid.window(closed_at, tz, 7, 3, expression), None);
+        }
+    }
+
+    #[test]
     fn respects_local_days_instead_of_fixed_24h() {
         let tz = "America/New_York".parse().unwrap();
-        let anchor = "2024-03-11T12:00:00Z".parse().unwrap();
-        let Resolution::Resolved(window) = resolve("昨天", anchor, tz, Weekday::Mon, 1, None)
-        else {
-            panic!()
-        };
-        assert_eq!(
-            (window.end_exclusive - window.start_inclusive).num_hours(),
-            23
-        );
+        for (admitted_at, expected_hours) in
+            [("2024-03-11T12:00:00Z", 23), ("2024-11-04T12:00:00Z", 25)]
+        {
+            let anchor = admitted_at.parse().unwrap();
+            let Resolution::Resolved(window) = resolve("昨天", anchor, tz, Weekday::Mon, 1, None)
+            else {
+                panic!("expected a local day at {admitted_at}");
+            };
+            assert_eq!(
+                window.end_exclusive - window.start_inclusive,
+                Duration::hours(expected_hours)
+            );
+        }
         assert!(matches!(
-            resolve("2024-03-10 02:30", anchor, tz, Weekday::Mon, 1, None),
+            resolve(
+                "2024-03-10 02:30",
+                "2024-03-11T12:00:00Z".parse().unwrap(),
+                tz,
+                Weekday::Mon,
+                1,
+                None
+            ),
             Resolution::Clarify(_)
         ));
     }

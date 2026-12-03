@@ -205,3 +205,91 @@ pub async fn projection(
     }
     Ok(Some(result))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn command(kind: Kind) -> Command {
+        Command {
+            org_id: Uuid::from_u128(1),
+            instruction_id: Uuid::from_u128(2),
+            merchant_id: Uuid::from_u128(3),
+            partner_id: Uuid::from_u128(4),
+            kind,
+            currency: "CNY".into(),
+            amount_minor: 6000,
+            counterparty_ref: "test-counterparty".into(),
+            payee_snapshot: (kind == Kind::Payout).then(|| json!({"name": "test", "ref": "A"})),
+            original_payment_id: (kind == Kind::Refund).then(|| Uuid::from_u128(5)),
+            refund_reason: (kind == Kind::Refund).then(|| "test refund".into()),
+        }
+    }
+
+    #[test]
+    fn receipt_serializes_only_the_identifier_for_its_operation_kind() {
+        for (kind, identifier) in [
+            (Kind::Collection, "payment_id"),
+            (Kind::Payout, "payment_id"),
+            (Kind::Refund, "refund_id"),
+        ] {
+            let command = command(kind);
+            let mut expected = json!({
+                "operation_id": command.instruction_id,
+                "status": "succeeded",
+                "simulated": true
+            });
+            expected[identifier] = json!(command.instruction_id);
+            assert_eq!(
+                serde_json::to_value(Receipt::success(&command)).unwrap(),
+                expected,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn payment_request_hash_ignores_snapshot_key_order_and_detects_payload_changes() {
+        let payout = command(Kind::Payout);
+        let hash = payout.request_hash();
+        let reordered = Command {
+            payee_snapshot: Some(serde_json::from_str(r#"{"ref":"A", "name":"test"}"#).unwrap()),
+            ..payout.clone()
+        };
+        assert_eq!(reordered.request_hash(), hash);
+
+        for (field, changed) in [
+            (
+                "amount",
+                Command {
+                    amount_minor: 6001,
+                    ..payout.clone()
+                },
+            ),
+            (
+                "merchant",
+                Command {
+                    merchant_id: Uuid::from_u128(6),
+                    ..payout.clone()
+                },
+            ),
+            (
+                "counterparty",
+                Command {
+                    counterparty_ref: "another-counterparty".into(),
+                    ..payout.clone()
+                },
+            ),
+            (
+                "payee snapshot",
+                Command {
+                    payee_snapshot: Some(json!({"name": "test", "ref": "B"})),
+                    ..payout
+                },
+            ),
+        ] {
+            assert_ne!(changed.request_hash(), hash, "changed {field}");
+        }
+    }
+}

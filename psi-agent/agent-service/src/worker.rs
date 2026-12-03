@@ -8,12 +8,12 @@ use crate::{
     },
     db::{self, Run},
     gateway::{AvailableTools, WorkerTools},
-    history::{History, Visibility},
+    history::History,
     lifecycle::{DRAIN_LIMIT, termination, unexpected},
     model::{
         AccountField, AssistantIntent, ContinuationContext, IntentDecision, IntentOutput, Models,
     },
-    policy::{Policy, Review as PolicyReview},
+    policy::{AnswerSource, Policy, Review as PolicyReview},
     recall::{self, Target as RecallTarget},
     setting,
     tool_ledger::{self, Position, Start},
@@ -29,16 +29,17 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc, Weekday};
 use psi_agent_framework::{
-    BatchError, Deadline, ToolPort,
+    BatchOutcome, Deadline, DriveOptions, ToolPort,
     clarification::{self, Clarification},
     recall as version_recall,
+    run::RunPort,
     time::AccountingPeriod,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, types::Json as DbJson};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, Semaphore},
     task::JoinSet,
@@ -67,19 +68,19 @@ struct Delivery<'a> {
 
 impl Delivery<'_> {
     async fn commit(self, answer: &Answer, evidence: &[Evidence]) -> Result<(), Error> {
-        self.worker.policy.ensure_current(&self.review)?;
         let status = if answer.coverage == "clarification" {
             "clarification"
         } else {
             "completed"
         };
-        db::finish(
+        db::finish_checked(
             &self.worker.db,
             self.run,
             status,
             Some(answer),
             None,
             evidence,
+            || self.worker.policy.ensure_current(&self.review),
         )
         .await
     }
@@ -470,150 +471,14 @@ impl Worker {
             read_id: String::new(),
             evidence_id: String::new(),
         };
-        let mut plan = if let Some(saved) = &run.plan {
-            saved.0.clone()
-        } else {
-            let (mut plan, revision) = self.plan(run, &credential, &op).await?;
-            if run.contract_version >= db::TASK_VERSION_CONTRACT && plan.task_id.is_none() {
-                plan.bind_task(run.id, None);
-            }
-            if let Some(revision) = revision {
-                self.save_bound_plan(run, &plan, revision).await?;
-            } else {
-                db::save_plan(&self.db, run, &plan).await?;
-            }
-            plan
-        };
-        if plan.clarification.is_some() {
-            return self.finish_clarification(run, claim, &plan).await;
-        }
-        if let Some(pair) = plan.catalogue_pair.take() {
-            if let Some(answer) = self
-                .resolve_catalogue_pair(run, &credential, &op, &mut plan, pair)
-                .await?
-            {
-                return self
-                    .finish_catalogue_clarification(run, claim, answer)
-                    .await;
-            }
-        } else if let Some(lookup) = plan.lookup.clone() {
-            let port = CatalogueTools {
-                worker: self,
-                run,
-                credential: &credential,
-                op: &op,
-            };
-            let result = psi_agent_framework::drive(tool_ledger::LOOKUP, &[lookup], &port)
-                .await?
-                .pop()
-                .ok_or(Error::Unavailable)??;
-            let content = self.content(run, "catalogue")?;
-            if let Some(candidate) =
-                result.confirmed(plan.catalogue_confirmation.as_ref(), &content)?
-            {
-                plan.apply_catalogue_choice(&run.input.0, candidate.context);
-                db::save_plan(&self.db, run, &plan).await?;
-            } else {
-                if matches!(
-                    plan.catalogue_confirmation,
-                    Some(CatalogueConfirmation::Selected(_))
-                ) {
-                    plan.catalogue_confirmation = Some(CatalogueConfirmation::SelectAgain);
-                    db::save_plan(&self.db, run, &plan).await?;
-                }
-                let text = if result.lookup.tool == Tool::PurchaseOrderCandidates {
-                    if result.candidates.is_empty() {
-                        "当前可见范围内没有匹配的采购单，请核对单号。"
-                    } else if plan.catalogue_confirmation.is_some() {
-                        "采购单候选已更新，请重新选择或输入准确单号。"
-                    } else {
-                        "请选择要核对的采购单，也可以输入准确单号。"
-                    }
-                } else if result.candidates.is_empty() {
-                    "当前可见范围内没有匹配记录，请核对名称或编码。"
-                } else if plan.catalogue_confirmation.is_some() {
-                    "请从当前可用的候选中重新选择。"
-                } else {
-                    "请选择匹配的查询对象。"
-                };
-                return self
-                    .finish_catalogue_clarification(run, claim, (text, result))
-                    .await;
-            }
-        }
-        if plan.clarification.is_some() {
-            return self.finish_clarification(run, claim, &plan).await;
-        }
-        let port = RunTools {
+        psi_agent_framework::run::execute(&BusinessRun {
             worker: self,
             run,
-            credential: &credential,
-            op: &op,
-            plan: &plan,
-        };
-        let mut results = business::execution::Results::new(
-            &plan,
-            run.contract_version >= db::CHANNEL_PURCHASE_CONTRACT,
-        );
-        let executed = psi_agent_framework::drive_batches(
-            tool_ledger::BUSINESS,
-            plan.calls.clone(),
-            &port,
-            |batch| results.observe(batch, || self.content(run, "tool_result")),
-        )
-        .await;
-        match executed {
-            Ok(()) => {}
-            Err(BatchError {
-                step,
-                error: Error::Budget,
-            }) if step > tool_ledger::BUSINESS => results.exhausted(),
-            Err(error) => return Err(error.error),
-        }
-        if results.warehouse_scope_unavailable() {
-            plan.require_warehouse_choice();
-            db::save_plan(&self.db, run, &plan).await?;
-            return self.finish_clarification(run, claim, &plan).await;
-        }
-        let (facts, mut evidence, missing) = results.finish();
-        let mut delivery = self.delivery(run, claim).await?;
-        let mut answer = delivery.review.completed(facts, &mut evidence, missing)?;
-        if (run.contract_version >= db::BUSINESS_EXPLANATION_CONTRACT
-            || run.contract_version >= db::RECALL_EXPLANATION_CONTRACT
-                && plan.intent == Some(Intent::RecallReason))
-            && !answer.facts.is_empty()
-            && run.model_route.is_some()
-            && self.models.configured(run.org_id)
-        {
-            let history = self.history(run, &delivery.credential, &op, run.input.start_new_task);
-            let request = business::explanation::Request::new(&run.input.text, &answer);
-            let revision = delivery.review.version();
-            let text = match self
-                .models
-                .explain(&self.db, run, &history, &request, revision)
-                .await
-            {
-                Ok(text) => text,
-                Err(
-                    Error::Budget
-                    | Error::SubjectModelBudget
-                    | Error::Blocked
-                    | Error::Conflict("HISTORY_CHANGED"),
-                ) => None,
-                Err(error) => return Err(error),
-            };
-            delivery = self.delivery(run, claim).await?;
-            if delivery.review.version() != revision {
-                answer = delivery
-                    .review
-                    .completed(answer.facts, &mut evidence, answer.missing)?;
-            } else if let Some(text) = text
-                && delivery.review.allows_explanation(&text)?
-            {
-                answer.explanation = Some(business::explanation::Explanation::new(text, &answer));
-            }
-        }
-        delivery.commit(&answer, &evidence).await
+            claim,
+            credential,
+            op,
+        })
+        .await
     }
 
     async fn catalogue_result(
@@ -1489,13 +1354,7 @@ impl Worker {
                     history
                         .recall_visibility(source.id, &evidence)
                         .await
-                        .map(|visibility| match visibility {
-                            Visibility::Allowed { .. } => {
-                                version_recall::Visibility::Visible((source, offer))
-                            }
-                            Visibility::Hidden => version_recall::Visibility::Hidden,
-                            Visibility::Unavailable => version_recall::Visibility::Unavailable,
-                        })
+                        .map(|visibility| visibility.map(|()| (source, offer)))
                 }))
             },
         )
@@ -1549,7 +1408,7 @@ impl Worker {
         if &offered != expected
             || !matches!(
                 history.recall_visibility(source.id, &evidence).await?,
-                Visibility::Allowed { .. }
+                version_recall::Visibility::Visible(())
             )
         {
             return Err(changed());
@@ -1653,6 +1512,201 @@ impl Worker {
     }
 }
 
+struct BusinessRun<'a> {
+    worker: &'a Worker,
+    run: &'a Run,
+    claim: Uuid,
+    credential: Credential,
+    op: AdmissionOperation,
+}
+
+enum RunOutput {
+    Clarification(Box<Plan>),
+    Catalogue(&'static str, CatalogueResult),
+    Answer {
+        intent: Option<Intent>,
+        source: AnswerSource,
+    },
+}
+
+impl RunPort for BusinessRun<'_> {
+    type Plan = Plan;
+    type Output = RunOutput;
+    type Error = Error;
+
+    async fn plan(&self) -> Result<Plan, Error> {
+        let (worker, run, credential, op) = (self.worker, self.run, &self.credential, &self.op);
+        let plan = if let Some(saved) = &run.plan {
+            saved.0.clone()
+        } else {
+            let (mut plan, revision) = worker.plan(run, credential, op).await?;
+            if run.contract_version >= db::TASK_VERSION_CONTRACT && plan.task_id.is_none() {
+                plan.bind_task(run.id, None);
+            }
+            if let Some(revision) = revision {
+                worker.save_bound_plan(run, &plan, revision).await?;
+            } else {
+                db::save_plan(&worker.db, run, &plan).await?;
+            }
+            plan
+        };
+        Ok(plan)
+    }
+
+    async fn resolve(&self, mut plan: Plan) -> Result<ControlFlow<RunOutput, Plan>, Error> {
+        let (worker, run, credential, op) = (self.worker, self.run, &self.credential, &self.op);
+        if plan.clarification.is_some() {
+            return Ok(ControlFlow::Break(RunOutput::Clarification(Box::new(plan))));
+        }
+        if let Some(pair) = plan.catalogue_pair.take() {
+            if let Some(answer) = worker
+                .resolve_catalogue_pair(run, credential, op, &mut plan, pair)
+                .await?
+            {
+                return Ok(ControlFlow::Break(RunOutput::Catalogue(answer.0, answer.1)));
+            }
+        } else if let Some(lookup) = plan.lookup.clone() {
+            let port = CatalogueTools {
+                worker,
+                run,
+                credential,
+                op,
+            };
+            let result = psi_agent_framework::drive(tool_ledger::LOOKUP, &[lookup], &port)
+                .await?
+                .pop()
+                .ok_or(Error::Unavailable)??;
+            let content = worker.content(run, "catalogue")?;
+            if let Some(candidate) =
+                result.confirmed(plan.catalogue_confirmation.as_ref(), &content)?
+            {
+                plan.apply_catalogue_choice(&run.input.0, candidate.context);
+                db::save_plan(&worker.db, run, &plan).await?;
+            } else {
+                if matches!(
+                    plan.catalogue_confirmation,
+                    Some(CatalogueConfirmation::Selected(_))
+                ) {
+                    plan.catalogue_confirmation = Some(CatalogueConfirmation::SelectAgain);
+                    db::save_plan(&worker.db, run, &plan).await?;
+                }
+                let text = if result.lookup.tool == Tool::PurchaseOrderCandidates {
+                    if result.candidates.is_empty() {
+                        "当前可见范围内没有匹配的采购单，请核对单号。"
+                    } else if plan.catalogue_confirmation.is_some() {
+                        "采购单候选已更新，请重新选择或输入准确单号。"
+                    } else {
+                        "请选择要核对的采购单，也可以输入准确单号。"
+                    }
+                } else if result.candidates.is_empty() {
+                    "当前可见范围内没有匹配记录，请核对名称或编码。"
+                } else if plan.catalogue_confirmation.is_some() {
+                    "请从当前可用的候选中重新选择。"
+                } else {
+                    "请选择匹配的查询对象。"
+                };
+                return Ok(ControlFlow::Break(RunOutput::Catalogue(text, result)));
+            }
+        }
+        if plan.clarification.is_some() {
+            return Ok(ControlFlow::Break(RunOutput::Clarification(Box::new(plan))));
+        }
+        Ok(ControlFlow::Continue(plan))
+    }
+
+    async fn execute(&self, mut plan: Plan) -> Result<RunOutput, Error> {
+        let (worker, run, credential, op) = (self.worker, self.run, &self.credential, &self.op);
+        let port = RunTools {
+            worker,
+            run,
+            credential,
+            op,
+            plan: &plan,
+        };
+        let mut results = business::execution::Results::new(
+            &plan,
+            run.contract_version >= db::CHANNEL_PURCHASE_CONTRACT,
+        );
+        let executed = psi_agent_framework::drive_batches_with_options(
+            tool_ledger::BUSINESS,
+            plan.calls.clone(),
+            &port,
+            DriveOptions::default(),
+            |batch| results.observe(batch, || worker.content(run, "tool_result")),
+        )
+        .await;
+        match executed.map_err(|failure| failure.error)? {
+            BatchOutcome::Completed => {}
+            BatchOutcome::Exhausted { .. } => results.exhausted(),
+        }
+        if results.warehouse_scope_unavailable() {
+            plan.require_warehouse_choice();
+            db::save_plan(&worker.db, run, &plan).await?;
+            return Ok(RunOutput::Clarification(Box::new(plan)));
+        }
+        let (facts, evidence, missing) = results.finish();
+        Ok(RunOutput::Answer {
+            intent: plan.intent,
+            source: AnswerSource {
+                facts,
+                evidence,
+                missing,
+            },
+        })
+    }
+
+    async fn deliver(&self, output: RunOutput) -> Result<(), Error> {
+        let (worker, run, claim, op) = (self.worker, self.run, self.claim, &self.op);
+        let (intent, source) = match output {
+            RunOutput::Clarification(plan) => {
+                return worker.finish_clarification(run, claim, &plan).await;
+            }
+            RunOutput::Catalogue(text, result) => {
+                return worker
+                    .finish_catalogue_clarification(run, claim, (text, result))
+                    .await;
+            }
+            RunOutput::Answer { intent, source } => (intent, source),
+        };
+        let mut delivery = worker.delivery(run, claim).await?;
+        let (mut answer, mut evidence) = source.project(&delivery.review)?;
+        if (run.contract_version >= db::BUSINESS_EXPLANATION_CONTRACT
+            || run.contract_version >= db::RECALL_EXPLANATION_CONTRACT
+                && intent == Some(Intent::RecallReason))
+            && !answer.facts.is_empty()
+            && run.model_route.is_some()
+            && worker.models.configured(run.org_id)
+        {
+            let history = worker.history(run, &delivery.credential, op, run.input.start_new_task);
+            let request = business::explanation::Request::new(&run.input.text, &answer);
+            let revision = delivery.review.version();
+            let text = match worker
+                .models
+                .explain(&worker.db, run, &history, &request, revision)
+                .await
+            {
+                Ok(text) => text,
+                Err(
+                    Error::Budget
+                    | Error::SubjectModelBudget
+                    | Error::Blocked
+                    | Error::Conflict("HISTORY_CHANGED"),
+                ) => None,
+                Err(error) => return Err(error),
+            };
+            delivery = worker.delivery(run, claim).await?;
+            if delivery.review.version() != revision {
+                (answer, evidence) = source.project(&delivery.review)?;
+            } else if let Some(text) = text
+                && delivery.review.allows_explanation(&text)?
+            {
+                answer.explanation = Some(business::explanation::Explanation::new(text, &answer));
+            }
+        }
+        delivery.commit(&answer, &evidence).await
+    }
+}
+
 struct CatalogueResult {
     lookup: Call,
     read_at: DateTime<Utc>,
@@ -1752,6 +1806,10 @@ impl ToolPort<Call> for RunTools<'_> {
                 self.plan,
             )
             .await
+    }
+
+    fn exhausted(&self, error: &Error) -> bool {
+        matches!(error, Error::Budget)
     }
 
     fn aborts(&self, error: &Error) -> bool {

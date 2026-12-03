@@ -1,12 +1,15 @@
 pub mod clarification;
 pub mod context;
 pub mod model;
+pub mod policy;
 pub mod recall;
+pub mod run;
 pub mod task;
-pub mod time;
+pub use psi_nl_time as time;
 
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use std::num::NonZeroUsize;
 use std::{future::Future, time::Duration};
 
 #[derive(Clone, Copy)]
@@ -54,6 +57,24 @@ pub trait ToolPort<Call: Sync>: Sync {
     ) -> impl Future<Output = Result<Self::Receipt, Self::Error>> + Send + 'a;
 
     fn aborts(&self, error: &Self::Error) -> bool;
+
+    /// Whether exhaustion after a completed batch permits delivering partial results.
+    fn exhausted(&self, _error: &Self::Error) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DriveOptions {
+    pub concurrency: NonZeroUsize,
+}
+
+impl Default for DriveOptions {
+    fn default() -> Self {
+        Self {
+            concurrency: NonZeroUsize::new(3).unwrap(),
+        }
+    }
 }
 
 /// Reserve a validated batch, then execute independent calls with bounded concurrency.
@@ -63,11 +84,20 @@ pub async fn drive<Call: Sync, Port: ToolPort<Call>>(
     plan: &[Call],
     port: &Port,
 ) -> Result<Vec<Result<Port::Receipt, Port::Error>>, Port::Error> {
+    drive_with_options(step, plan, port, DriveOptions::default()).await
+}
+
+pub async fn drive_with_options<Call: Sync, Port: ToolPort<Call>>(
+    step: i16,
+    plan: &[Call],
+    port: &Port,
+    options: DriveOptions,
+) -> Result<Vec<Result<Port::Receipt, Port::Error>>, Port::Error> {
     port.reserve(step, plan).await?;
     let mut results: Vec<_> = (0..plan.len()).map(|_| None).collect();
     let mut calls = plan.iter().enumerate();
     let mut pending = FuturesUnordered::new();
-    for (index, call) in calls.by_ref().take(3) {
+    for (index, call) in calls.by_ref().take(options.concurrency.get()) {
         pending.push(execute(port, Position { step, index }, call));
     }
     while let Some((index, result)) = pending.next().await {
@@ -99,39 +129,90 @@ pub struct BatchError<E> {
     pub error: E,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum BatchOutcome {
+    Completed,
+    Exhausted { step: i16 },
+}
+
 /// Replay from the first batch. The port returns the usable receipts for recorded
 /// positions. The domain callback observes a complete batch before proposing more work.
 /// An empty continuation records normal completion. Returning `None` stops immediately,
 /// for example when current permissions require new input before more tools may run.
 pub async fn drive_batches<Call: Sync, Port: ToolPort<Call>>(
     first_step: i16,
-    mut batch: Vec<Call>,
+    batch: Vec<Call>,
     port: &Port,
-    mut decide: impl FnMut(
+    decide: impl FnMut(
         Vec<(Call, Result<Port::Receipt, Port::Error>)>,
     ) -> Result<Option<Vec<Call>>, Port::Error>,
 ) -> Result<(), BatchError<Port::Error>> {
+    drive_batches_inner(
+        first_step,
+        batch,
+        port,
+        DriveOptions::default(),
+        decide,
+        |_| false,
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn drive_batches_with_options<Call: Sync, Port: ToolPort<Call>>(
+    first_step: i16,
+    batch: Vec<Call>,
+    port: &Port,
+    options: DriveOptions,
+    decide: impl FnMut(
+        Vec<(Call, Result<Port::Receipt, Port::Error>)>,
+    ) -> Result<Option<Vec<Call>>, Port::Error>,
+) -> Result<BatchOutcome, BatchError<Port::Error>> {
+    drive_batches_inner(first_step, batch, port, options, decide, |error| {
+        port.exhausted(error)
+    })
+    .await
+}
+
+async fn drive_batches_inner<Call: Sync, Port: ToolPort<Call>>(
+    first_step: i16,
+    mut batch: Vec<Call>,
+    port: &Port,
+    options: DriveOptions,
+    mut decide: impl FnMut(
+        Vec<(Call, Result<Port::Receipt, Port::Error>)>,
+    ) -> Result<Option<Vec<Call>>, Port::Error>,
+    exhausted: impl Fn(&Port::Error) -> bool,
+) -> Result<BatchOutcome, BatchError<Port::Error>> {
     let mut step = first_step;
     let mut submitted = batch
         .iter()
         .map(|call| port.identity(call))
         .collect::<std::collections::BTreeSet<_>>();
-    loop {
-        let result = drive(step, &batch, port)
-            .await
-            .map_err(|error| BatchError { step, error })?;
+    let outcome = loop {
+        let result = match drive_with_options(step, &batch, port, options).await {
+            Ok(result) => result,
+            Err(error) => break Err(error),
+        };
         if batch.is_empty() {
-            return Ok(());
+            break Ok(BatchOutcome::Completed);
         }
-        let Some(mut next) = decide(batch.into_iter().zip(result).collect())
-            .map_err(|error| BatchError { step, error })?
-        else {
-            return Ok(());
+        let mut next = match decide(batch.into_iter().zip(result).collect()) {
+            Ok(Some(next)) => next,
+            Ok(None) => break Ok(BatchOutcome::Completed),
+            Err(error) => break Err(error),
         };
         next.sort_by_cached_key(|call| port.identity(call));
         next.retain(|call| submitted.insert(port.identity(call)));
         batch = next;
         step += 1;
+    };
+    match outcome {
+        Err(error) if step != first_step && exhausted(&error) => {
+            Ok(BatchOutcome::Exhausted { step })
+        }
+        Err(error) => Err(BatchError { step, error }),
+        Ok(outcome) => Ok(outcome),
     }
 }
 
@@ -144,6 +225,7 @@ mod tests {
     #[derive(Default)]
     struct Port {
         deny: bool,
+        deny_continuation: bool,
         started: AtomicUsize,
         active: AtomicUsize,
         peak: AtomicUsize,
@@ -158,8 +240,12 @@ mod tests {
             *call
         }
 
-        async fn reserve(&self, _: i16, _: &[u64]) -> Result<(), Self::Error> {
-            if self.deny { Err("budget") } else { Ok(()) }
+        async fn reserve(&self, step: i16, _: &[u64]) -> Result<(), Self::Error> {
+            if self.deny || (self.deny_continuation && step > 0) {
+                Err("budget")
+            } else {
+                Ok(())
+            }
         }
 
         async fn execute(&self, _: Position, call: &u64) -> Result<u64, Self::Error> {
@@ -173,6 +259,10 @@ mod tests {
 
         fn aborts(&self, _: &Self::Error) -> bool {
             true
+        }
+
+        fn exhausted(&self, error: &Self::Error) -> bool {
+            *error == "budget"
         }
     }
 
@@ -190,6 +280,40 @@ mod tests {
         let receipts = drive(0, &calls, &allowed).await.unwrap();
         assert_eq!(receipts, calls.map(Ok));
         assert_eq!(allowed.peak.load(SeqCst), 3);
+
+        let serial = Port::default();
+        let options = DriveOptions {
+            concurrency: NonZeroUsize::MIN,
+        };
+        assert_eq!(
+            drive_with_options(0, &calls, &serial, options)
+                .await
+                .unwrap(),
+            calls.map(Ok)
+        );
+        assert_eq!(serial.peak.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_later_budget_failure_allows_partial_delivery() {
+        let port = Port {
+            deny_continuation: true,
+            ..Port::default()
+        };
+        let options = DriveOptions::default();
+        let outcome = drive_batches_with_options(0, vec![1], &port, options, |_| Ok(Some(vec![2])))
+            .await
+            .unwrap();
+        assert_eq!(outcome, BatchOutcome::Exhausted { step: 1 });
+        assert_eq!(port.started.load(SeqCst), 1);
+
+        let Err(failure) =
+            drive_batches_with_options(1, vec![1], &port, options, |_| unreachable!()).await
+        else {
+            panic!("the first batch must fit the budget");
+        };
+        assert_eq!(failure.error, "budget");
+        assert_eq!(port.started.load(SeqCst), 1);
     }
 
     #[derive(Default)]

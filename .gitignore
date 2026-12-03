@@ -2,3 +2,4 @@ psi-server/.DS_Store
 .DS_Store
 /问题记录
 /.workbuddy
+*.pyc

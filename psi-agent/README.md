@@ -62,6 +62,8 @@ python3 agent_setup.py \
 
 主模型、备用模型和健康探测共用同一份意图分类提示词。Compose 默认以只读方式挂载项目自带配置；如果想在本地单独改，可以把文件放到 `.local/agent/worker` 下并设置 `PSI_AGENT_MODEL_PROMPT_FILE=/run/psi/文件名`，改完重跑一次 `agent_setup.py` 让 Compose 重建 Worker 即可。直接运行 Worker 时则通过 `AGENT_MODEL_PROMPT_FILE` 指定路径并重启，省略变量时会使用随二进制构建的默认配置。显式指定的文件必须可读且为非空 UTF-8，可对照 [提示词文件](agent-service/config/intent-system-prompt.txt) 和 [本地部署说明](../本地部署/README.md#经营对话与-web-工作台)。
 
+每条本地模型配置或 Nacos 的供应商配置都可指定 `chat`。默认发送 `temperature: 0` 和 JSON 响应格式。兼容端点拒绝这些字段时，可设置 `"chat": {"json_object": false, "temperature": null}`。关闭 `json_object` 时，响应可返回裸 JSON，或用一层 Markdown 代码围栏包住完整的 JSON。两种返回方式均须通过结构校验。调整 Nacos 供应商的 `chat` 时请递增目录修订号。
+
 每次模型请求都会在 `agent_model_attempt` 记录预留的输入/输出预算、调用结果和供应商返回的 token 用量；发生接管时保留已预留预算，结果未知的记录保持为空，方便和已确认用量区分开。
 
 ### 备份、恢复与测试

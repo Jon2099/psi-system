@@ -15,13 +15,17 @@ use provider::{Definition, Provider};
 use psi_agent_framework::{
     Deadline,
     context::Budget,
-    model::{self, Failure, Limits, ModelPort, Outcome, Receipt, Response, SendFailure, Usage},
+    model::{
+        self, Failure, Limits, ModelPort, Outcome, Receipt, Response, SendFailure,
+        health::{Health, HealthPolicy, ProbeSchedule, RejectionCooldown},
+    },
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroU8,
     sync::{Arc, LazyLock, Mutex, RwLock},
     time::{Duration, Instant, SystemTime},
 };
@@ -37,6 +41,8 @@ struct Config {
     key_env: Option<String>,
     key_file: Option<std::path::PathBuf>,
     organizations: BTreeSet<Uuid>,
+    #[serde(default)]
+    chat: model::chat::ChatOptions,
     #[serde(default = "standard_window")]
     context_tokens: usize,
 }
@@ -83,6 +89,10 @@ const OUTPUT_SCHEMA_HEADING: &str = "\n\nOutput JSON Schema:\n";
 const EXPLANATION_OUTPUT_TOKENS: usize = 384;
 const PROBE_CONCURRENCY: usize = 2;
 const PROBE_TICK_MS: u64 = 100;
+const REJECTION_THRESHOLD: NonZeroU8 = NonZeroU8::new(2).unwrap();
+const REJECTION_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const REJECTION_BODY_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_REJECTION_BODY_BYTES: usize = 8_192;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -297,62 +307,6 @@ pub enum AssistantIntent {
     VerifyPrevious,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ProbeSchedule {
-    since: Instant,
-    due: Instant,
-    retry_not_before: Option<Instant>,
-    generation: u64,
-}
-
-#[derive(Default)]
-struct Health {
-    probe: Option<ProbeSchedule>,
-    failure_since: Option<Instant>,
-    unhealthy_since: Option<Instant>,
-    failures: u32,
-    probe_failures: u32,
-    recovered: u8,
-    verified: bool,
-    isolated: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-struct HealthPolicy {
-    failure_threshold: u32,
-    failure_window_ms: u64,
-    probe_interval_ms: u64,
-    probe_timeout_ms: u64,
-    recovery_successes: u8,
-    recovery_min_age_ms: u64,
-    max_backoff_ms: u64,
-}
-impl Default for HealthPolicy {
-    fn default() -> Self {
-        Self {
-            failure_threshold: 2,
-            failure_window_ms: 30_000,
-            probe_interval_ms: 15_000,
-            probe_timeout_ms: 4_000,
-            recovery_successes: 2,
-            recovery_min_age_ms: 30_000,
-            max_backoff_ms: 120_000,
-        }
-    }
-}
-impl HealthPolicy {
-    fn valid(self) -> bool {
-        (1..=32).contains(&self.failure_threshold)
-            && (1..=16).contains(&self.recovery_successes)
-            && (100..=3_600_000).contains(&self.failure_window_ms)
-            && (100..=3_600_000).contains(&self.probe_interval_ms)
-            && (1..self.probe_interval_ms).contains(&self.probe_timeout_ms)
-            && (1..=3_600_000).contains(&self.recovery_min_age_ms)
-            && (self.probe_interval_ms..=7_200_000).contains(&self.max_backoff_ms)
-    }
-}
-
 #[derive(Clone)]
 struct Candidate {
     alias: String,
@@ -369,6 +323,8 @@ struct CandidateState {
     slots: Arc<Semaphore>,
     first_probe: Arc<Semaphore>,
     health: Mutex<Health>,
+    intent_rejections: Mutex<RejectionCooldown>,
+    explanation_rejections: Mutex<RejectionCooldown>,
 }
 
 impl Candidate {
@@ -400,6 +356,8 @@ impl Candidate {
                 slots: Arc::new(Semaphore::new(4)),
                 first_probe: Arc::new(Semaphore::new(1)),
                 health: Mutex::new(Health::default()),
+                intent_rejections: Mutex::default(),
+                explanation_rejections: Mutex::default(),
             }),
         }))
     }
@@ -634,7 +592,7 @@ impl Models {
                 (None, Some(path)) => std::fs::read_to_string(path)?,
                 _ => anyhow::bail!("configure one credential source for each model"),
             };
-            let provider = Arc::new(Provider::local(https(&item.url)?, key)?);
+            let provider = Arc::new(Provider::local(https(&item.url)?, key, item.chat)?);
             let alias = item.alias.unwrap_or_else(|| item.model.clone());
             candidates.push(Candidate::new(
                 alias,
@@ -1065,7 +1023,12 @@ impl Models {
     fn reschedule_probes(candidates: &[Arc<Candidate>], old: HealthPolicy, new: HealthPolicy) {
         if old != new {
             for target in candidates {
-                target.state.health.lock().unwrap().reschedule(new);
+                target
+                    .state
+                    .health
+                    .lock()
+                    .unwrap()
+                    .reschedule(new, probe_jitter);
             }
         }
     }
@@ -1091,8 +1054,8 @@ impl Models {
                     };
                     let now = Instant::now();
                     let mut ready: Vec<_> = candidates.iter().filter_map(|target| {
-                        let probe = target.state.health.lock().unwrap().probe?;
-                        (probe.due <= now && target.provider.enabled() && self.permits(target)
+                        let probe = target.ready_probe(now)?;
+                        (target.provider.enabled() && self.permits(target)
                             && !active.contains(&target.alias)).then_some((probe, target))
                     }).collect();
                     ready.sort_by_key(|(probe, _)| probe.due);
@@ -1116,7 +1079,7 @@ impl Models {
         let Ok(_permit) = target.state.first_probe.clone().try_acquire_owned() else {
             return;
         };
-        if !self.permits(target) || target.state.health.lock().unwrap().probe != Some(probe) {
+        if !self.permits(target) || target.ready_probe(Instant::now()) != Some(probe) {
             return;
         }
         let result = tokio::time::timeout(
@@ -1140,47 +1103,24 @@ impl Models {
             return;
         }
         let policy = self.health_policy();
+        let result = match result {
+            Ok(Ok(reply))
+                if reply.decision.intent == Some(IntentDecision::Business(Intent::Inventory)) =>
+            {
+                Ok(())
+            }
+            Ok(Ok(_)) => Err(Failure::Output),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(Failure::Temporary),
+        };
         let mut health = target.state.health.lock().unwrap();
-        if health.probe != Some(probe) || health.isolated {
+        if health.probe() != Some(probe) {
             return;
         }
         let now = Instant::now();
-        match result {
-            Ok(Ok(Response {
-                decision:
-                    IntentOutput {
-                        intent: Some(IntentDecision::Business(Intent::Inventory)),
-                        ..
-                    },
-                ..
-            })) => {
-                health.recovered = health.recovered.saturating_add(1);
-                health.probe_failures = 0;
-                if health.recovered >= policy.recovery_successes
-                    && health.unhealthy_since.is_some_and(|start| {
-                        now.duration_since(start)
-                            >= Duration::from_millis(policy.recovery_min_age_ms)
-                    })
-                {
-                    *health = Health {
-                        verified: true,
-                        ..Health::default()
-                    };
-                    tracing::info!(model=%target.alias,"agent model recovered");
-                } else {
-                    health.schedule(now, policy, None);
-                }
-            }
-            Ok(Err(Failure::Configuration)) => health.isolate(),
-            other => {
-                health.recovered = 0;
-                health.probe_failures = health.probe_failures.saturating_add(1);
-                let retry_after = match other {
-                    Ok(Err(Failure::Throttled(seconds))) => Some(seconds),
-                    _ => None,
-                };
-                health.schedule(now, policy, retry_after);
-            }
+        target.observe_rejection(ModelStage::Intent, result.err(), now);
+        if health.complete_probe(probe, result, now, policy, probe_jitter) {
+            tracing::info!(model=%target.alias, "agent model recovered");
         }
     }
 
@@ -1247,8 +1187,12 @@ impl Models {
     fn chat_body(target: &Candidate, output_tokens: usize, messages: Value) -> String {
         target.provider.encode_chat(
             &target.model,
-            json!({"model":target.model,"stream":false,"max_tokens":output_tokens,"temperature":0,
-                "response_format":{"type":"json_object"},"messages":messages}),
+            model::chat::request_with_options(
+                &target.model,
+                output_tokens,
+                messages,
+                target.provider.chat_options(),
+            ),
         )
     }
 
@@ -1264,62 +1208,43 @@ impl Models {
             .send()
             .await
             .map_err(|_| Failure::Temporary)?;
-        Self::read_reply(response).await
+        Self::read_reply(response, target.provider.chat_options()).await
     }
 
     async fn read_reply<T: DeserializeOwned>(
         response: reqwest::Response,
+        options: model::chat::ChatOptions,
     ) -> Result<Response<T>, SendFailure> {
-        match response.status().as_u16() {
-            200..=299 => {}
-            429 => {
-                let header = response
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|value| value.to_str().ok());
-                return Err(
-                    Failure::Throttled(retry_after_seconds(header, SystemTime::now())).into(),
-                );
+        let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok());
+        match model::chat::check_status(status, retry_after, SystemTime::now()) {
+            Err(Failure::Rejected) if matches!(status, 400 | 422) => {
+                let rejection = tokio::time::timeout(
+                    REJECTION_BODY_TIMEOUT,
+                    json_body(response, MAX_REJECTION_BODY_BYTES),
+                )
+                .await;
+                let failure = match rejection {
+                    Ok(Ok(body)) => model::chat::classify_rejection(&body),
+                    _ => Failure::Rejected,
+                };
+                return Err(failure.into());
             }
-            401 | 403 | 404 => return Err(Failure::Configuration.into()),
-            500..=599 => return Err(Failure::Temporary.into()),
-            _ => return Err(Failure::Output.into()),
+            result => result?,
         }
-        let body = json_body(response, 65_536).await.map_err(|error| {
-            if error.is::<reqwest::Error>() {
-                Failure::Temporary
-            } else {
-                Failure::Output
-            }
-        })?;
-        let tokens = |field| {
-            body["usage"][field]
-                .as_u64()
-                .and_then(|tokens| i32::try_from(tokens).ok())
-        };
-        let usage = Usage {
-            input: tokens("prompt_tokens"),
-            output: tokens("completion_tokens"),
-        };
-        let invalid_output = SendFailure {
-            reason: Failure::Output,
-            usage,
-        };
-        let choice = &body["choices"][0];
-        let message = &choice["message"];
-        let tool_calls = &message["tool_calls"];
-        if choice["finish_reason"] != "stop"
-            || !message["function_call"].is_null()
-            || !(tool_calls.is_null() || tool_calls.as_array().is_some_and(Vec::is_empty))
-        {
-            return Err(invalid_output);
-        }
-        let output = serde_json::from_str(message["content"].as_str().ok_or(invalid_output)?)
-            .map_err(|_| invalid_output)?;
-        Ok(Response {
-            decision: output,
-            usage,
-        })
+        let body = json_body(response, model::chat::MAX_REPLY_BYTES)
+            .await
+            .map_err(|error| {
+                if error.is::<reqwest::Error>() {
+                    Failure::Temporary
+                } else {
+                    Failure::Output
+                }
+            })?;
+        model::chat::decode_with_options(body, options)
     }
 }
 
@@ -1336,12 +1261,15 @@ impl ModelPort for RunModelPort<'_, '_> {
         else {
             return Ok(None);
         };
+        if target.skip_during_cooldown(self.task.stage(), self.run.id, "prepare") {
+            return Ok(None);
+        }
         let needs_verification = {
             let health = target.state.health.lock().unwrap();
-            if health.probe.is_some() || health.isolated {
+            if !health.available() {
                 return Ok(None);
             }
-            !health.verified
+            !health.verified()
         };
         let verification = if needs_verification {
             let Ok(permit) = target.state.first_probe.clone().try_acquire_owned() else {
@@ -1456,7 +1384,11 @@ impl ModelPort for RunModelPort<'_, '_> {
         if let ModelTask::Explanation { request, .. } = &self.task {
             content.value(request)?;
         }
-        if !self.models.permits(&attempt.target) {
+        if !self.models.permits(&attempt.target)
+            || attempt
+                .target
+                .skip_during_cooldown(self.task.stage(), self.run.id, "authorize")
+        {
             return Ok(false);
         }
         if self.history.policy.revision()? != attempt.policy_revision {
@@ -1504,14 +1436,8 @@ impl ModelPort for RunModelPort<'_, '_> {
     }
 
     async fn settle(&self, attempt: &Attempt, receipt: Receipt) -> Result<(), Error> {
-        db::record_model_outcome(
-            self.db,
-            self.run,
-            self.task.stage(),
-            &attempt.target.alias,
-            receipt,
-        )
-        .await?;
+        let stage = self.task.stage();
+        db::record_model_outcome(self.db, self.run, stage, &attempt.target.alias, receipt).await?;
         if receipt.outcome == Outcome::NotSent {
             return Ok(());
         }
@@ -1519,18 +1445,22 @@ impl ModelPort for RunModelPort<'_, '_> {
         if self.history.policy.revision()? != attempt.policy_revision {
             return Err(Error::Conflict("HISTORY_CHANGED"));
         }
+        let failure = match receipt.outcome {
+            Outcome::Failed(failure) => Some(failure),
+            _ => None,
+        };
+        attempt
+            .target
+            .observe_rejection(stage, failure, Instant::now());
         match receipt.outcome {
             Outcome::Completed => {
                 let mut health = attempt.target.state.health.lock().unwrap();
-                if health.probe.is_none() {
-                    health.verified = true;
-                    health.failures = 0;
-                    health.failure_since = None;
-                }
+                health.record_success();
             }
             // An invalid optional draft should not disable intent classification on this target.
             Outcome::Failed(Failure::Output)
                 if matches!(self.task, ModelTask::Explanation { .. }) => {}
+            Outcome::Failed(failure) if failure.is_rejection() => {}
             Outcome::Failed(failure) => attempt.target.record(failure, self.models.health_policy()),
             Outcome::Timeout => attempt
                 .target
@@ -1541,81 +1471,73 @@ impl ModelPort for RunModelPort<'_, '_> {
     }
 }
 
-impl Health {
-    fn isolate(&mut self) {
-        self.isolated = true;
-        self.probe = None;
-    }
-
-    fn schedule(&mut self, now: Instant, policy: HealthPolicy, retry_after: Option<u64>) {
-        let prior = self.probe;
-        let retry_not_before = prior
-            .and_then(|probe| probe.retry_not_before)
-            .filter(|deadline| *deadline > now)
-            .max(retry_after.map(|seconds| now + Duration::from_secs(seconds)));
-        let due = self.probe_due(now, policy, retry_not_before);
-        self.probe = Some(ProbeSchedule {
-            since: now,
-            due: prior.map_or(due, |probe| due.max(probe.due)),
-            retry_not_before,
-            generation: prior.map_or(0, |probe| probe.generation + 1),
-        });
-    }
-
-    fn reschedule(&mut self, policy: HealthPolicy) {
-        if let Some(probe) = self.probe {
-            self.probe = Some(ProbeSchedule {
-                due: self.probe_due(probe.since, policy, probe.retry_not_before),
-                generation: probe.generation + 1,
-                ..probe
-            });
+impl Candidate {
+    fn rejections(&self, stage: ModelStage) -> &Mutex<RejectionCooldown> {
+        match stage {
+            ModelStage::Intent => &self.state.intent_rejections,
+            ModelStage::Explanation => &self.state.explanation_rejections,
         }
     }
 
-    fn probe_due(
-        &self,
-        since: Instant,
-        policy: HealthPolicy,
-        retry_not_before: Option<Instant>,
-    ) -> Instant {
-        let backoff_ms = policy
-            .probe_interval_ms
-            .saturating_mul(1u64 << self.probe_failures.min(16))
-            .min(policy.max_backoff_ms);
-        let jitter = probe_jitter((backoff_ms / 8).min(1000));
-        let local = since
-            + (Duration::from_millis(backoff_ms) + jitter)
-                .min(Duration::from_millis(policy.max_backoff_ms));
-        retry_not_before.map_or(local, |deadline| local.max(deadline + jitter))
+    fn cooling_down(&self, stage: ModelStage, now: Instant) -> bool {
+        self.rejections(stage).lock().unwrap().active(now)
     }
-}
-impl Candidate {
+
+    fn skip_during_cooldown(&self, stage: ModelStage, run_id: Uuid, phase: &'static str) -> bool {
+        let Some(remaining) = self
+            .rejections(stage)
+            .lock()
+            .unwrap()
+            .remaining(Instant::now())
+        else {
+            return false;
+        };
+        tracing::debug!(
+            %run_id, model=%self.alias, ?stage, phase, remaining_ms=remaining.as_millis() as u64,
+            "agent model skipped during request cooldown"
+        );
+        true
+    }
+
+    fn ready_probe(&self, now: Instant) -> Option<ProbeSchedule> {
+        if self.cooling_down(ModelStage::Intent, now) {
+            return None;
+        }
+        self.state
+            .health
+            .lock()
+            .unwrap()
+            .probe()
+            .filter(|probe| probe.due <= now)
+    }
+
+    fn observe_rejection(&self, stage: ModelStage, failure: Option<Failure>, now: Instant) {
+        let incompatible = failure == Some(Failure::IncompatibleRequest);
+        let cooling = self.rejections(stage).lock().unwrap().observe(
+            incompatible,
+            now,
+            REJECTION_THRESHOLD,
+            REJECTION_COOLDOWN,
+        );
+        if cooling {
+            tracing::warn!(
+                model=%self.alias, ?stage, cooldown_ms=REJECTION_COOLDOWN.as_millis() as u64,
+                "agent model request cooldown started"
+            );
+        } else if incompatible {
+            tracing::warn!(
+                model=%self.alias, ?stage, "agent model rejected a request option"
+            );
+        } else if failure == Some(Failure::Rejected) {
+            tracing::debug!(model=%self.alias, ?stage, "agent model rejected an individual request");
+        }
+    }
+
     fn record(&self, error: Failure, policy: HealthPolicy) {
         let mut health = self.state.health.lock().unwrap();
-        if health.isolated {
-            return;
+        if health.record_failure(error, Instant::now(), policy, probe_jitter) {
+            tracing::warn!(model=%self.alias, "agent model configuration rejected");
         }
-        if matches!(error, Failure::Configuration) {
-            health.isolate();
-            tracing::warn!(model=%self.alias,"agent model configuration rejected");
-            return;
-        }
-        let now = Instant::now();
-        if health.failure_since.is_none_or(|start| {
-            now.duration_since(start) > Duration::from_millis(policy.failure_window_ms)
-        }) {
-            health.failure_since = Some(now);
-            health.failures = 0;
-        }
-        health.failures = health.failures.saturating_add(1);
-        let retry_after = match error {
-            Failure::Throttled(seconds) => Some(seconds),
-            _ if !health.verified || health.failures >= policy.failure_threshold => None,
-            _ => return,
-        };
-        health.unhealthy_since.get_or_insert(now);
-        health.recovered = 0;
-        health.schedule(now, policy, retry_after);
     }
 }
 
@@ -1625,24 +1547,10 @@ fn probe_jitter(max_ms: u64) -> Duration {
     Duration::from_millis(u64::from(u16::from_be_bytes([bytes[0], bytes[1]])) % (max_ms + 1))
 }
 
-fn retry_after_seconds(value: Option<&str>, now: SystemTime) -> u64 {
-    value
-        .map(str::trim)
-        .and_then(|value| {
-            if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return value.parse().ok();
-            }
-            let until = httpdate::parse_http_date(value).ok()?;
-            let remaining = until.duration_since(now).unwrap_or_default();
-            Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
-        })
-        .unwrap_or(15)
-        .min(31_536_000)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use psi_agent_framework::model::Usage;
     use serde_json::Value;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -1724,7 +1632,7 @@ mod tests {
         let _business = old.state.slots.clone().try_acquire_owned().unwrap();
         let _verification = old.state.first_probe.clone().try_acquire_owned().unwrap();
         old.record(Failure::Throttled(35), models.health_policy());
-        let cooldown = old.state.health.lock().unwrap().probe.unwrap();
+        let cooldown = old.state.health.lock().unwrap().probe().unwrap();
 
         catalog["revision"] = json!(2);
         catalog["primary"]["context_tokens"] = json!(500_000);
@@ -1734,7 +1642,7 @@ mod tests {
         assert!(!models.permits(&old));
         let current = models.candidate("main", new_org).unwrap();
         assert_eq!(current.context_tokens, 500_000);
-        assert_eq!(current.state.health.lock().unwrap().probe, Some(cooldown));
+        assert_eq!(current.state.health.lock().unwrap().probe(), Some(cooldown));
         assert_eq!(current.state.slots.available_permits(), 3);
         assert_eq!(current.state.first_probe.available_permits(), 0);
 
@@ -1742,7 +1650,7 @@ mod tests {
         models.apply_catalog(&catalog.to_string()).unwrap();
         let rotated = models.candidate("main", new_org).unwrap();
         assert!(!models.permits(&current));
-        assert!(rotated.state.health.lock().unwrap().probe.is_none());
+        assert!(rotated.state.health.lock().unwrap().probe().is_none());
         assert_eq!(rotated.state.slots.available_permits(), 4);
         assert_eq!(rotated.state.first_probe.available_permits(), 1);
     }
@@ -1756,6 +1664,7 @@ mod tests {
                 Provider::local(
                     https("https://example.com/chat/completions").unwrap(),
                     "legacy-key".into(),
+                    model::chat::ChatOptions::default(),
                 )
                 .unwrap(),
             ),
@@ -1818,8 +1727,8 @@ mod tests {
         let original = models.runtime.read().unwrap().routing.clone();
         pro.record(Failure::Throttled(30), original.health);
         other.record(Failure::Temporary, original.health);
-        let limited = pro.state.health.lock().unwrap().probe.unwrap();
-        let temporary = other.state.health.lock().unwrap().probe.unwrap();
+        let limited = pro.state.health.lock().unwrap().probe().unwrap();
+        let temporary = other.state.health.lock().unwrap().probe().unwrap();
         catalog["routing"] = json!({
             "max_attempts_per_step": 1,
             "step_timeout_ms": 15_000,
@@ -1847,11 +1756,11 @@ mod tests {
         assert_eq!(current.attempt_timeout_ms, 6_000);
         assert_eq!(current.max_inflight, 2);
         assert_eq!(models.health_policy().probe_interval_ms, 12_000);
-        let rescheduled = pro.state.health.lock().unwrap().probe.unwrap();
+        let rescheduled = pro.state.health.lock().unwrap().probe().unwrap();
         assert_eq!(rescheduled.retry_not_before, limited.retry_not_before);
         assert!(rescheduled.due >= limited.retry_not_before.unwrap());
-        assert_eq!(rescheduled.generation, limited.generation + 1);
-        assert!(other.state.health.lock().unwrap().probe.unwrap().due < temporary.due);
+        assert_ne!(rescheduled, limited);
+        assert!(other.state.health.lock().unwrap().probe().unwrap().due < temporary.due);
 
         catalog["revision"] = json!(1);
         catalog["providers"]["go"]["api_key"] = json!("");
@@ -1913,7 +1822,7 @@ mod tests {
             .unwrap();
             let backup = models.candidate(&catalog.fallbacks[0].alias, org).unwrap();
             backup.record(Failure::Throttled(35), models.health_policy());
-            let limited = backup.state.health.lock().unwrap().probe.unwrap();
+            let limited = backup.state.health.lock().unwrap().probe().unwrap();
             eprintln!("r-nacos model key applied");
             tokio::time::timeout(Duration::from_secs(16), async {
                 while models.permits(&primary) {
@@ -1927,10 +1836,10 @@ mod tests {
                 assert_eq!(current.routing.revision, catalog.revision + 1);
                 assert_eq!(current.routing.attempts, 1);
                 assert_eq!(current.routing.health.probe_interval_ms, 12_000);
-                let rescheduled = updated.state.health.lock().unwrap().probe.unwrap();
+                let rescheduled = updated.state.health.lock().unwrap().probe().unwrap();
                 assert_eq!(rescheduled.retry_not_before, limited.retry_not_before);
                 assert!(rescheduled.due >= limited.retry_not_before.unwrap());
-                assert_eq!(rescheduled.generation, limited.generation + 1);
+                assert_ne!(rescheduled, limited);
             })
             .await
             .unwrap();
@@ -2033,20 +1942,53 @@ mod tests {
     }
 
     #[test]
-    fn model_retry_after_accepts_delay_and_http_date() {
-        let instant = httpdate::parse_http_date("Wed, 29 Jan 2025 10:00:00 GMT").unwrap();
-        let now = instant + Duration::from_millis(250);
-        assert_eq!(retry_after_seconds(Some(" 23 "), now), 23);
-        assert_eq!(
-            retry_after_seconds(Some("Wed, 29 Jan 2025 10:02:00 GMT"), now),
-            120
+    fn rejection_cooldown_is_stage_specific_and_gates_intent_probes() {
+        let provider = Arc::new(
+            Provider::local(
+                "https://example.org/chat/completions".parse().unwrap(),
+                "test-key".into(),
+                model::chat::ChatOptions::default(),
+            )
+            .unwrap(),
         );
-        assert_eq!(
-            retry_after_seconds(Some("Wed, 29 Jan 2025 09:59:00 GMT"), now),
-            0
-        );
-        assert_eq!(retry_after_seconds(Some("+5"), now), 15);
-        assert_eq!(retry_after_seconds(None, now), 15);
+        let target = Candidate::new(
+            "primary".into(),
+            provider,
+            "model".into(),
+            BTreeSet::from([Uuid::new_v4()]),
+            8192,
+        )
+        .unwrap();
+        let now = Instant::now();
+        for _ in 0..2 {
+            target.observe_rejection(
+                ModelStage::Explanation,
+                Some(Failure::IncompatibleRequest),
+                now,
+            );
+        }
+        assert!(target.cooling_down(ModelStage::Explanation, now));
+        assert!(!target.cooling_down(ModelStage::Intent, now));
+        {
+            let mut health = target.state.health.lock().unwrap();
+            assert!(health.available());
+            health.record_failure(
+                Failure::Temporary,
+                now - Duration::from_secs(60),
+                HealthPolicy::default(),
+                |_| Duration::ZERO,
+            );
+        }
+        assert!(target.ready_probe(now).is_some());
+        for _ in 0..2 {
+            target.observe_rejection(ModelStage::Intent, Some(Failure::Rejected), now);
+        }
+        assert!(target.ready_probe(now).is_some());
+        for _ in 0..2 {
+            target.observe_rejection(ModelStage::Intent, Some(Failure::IncompatibleRequest), now);
+        }
+        assert!(target.ready_probe(now).is_none());
+        assert!(target.ready_probe(now + REJECTION_COOLDOWN).is_some());
     }
 
     #[tokio::test]
@@ -2081,8 +2023,14 @@ mod tests {
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let provider =
-            Arc::new(Provider::local(endpoint.parse().unwrap(), "test-key".into()).unwrap());
+        let provider = Arc::new(
+            Provider::local(
+                endpoint.parse().unwrap(),
+                "test-key".into(),
+                model::chat::ChatOptions::default(),
+            )
+            .unwrap(),
+        );
         let org = Uuid::new_v4();
         let due = Instant::now() - Duration::from_millis(100);
         let candidates = ["slow", "backup", "waiting"].map(|alias| {
@@ -2094,16 +2042,12 @@ mod tests {
                 8192,
             )
             .unwrap();
-            *target.state.health.lock().unwrap() = Health {
-                probe: Some(ProbeSchedule {
-                    since: due,
-                    due,
-                    retry_not_before: None,
-                    generation: 0,
-                }),
-                unhealthy_since: Some(due),
-                ..Health::default()
-            };
+            target.state.health.lock().unwrap().record_failure(
+                Failure::Temporary,
+                due - Duration::from_secs(30),
+                HealthPolicy::default(),
+                |_| Duration::ZERO,
+            );
             target
         });
         let mut routing = Models::default_route(&candidates, 1);
@@ -2142,16 +2086,19 @@ mod tests {
                 .as_deref(),
             Some("waiting")
         );
-        assert!(candidates[1].state.health.lock().unwrap().verified);
+        assert!(candidates[1].state.health.lock().unwrap().verified());
         assert_eq!(candidates[0].state.first_probe.available_permits(), 0);
 
         let rescheduled = {
             let mut health = candidates[0].state.health.lock().unwrap();
-            health.reschedule(HealthPolicy {
-                probe_interval_ms: 60_000,
-                ..HealthPolicy::default()
-            });
-            health.probe
+            health.reschedule(
+                HealthPolicy {
+                    probe_interval_ms: 60_000,
+                    ..HealthPolicy::default()
+                },
+                probe_jitter,
+            );
+            health.probe()
         };
         release_slow.notify_one();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -2162,18 +2109,29 @@ mod tests {
         .await
         .unwrap();
         let health = candidates[0].state.health.lock().unwrap();
-        assert_eq!(health.probe, rescheduled);
-        assert!(!health.verified);
+        assert_eq!(health.probe(), rescheduled);
+        assert!(!health.verified());
         worker.abort();
         server.abort();
     }
 
     #[tokio::test]
-    async fn complete_invalid_model_output_retains_reported_usage() {
-        for (body, claimed_size, expected) in [
-            ("{\"choices\":", Some(100), Failure::Temporary.into()),
-            ("invalid", None, Failure::Output.into()),
+    async fn http_model_failures_keep_their_classification_and_reported_usage() {
+        let unsupported = r#"{"error":{"code":"unsupported_parameter","param":"response_format"}}"#;
+        for (status, body, claimed_size, expected) in [
+            (413, unsupported, None, Failure::Rejected.into()),
+            (422, unsupported, None, Failure::IncompatibleRequest.into()),
             (
+                400,
+                r#"{"error":{"code":"context_length_exceeded"}}"#,
+                None,
+                Failure::Rejected.into(),
+            ),
+            (400, "invalid", None, Failure::Rejected.into()),
+            (200, "{\"choices\":", Some(100), Failure::Temporary.into()),
+            (200, "invalid", None, Failure::Output.into()),
+            (
+                200,
                 r#"{"choices":[{"finish_reason":"length","message":{"content":null}}],"usage":{"prompt_tokens":143,"completion_tokens":80}}"#,
                 None,
                 SendFailure {
@@ -2185,6 +2143,7 @@ mod tests {
                 },
             ),
             (
+                200,
                 r#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"intent\":\"unknown\"}"}}],"usage":{"prompt_tokens":143}}"#,
                 None,
                 SendFailure {
@@ -2209,7 +2168,7 @@ mod tests {
                 }
                 let claimed_size = claimed_size.unwrap_or(body.len());
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {claimed_size}\r\nConnection: close\r\n\r\n{body}"
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {claimed_size}\r\nConnection: close\r\n\r\n{body}"
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
                 socket.shutdown().await.unwrap();
@@ -2222,7 +2181,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                matches!(Models::read_reply::<IntentOutput>(response).await, Err(failure) if failure == expected)
+                matches!(Models::read_reply::<IntentOutput>(response, model::chat::ChatOptions::default()).await, Err(failure) if failure == expected)
             );
             server.await.unwrap();
         }
@@ -2306,8 +2265,14 @@ mod tests {
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let provider =
-            Arc::new(Provider::local(endpoint.parse().unwrap(), "test-key".into()).unwrap());
+        let provider = Arc::new(
+            Provider::local(
+                endpoint.parse().unwrap(),
+                "test-key".into(),
+                model::chat::ChatOptions::default(),
+            )
+            .unwrap(),
+        );
         let org = Uuid::new_v4();
         let models = Models {
             http: client_builder().build().unwrap(),

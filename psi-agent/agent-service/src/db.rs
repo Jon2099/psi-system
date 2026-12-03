@@ -563,7 +563,7 @@ pub async fn reserve_history(db: &PgPool, run: &Run) -> Result<bool> {
     Ok(charged.rows_affected() == 1)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum ModelStage {
     Intent,
     Explanation,
@@ -670,6 +670,9 @@ pub async fn record_model_outcome(
         Outcome::Failed(Failure::Temporary) => ("temporary", receipt.usage),
         Outcome::Failed(Failure::Throttled(_)) => ("throttled", receipt.usage),
         Outcome::Failed(Failure::Configuration) => ("configuration", receipt.usage),
+        Outcome::Failed(Failure::Rejected | Failure::IncompatibleRequest) => {
+            ("rejected", receipt.usage)
+        }
         Outcome::Failed(Failure::Output) => ("invalid_output", receipt.usage),
         Outcome::Timeout => ("timeout", receipt.usage),
     };
@@ -801,6 +804,18 @@ pub async fn finish(
     error: Option<&str>,
     evidence: &[Evidence],
 ) -> Result<()> {
+    finish_checked(db, run, status, answer, error, evidence, || Ok(())).await
+}
+
+pub async fn finish_checked(
+    db: &PgPool,
+    run: &Run,
+    status: &str,
+    answer: Option<&Answer>,
+    error: Option<&str>,
+    evidence: &[Evidence],
+    before_commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let mut tx = db.begin().await?;
     fence(&mut tx, run).await?;
     for item in evidence {
@@ -812,6 +827,7 @@ pub async fn finish(
             .await?;
     }
     finish_sql(&mut tx, run.id, status, answer, error).await?;
+    before_commit()?;
     tx.commit().await?;
     crate::queue::publish();
     Ok(())
@@ -1238,6 +1254,21 @@ mod contract_tests {
         let evidence = [delivery_evidence()];
         let answer = Answer::render(vec![], &evidence, vec![]);
 
+        assert!(matches!(
+            finish_checked(
+                &db,
+                &run,
+                "completed",
+                Some(&answer),
+                None,
+                &evidence,
+                || { Err(Error::PolicyUnavailable) }
+            )
+            .await,
+            Err(Error::PolicyUnavailable)
+        ));
+        assert_eq!(delivery_state(&db, id).await, before);
+
         sqlx::query(
             "create function reject_delivery() returns trigger language plpgsql as $$
                      begin raise exception 'delivery rollback at %', tg_table_name; end; $$",
@@ -1426,6 +1457,39 @@ mod contract_tests {
         .await
         .unwrap();
         assert_eq!(charged(other.subject).await.unwrap(), 223);
+        assert!(
+            reserve_model(
+                &db,
+                &other,
+                ModelStage::Intent,
+                "rejected-model",
+                0,
+                (300, 80)
+            )
+            .await
+            .unwrap()
+        );
+        record_model_outcome(
+            &db,
+            &other,
+            ModelStage::Intent,
+            "rejected-model",
+            Receipt {
+                outcome: Outcome::Failed(Failure::Rejected),
+                usage: Usage::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let record: (String, Option<i32>, Option<i32>) = sqlx::query_as(
+            "select outcome,prompt_tokens,completion_tokens from agent_model_attempt where run_id=$1 and target='rejected-model'",
+        )
+        .bind(other.id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(record, ("rejected".into(), None, None));
+        assert_eq!(charged(other.subject).await.unwrap(), 603);
         record_model_outcome(
             &db,
             winner,

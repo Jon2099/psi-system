@@ -8,10 +8,21 @@ pub enum Recall<T> {
     Clarify(Vec<T>),
 }
 
+#[derive(Clone, Copy)]
 pub enum Visibility<T> {
     Visible(T),
     Hidden,
     Unavailable,
+}
+
+impl<T> Visibility<T> {
+    pub fn map<U>(self, project: impl FnOnce(T) -> U) -> Visibility<U> {
+        match self {
+            Self::Visible(value) => Visibility::Visible(project(value)),
+            Self::Hidden => Visibility::Hidden,
+            Self::Unavailable => Visibility::Unavailable,
+        }
+    }
 }
 
 struct Choices<T, K> {

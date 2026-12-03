@@ -9,6 +9,7 @@ use crate::{
     policy::{Policy, Review as ContentReview},
 };
 use account_delegation_client::AdmissionOperation;
+use psi_agent_framework::recall::Visibility;
 use psi_agent_framework::{
     Deadline,
     context::{Budget, HistoryContext, SummaryKey, Turn as HistoryTurn, merge_references},
@@ -59,7 +60,7 @@ struct Reference {
 }
 
 impl Reference {
-    fn still_usable(&self, checks: &BTreeMap<(Uuid, Uuid), Visibility>) -> bool {
+    fn still_usable(&self, checks: &BTreeMap<(Uuid, Uuid), EvidenceVisibility>) -> bool {
         if self.field == Key::QueryScope && self.dependencies.is_empty() {
             // Older scopes have no links, but any confirmed denial on their turn is relevant.
             return !checks.iter().any(|((run, _), visibility)| {
@@ -69,7 +70,7 @@ impl Reference {
         !self.evidence.iter().chain(&self.dependencies).any(|id| {
             match checks.get(&(self.run, *id)) {
                 Some(Visibility::Hidden) => true,
-                Some(Visibility::Allowed { cost }) => self.cost && !cost,
+                Some(Visibility::Visible(access)) => self.cost && !access.cost,
                 _ => false,
             }
         })
@@ -248,11 +249,11 @@ pub struct History<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Visibility {
-    Allowed { cost: bool },
-    Hidden,
-    Unavailable,
+struct EvidenceAccess {
+    cost: bool,
 }
+
+type EvidenceVisibility = Visibility<EvidenceAccess>;
 
 const TURN_COLUMNS: &str = "r.id,r.message_id,r.turn_seq,r.status,
     case when payload.readable then r.input else '{\"text\":\"\"}'::jsonb end as input,
@@ -316,7 +317,7 @@ impl History<'_> {
                             Deadline(self.run.deadline),
                         )
                         .await?,
-                        Projected::Visible(_)
+                        Visibility::Visible(_)
                     )
                 {
                     continue;
@@ -354,7 +355,7 @@ impl History<'_> {
         };
         Ok(matches!(
             self.recall_visibility(run, &ids).await?,
-            Visibility::Allowed { .. }
+            Visibility::Visible(_)
         ))
     }
 
@@ -362,18 +363,19 @@ impl History<'_> {
         &self,
         run: Uuid,
         ids: &[Uuid],
-    ) -> Result<Visibility, Error> {
+    ) -> Result<Visibility<()>, Error> {
         let mut checks = BTreeMap::new();
         for id in ids {
             match self
                 .verify(run, *id, &mut checks, Deadline(self.run.deadline))
                 .await?
             {
-                Visibility::Allowed { .. } => {}
-                result => return Ok(result),
+                Visibility::Visible(_) => {}
+                result => return Ok(result.map(|_| ())),
             }
         }
-        Ok(Visibility::Allowed { cost: false })
+        // Continuation reuses only the query scope. Fact projection checks current cost access.
+        Ok(Visibility::Visible(()))
     }
 
     pub async fn prepare(
@@ -495,10 +497,10 @@ impl History<'_> {
                 let projection = self
                     .project_reference(&item, row, &prior, facts, &mut assessments, deadline)
                     .await?;
-                if matches!(projection, Projected::Hidden) {
+                if matches!(projection, Visibility::Hidden) {
                     continue;
                 }
-                if let Projected::Visible(value) = projection
+                if let Visibility::Visible(value) = projection
                     && (item.field != Key::Pending
                         || latest_task.is_none_or(|turn| turn <= item.turn))
                 {
@@ -739,7 +741,7 @@ impl History<'_> {
         &self,
         row: &Turn,
         review: &ContentReview,
-        checks: &mut BTreeMap<(Uuid, Uuid), Visibility>,
+        checks: &mut BTreeMap<(Uuid, Uuid), EvidenceVisibility>,
         deadline: Deadline,
         latest_task: bool,
     ) -> Result<Option<Value>, Error> {
@@ -764,8 +766,8 @@ impl History<'_> {
                 .project_reference(&item, row, review, &facts, checks, deadline)
                 .await?
             {
-                Projected::Visible(value) => values.push(value),
-                Projected::Hidden | Projected::Unavailable => complete = false,
+                Visibility::Visible(value) => values.push(value),
+                Visibility::Hidden | Visibility::Unavailable => complete = false,
             }
         }
         if values.is_empty() {
@@ -784,25 +786,25 @@ impl History<'_> {
         row: &Turn,
         review: &ContentReview,
         facts: &[Option<Fact>],
-        checks: &mut BTreeMap<(Uuid, Uuid), Visibility>,
+        checks: &mut BTreeMap<(Uuid, Uuid), EvidenceVisibility>,
         deadline: Deadline,
-    ) -> Result<Projected, Error> {
+    ) -> Result<Visibility<Value>, Error> {
         let value = if let Key::Fact(index) = item.field {
             let Some((_, source)) = row.fact(item) else {
-                return Ok(Projected::Hidden);
+                return Ok(Visibility::Hidden);
             };
             let Some(fact) = facts.get(index as usize).and_then(Option::as_ref) else {
-                return Ok(Projected::Hidden);
+                return Ok(Visibility::Hidden);
             };
             for evidence in
                 std::iter::once(fact.evidence_id).chain(fact.dependencies.iter().copied())
             {
                 match self.verify(row.id, evidence, checks, deadline).await? {
-                    Visibility::Allowed { cost } if !fact.cost || cost => {}
-                    Visibility::Allowed { .. } | Visibility::Hidden => {
-                        return Ok(Projected::Hidden);
+                    Visibility::Visible(access) if !fact.cost || access.cost => {}
+                    Visibility::Visible(_) | Visibility::Hidden => {
+                        return Ok(Visibility::Hidden);
                     }
-                    Visibility::Unavailable => return Ok(Projected::Unavailable),
+                    Visibility::Unavailable => return Ok(Visibility::Unavailable),
                 }
             }
             let mut value = json!({"field":"fact","label":fact.label,"value":fact.value,"unit":fact.unit,
@@ -817,40 +819,40 @@ impl History<'_> {
         } else {
             if item.field == Key::QueryScope {
                 let Some(answer) = row.answer.as_ref() else {
-                    return Ok(Projected::Unavailable);
+                    return Ok(Visibility::Unavailable);
                 };
                 let Some(evidence) = Turn::scope_evidence(answer) else {
-                    return Ok(Projected::Hidden);
+                    return Ok(Visibility::Hidden);
                 };
                 if evidence.is_empty() {
-                    return Ok(Projected::Unavailable);
+                    return Ok(Visibility::Unavailable);
                 }
                 for id in evidence {
                     match self.verify(row.id, id, checks, deadline).await? {
-                        Visibility::Allowed { .. } => {}
-                        Visibility::Hidden => return Ok(Projected::Hidden),
-                        Visibility::Unavailable => return Ok(Projected::Unavailable),
+                        Visibility::Visible(_) => {}
+                        Visibility::Hidden => return Ok(Visibility::Hidden),
+                        Visibility::Unavailable => return Ok(Visibility::Unavailable),
                     }
                 }
             }
             let Some(value) = row.conditions(item.field) else {
-                return Ok(Projected::Hidden);
+                return Ok(Visibility::Hidden);
             };
             json!({"field":item.field,"value":value})
         };
         if review.value(&value).is_err() {
-            return Ok(Projected::Hidden);
+            return Ok(Visibility::Hidden);
         }
-        Ok(Projected::Visible(json!({"turn":item.turn,"data":value})))
+        Ok(Visibility::Visible(json!({"turn":item.turn,"data":value})))
     }
 
     async fn verify(
         &self,
         run: Uuid,
         id: Uuid,
-        checks: &mut BTreeMap<(Uuid, Uuid), Visibility>,
+        checks: &mut BTreeMap<(Uuid, Uuid), EvidenceVisibility>,
         deadline: Deadline,
-    ) -> Result<Visibility, Error> {
+    ) -> Result<EvidenceVisibility, Error> {
         if let Some(check) = checks.get(&(run, id)) {
             return Ok(*check);
         }
@@ -914,7 +916,7 @@ impl History<'_> {
                         evidence.current_cost(&value, self.run.org_id)
                     })
                 }) {
-                    Some(Ok(cost)) => Visibility::Allowed { cost },
+                    Some(Ok(cost)) => Visibility::Visible(EvidenceAccess { cost }),
                     Some(Err(
                         Error::Blocked | Error::Hidden | Error::Forbidden | Error::Gone(_),
                     )) => Visibility::Hidden,
@@ -932,12 +934,6 @@ impl History<'_> {
         checks.insert((run, id), visible);
         Ok(visible)
     }
-}
-
-enum Projected {
-    Visible(Value),
-    Hidden,
-    Unavailable,
 }
 
 fn is_task(status: &str) -> bool {
@@ -1030,7 +1026,10 @@ mod tests {
 
         let mut checks = BTreeMap::from([
             ((row.id, first), Visibility::Unavailable),
-            ((row.id, second), Visibility::Allowed { cost: false }),
+            (
+                (row.id, second),
+                Visibility::Visible(EvidenceAccess { cost: false }),
+            ),
             ((Uuid::from_u128(2), first), Visibility::Hidden),
         ]);
         assert!(scope.still_usable(&checks));

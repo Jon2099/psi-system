@@ -7,7 +7,6 @@ edition = "2024"
 account-delegation-client = { path = "../../account-server/crates/delegation-client" }
 psi-agent-framework = { path = "../agent-framework" }
 aes-gcm = "0.10"
-aho-corasick = "1.1.5"
 anyhow = "1"
 async-stream = "0.3"
 axum = "0.8"
@@ -16,7 +15,6 @@ chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
 futures-util = "0.3"
 hmac = "0.12"
-httpdate = "1"
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 jsonwebtoken = "9.3"
 log = "0.4"
@@ -39,7 +37,6 @@ tonic = { version = "0.14", features = ["tls-ring"] }
 tonic-prost = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 x509-parser = "0.18"
 

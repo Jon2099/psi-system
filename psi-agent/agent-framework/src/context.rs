@@ -1,10 +1,55 @@
 //! Context budgeting operates on whole turns. The adapter supplies the wire cost.
 use serde::Serialize;
+use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy)]
 pub struct Budget {
     pub window: usize,
     pub output: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct HistoryPolicy {
+    compact_at_percent: u8,
+    keep_percent: u8,
+    summary_percent: u8,
+    summary_cap: usize,
+    reserve_divisor: NonZeroUsize,
+}
+
+impl HistoryPolicy {
+    pub fn new(
+        compact_at_percent: u8,
+        keep_percent: u8,
+        summary_percent: u8,
+        summary_cap: usize,
+        reserve_divisor: NonZeroUsize,
+    ) -> Option<Self> {
+        (compact_at_percent <= 100 && keep_percent <= compact_at_percent && summary_percent <= 100)
+            .then_some(Self {
+                compact_at_percent,
+                keep_percent,
+                summary_percent,
+                summary_cap,
+                reserve_divisor,
+            })
+    }
+}
+
+impl Default for HistoryPolicy {
+    fn default() -> Self {
+        Self::new(85, 70, 25, 1024, NonZeroUsize::new(32).unwrap()).unwrap()
+    }
+}
+
+fn percent(total: usize, rate: u8) -> usize {
+    let rate = usize::from(rate);
+    total / 100 * rate + total % 100 * rate / 100
+}
+
+pub struct ConfiguredBudget {
+    budget: Budget,
+    policy: HistoryPolicy,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,10 +90,15 @@ pub struct HistoryPlan<T> {
 }
 
 impl Budget {
+    pub fn with_policy(self, policy: HistoryPolicy) -> ConfiguredBudget {
+        ConfiguredBudget {
+            budget: self,
+            policy,
+        }
+    }
+
     pub fn input_limit(self) -> usize {
-        self.window
-            .saturating_sub(self.output)
-            .saturating_sub(self.window / 32)
+        self.with_policy(HistoryPolicy::default()).input_limit()
     }
 
     pub fn history(
@@ -57,14 +107,55 @@ impl Budget {
         desired: usize,
         truncated: bool,
     ) -> Option<HistoryBudget> {
+        self.with_policy(HistoryPolicy::default())
+            .history(required, desired, truncated)
+    }
+
+    pub fn plan<T: Clone>(
+        self,
+        required: usize,
+        turns: &[Turn<T>],
+        previous_turn: i64,
+        truncated: bool,
+        measure: impl Fn(&HistoryContext<T>) -> usize,
+    ) -> Option<HistoryPlan<T>> {
+        self.with_policy(HistoryPolicy::default()).plan(
+            required,
+            turns,
+            previous_turn,
+            truncated,
+            measure,
+        )
+    }
+}
+
+impl ConfiguredBudget {
+    pub fn input_limit(&self) -> usize {
+        self.budget
+            .window
+            .saturating_sub(self.budget.output)
+            .saturating_sub(self.budget.window / self.policy.reserve_divisor.get())
+    }
+
+    pub fn history(
+        &self,
+        required: usize,
+        desired: usize,
+        truncated: bool,
+    ) -> Option<HistoryBudget> {
         let available = self.input_limit().checked_sub(required)?;
-        let compact = truncated || (available > 0 && desired >= available * 85 / 100);
+        let compact = truncated
+            || (available > 0 && desired >= percent(available, self.policy.compact_at_percent));
         let target = if compact {
-            available * 70 / 100
+            percent(available, self.policy.keep_percent)
         } else {
             available
         };
-        let summary = if compact { (target / 4).min(1024) } else { 0 };
+        let summary = if compact {
+            percent(target, self.policy.summary_percent).min(self.policy.summary_cap)
+        } else {
+            0
+        };
         Some(HistoryBudget {
             recent: target - summary,
             summary,
@@ -74,7 +165,7 @@ impl Budget {
 
     /// Turns are oldest first. Keep invisible turns as positions when finding the prefix boundary.
     pub fn plan<T: Clone>(
-        self,
+        &self,
         required: usize,
         turns: &[Turn<T>],
         previous_turn: i64,
@@ -226,6 +317,26 @@ pub fn recent_start<T>(turns: &[T], allowance: usize, measure: impl Fn(&[T]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_policy_controls_threshold_target_and_reserve() {
+        let policy = HistoryPolicy::new(60, 50, 50, 128, NonZeroUsize::new(10).unwrap()).unwrap();
+        let budget = Budget {
+            window: 1000,
+            output: 100,
+        }
+        .with_policy(policy);
+        assert_eq!(budget.input_limit(), 800);
+        assert!(!budget.history(200, 359, false).unwrap().compact);
+        assert_eq!(
+            budget.history(200, 360, false),
+            Some(HistoryBudget {
+                recent: 172,
+                summary: 128,
+                compact: true
+            })
+        );
+    }
 
     #[test]
     fn threshold_and_full_turn_boundaries() {

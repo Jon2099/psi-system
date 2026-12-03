@@ -2,20 +2,20 @@ use crate::{
     api::Error,
     business::{Answer, Evidence, Fact},
 };
-use aho_corasick::AhoCorasick;
-use serde::{Deserialize, Serialize};
+use psi_agent_framework::policy::{Action, Error as RuleError, MAX_POLICY_BYTES};
+use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::BTreeSet,
+    fs::File,
+    io::Read,
     path::PathBuf,
     sync::{Arc, RwLock},
     time::SystemTime,
 };
-use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
-const MAX_POLICY_BYTES: u64 = 131_072;
-const MAX_FIELD_BYTES: usize = 65_536;
+type Rules = psi_agent_framework::policy::Rules<Uuid>;
 
 #[derive(Clone)]
 pub struct Policy {
@@ -29,67 +29,6 @@ struct Active {
     rules: Option<Arc<Rules>>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyFile {
-    version: i64,
-    #[serde(default)]
-    terms: Vec<RuleSpec>,
-    #[serde(default)]
-    organizations: HashMap<Uuid, Vec<RuleSpec>>,
-    #[serde(default)]
-    checks: Vec<Example>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RuleSpec {
-    Legacy(String),
-    Explicit(RuleEntry),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuleEntry {
-    id: String,
-    term: String,
-    action: Action,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(rename_all = "snake_case")]
-enum Action {
-    #[default]
-    Allow,
-    Mask,
-    Block,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Example {
-    #[serde(default)]
-    org_id: Option<Uuid>,
-    text: String,
-    expect: Action,
-}
-
-struct Rule {
-    id: String,
-    action: Action,
-}
-
-struct Matcher {
-    terms: AhoCorasick,
-    rules: Vec<Rule>,
-}
-
-struct Rules {
-    version: i64,
-    global: Matcher,
-    organizations: HashMap<Uuid, Matcher>,
-}
-
 pub struct Review {
     rules: Arc<Rules>,
     org: Uuid,
@@ -97,114 +36,19 @@ pub struct Review {
     phase: &'static str,
 }
 
-fn normalized(text: &str) -> String {
-    text.nfkc()
-        .filter(|c| {
-            !c.is_whitespace() && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
-        })
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+/// Verified source material retained for reprojection if policy changes during delivery.
+pub(crate) struct AnswerSource {
+    pub facts: Vec<Fact>,
+    pub evidence: Vec<Evidence>,
+    pub missing: Vec<String>,
 }
 
-impl Matcher {
-    fn compile(specs: Vec<RuleSpec>, ids: &mut BTreeSet<String>, scope: &str) -> Option<Self> {
-        let mut normalized_rules: BTreeMap<String, Rule> = BTreeMap::new();
-        for (index, spec) in specs.into_iter().enumerate() {
-            let (id, term, action) = match spec {
-                RuleSpec::Legacy(term) => (format!("legacy-{scope}-{index}"), term, Action::Block),
-                RuleSpec::Explicit(rule) => (rule.id, rule.term, rule.action),
-            };
-            let pattern = normalized(&term);
-            if id.is_empty()
-                || id.len() > 64
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                || !ids.insert(id.clone())
-                || pattern.is_empty()
-                || pattern.chars().count() > 128
-                || action == Action::Allow
-            {
-                return None;
-            }
-            let rule = normalized_rules.entry(pattern).or_insert_with(|| Rule {
-                id: id.clone(),
-                action,
-            });
-            if rule.action < action {
-                *rule = Rule { id, action };
-            }
-        }
-        let (patterns, rules): (Vec<_>, Vec<_>) = normalized_rules.into_iter().unzip();
-        let terms = AhoCorasick::builder()
-            .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
-            .build(patterns)
-            .ok()?;
-        Some(Self { terms, rules })
+impl AnswerSource {
+    pub fn project(&self, review: &Review) -> Result<(Answer, Vec<Evidence>), Error> {
+        let mut evidence = self.evidence.clone();
+        let answer = review.completed(self.facts.clone(), &mut evidence, self.missing.clone())?;
+        Ok((answer, evidence))
     }
-
-    fn strongest(&self, text: &str) -> Option<&Rule> {
-        let mut mask = None;
-        for rule in self
-            .terms
-            .find_overlapping_iter(text)
-            .map(|hit| &self.rules[hit.pattern().as_usize()])
-        {
-            if rule.action == Action::Block {
-                return Some(rule);
-            }
-            mask = Some(rule);
-        }
-        mask
-    }
-}
-
-impl Rules {
-    fn compile(raw: &[u8]) -> Option<Self> {
-        let config = serde_json::from_slice::<PolicyFile>(raw).ok()?;
-        let mut ids = BTreeSet::new();
-        let rules = Self {
-            version: config.version,
-            global: Matcher::compile(config.terms, &mut ids, "global")?,
-            organizations: config
-                .organizations
-                .into_iter()
-                .map(|(org, specs)| {
-                    Some((org, Matcher::compile(specs, &mut ids, &org.to_string())?))
-                })
-                .collect::<Option<_>>()?,
-        };
-        if rules.version <= 0
-            || config.checks.iter().any(|check| {
-                rules.action(check.org_id, &check.text).map(hit_action).ok() != Some(check.expect)
-            })
-        {
-            return None;
-        }
-        Some(rules)
-    }
-
-    fn action(&self, org: Option<Uuid>, text: &str) -> Result<Option<&Rule>, Error> {
-        if text.len() > MAX_FIELD_BYTES {
-            return Err(Error::Blocked);
-        }
-        let text = normalized(text);
-        if text.len() > MAX_FIELD_BYTES {
-            return Err(Error::Blocked);
-        }
-        let global = self.global.strongest(&text);
-        if global.is_some_and(|rule| rule.action == Action::Block) {
-            return Ok(global);
-        }
-        Ok(org
-            .and_then(|org| self.organizations.get(&org))
-            .and_then(|matcher| matcher.strongest(&text))
-            .or(global))
-    }
-}
-
-fn hit_action(hit: Option<&Rule>) -> Action {
-    hit.map_or(Action::Allow, |rule| rule.action)
 }
 
 impl Policy {
@@ -231,18 +75,17 @@ impl Policy {
             return;
         }
         let result = (|| {
-            if metadata.len() > MAX_POLICY_BYTES {
-                return None;
-            }
-            let raw = std::fs::read(&self.path).ok()?;
-            if raw.len() as u64 > MAX_POLICY_BYTES {
-                return None;
-            }
+            let mut raw = Vec::new();
+            File::open(&self.path)
+                .ok()?
+                .take((MAX_POLICY_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
+                .ok()?;
             let rules = Rules::compile(&raw)?;
             if active
                 .rules
                 .as_ref()
-                .is_some_and(|old| old.version >= rules.version)
+                .is_some_and(|old| old.version() >= rules.version())
             {
                 return None;
             }
@@ -251,7 +94,7 @@ impl Policy {
         active.observed = Some(observed);
         if let Some(rules) = result {
             tracing::info!(
-                policy_version = rules.version,
+                policy_version = rules.version(),
                 "agent content policy applied"
             );
             active.rules = Some(Arc::new(rules));
@@ -271,7 +114,7 @@ impl Policy {
     }
 
     pub fn revision(&self) -> Result<i64, Error> {
-        Ok(self.rules()?.version)
+        Ok(self.rules()?.version())
     }
 
     pub fn review(
@@ -308,34 +151,38 @@ impl Review {
     }
 
     pub fn version(&self) -> i64 {
-        self.rules.version
+        self.rules.version()
     }
 
-    fn action(&self, text: &str) -> Result<Action, Error> {
-        let hit = self.rules.action(Some(self.org), text)?;
-        if let Some(rule) = hit {
-            tracing::info!(
-                org_id=%self.org, run_id=?self.run, policy_version=self.version(),
-                rule_id=%rule.id, phase=self.phase, action=?rule.action, "agent content policy match"
-            );
-        }
-        Ok(hit_action(hit))
+    fn log_match(&self, id: &str, action: Action) {
+        tracing::info!(
+            org_id=%self.org, run_id=?self.run, policy_version=self.version(),
+            rule_id=%id, phase=self.phase, ?action, "agent content policy match"
+        );
+    }
+
+    fn evaluate<T>(
+        &self,
+        check: impl FnOnce(
+            psi_agent_framework::policy::Review<'_, Uuid>,
+            &dyn Fn(&str, Action),
+        ) -> Result<T, RuleError>,
+    ) -> Result<T, Error> {
+        check(self.rules.review(self.org), &|id, action| {
+            self.log_match(id, action)
+        })
+        .map_err(|error| match error {
+            RuleError::Blocked => Error::Blocked,
+            RuleError::Encoding => Error::Unavailable,
+        })
     }
 
     pub fn check(&self, text: &str) -> Result<(), Error> {
-        if self.action(text)? == Action::Allow {
-            Ok(())
-        } else {
-            Err(Error::Blocked)
-        }
+        self.evaluate(|review, log| review.check(text, log))
     }
 
     pub fn masked_text(&self, text: &str) -> Result<bool, Error> {
-        match self.action(text)? {
-            Action::Allow => Ok(false),
-            Action::Mask => Ok(true),
-            Action::Block => Err(Error::Blocked),
-        }
+        self.evaluate(|review, log| review.masked_text(text, log))
     }
 
     pub fn allows_explanation(&self, text: &str) -> Result<bool, Error> {
@@ -347,32 +194,15 @@ impl Review {
     }
 
     pub fn masked(&self, value: &impl Serialize) -> Result<bool, Error> {
-        self.masked_value(&serde_json::to_value(value).map_err(|_| Error::Unavailable)?)
+        self.evaluate(|review, log| review.masked(value, log))
     }
 
     pub fn value(&self, value: &impl Serialize) -> Result<(), Error> {
-        if self.masked(value)? {
-            Err(Error::Blocked)
-        } else {
-            Ok(())
-        }
+        self.evaluate(|review, log| review.value(value, log))
     }
 
     pub fn masked_value(&self, value: &Value) -> Result<bool, Error> {
-        match value {
-            Value::String(text) => self.masked_text(text),
-            Value::Number(number) => self.masked_text(&number.to_string()),
-            Value::Array(items) => {
-                items.iter().try_fold(
-                    false,
-                    |masked, value| Ok(self.masked_value(value)? | masked),
-                )
-            }
-            Value::Object(items) => items.values().try_fold(false, |masked, value| {
-                Ok(self.masked_value(value)? | masked)
-            }),
-            _ => Ok(false),
-        }
+        self.evaluate(|review, log| review.masked_value(value, log))
     }
 
     pub fn clarification(&self, mut answer: Answer) -> Result<Answer, Error> {
@@ -553,6 +383,7 @@ impl Review {
 mod tests {
     use super::*;
     use crate::business::{Call, Candidate, Filters, Tool};
+    use psi_agent_framework::policy::MAX_FIELD_BYTES;
     use serde_json::json;
 
     fn review(config: &Value, org: Uuid) -> Review {
@@ -647,18 +478,20 @@ mod tests {
             consistency: None,
             has_more_finance_rows: None,
         };
-        let mut evidence_set = vec![evidence(a), evidence(b), evidence(c)];
-        let answer = review
-            .completed(
-                vec![
-                    fact(a, "数量", "37", vec![]),
-                    fact(b, "成本", "168.42", vec![]),
-                    fact(c, "总额", "可核对", vec![b]),
-                ],
-                &mut evidence_set,
-                vec![],
-            )
-            .unwrap();
+        let original = AnswerSource {
+            facts: vec![
+                fact(a, "数量", "37", vec![]),
+                fact(b, "成本", "168.42", vec![]),
+                fact(c, "总额", "可核对", vec![b]),
+            ],
+            evidence: vec![evidence(a), evidence(b), evidence(c)],
+            missing: vec![],
+        };
+        let newer = self::review(
+            &json!({"version":2, "terms":[{"id":"mask-label","term":"数量","action":"mask"}]}),
+            review.org,
+        );
+        let (answer, mut evidence_set) = original.project(&review).unwrap();
         assert_eq!(
             evidence_set.iter().map(|e| e.id).collect::<Vec<_>>(),
             vec![a]
@@ -667,6 +500,13 @@ mod tests {
         assert_eq!(answer.facts[0].value, "37");
         assert!(answer.facts[0].unit.is_none());
         assert!(!answer.text.contains("168.42"));
+        let (reprojected, sources) = original.project(&newer).unwrap();
+        assert_eq!(
+            sources.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [b, c]
+        );
+        assert!(!reprojected.facts.iter().any(|fact| fact.value == "37"));
+        assert!(reprojected.facts.iter().any(|fact| fact.value == "168.42"));
         let mut hidden = BTreeSet::from([a]);
         let kept = review
             .facts(

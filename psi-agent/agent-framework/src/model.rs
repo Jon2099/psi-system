@@ -1,3 +1,6 @@
+pub mod chat;
+pub mod health;
+
 use crate::Deadline;
 use chrono::{TimeDelta, Utc};
 use std::{future::Future, time::Duration};
@@ -7,7 +10,15 @@ pub enum Failure {
     Temporary,
     Throttled(u64),
     Configuration,
+    Rejected,
+    IncompatibleRequest,
     Output,
+}
+
+impl Failure {
+    pub fn is_rejection(self) -> bool {
+        matches!(self, Self::Rejected | Self::IncompatibleRequest)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -227,6 +238,7 @@ mod tests {
             match candidate.as_str() {
                 "timeout" => std::future::pending().await,
                 "limited" => Err(Failure::Throttled(1).into()),
+                "rejected" => Err(Failure::Rejected.into()),
                 "invalid_output" => Err(SendFailure {
                     reason: Failure::Output,
                     usage: Usage {
@@ -346,6 +358,38 @@ mod tests {
         );
         assert_eq!(*port.events.lock().unwrap(), ["stale_result"]);
         assert_eq!(port.receipts.lock().unwrap()[0].1.usage.input, Some(28));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_request_consumes_an_attempt_and_keeps_unreported_usage_unknown() {
+        let route = ["rejected", "fallback"].map(str::to_owned);
+        for (budget, expected, sent) in [
+            (1, None, &["rejected"][..]),
+            (2, Some(None), &["rejected", "fallback"][..]),
+        ] {
+            let port = Port::default();
+            assert_eq!(
+                infer(&route, deadline(), limits(budget), &port)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(*port.events.lock().unwrap(), sent);
+            let receipts = port.receipts.lock().unwrap();
+            assert_eq!(receipts.len(), sent.len());
+            assert_eq!(receipts[0].0, "rejected");
+            assert_eq!(
+                receipts[0].1,
+                Receipt {
+                    outcome: Outcome::Failed(Failure::Rejected),
+                    usage: Usage::default(),
+                }
+            );
+            if let Some((target, receipt)) = receipts.get(1) {
+                assert_eq!(target, "fallback");
+                assert_eq!(receipt.outcome, Outcome::Completed);
+            }
+        }
     }
 
     #[tokio::test]
