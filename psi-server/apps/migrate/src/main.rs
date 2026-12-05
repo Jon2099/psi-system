@@ -3,6 +3,8 @@ mod bootstrap;
 mod capabilities;
 mod partitions;
 mod runtime_roles;
+mod schema;
+mod warehouse_grant;
 use anyhow::{Context, Result, bail};
 use sqlx::{Connection, PgConnection};
 use std::path::Path;
@@ -17,7 +19,7 @@ async fn main() -> Result<()> {
     let url = std::env::var("DATABASE_URL").context("DATABASE_URL is required")?;
     let mut db = PgConnection::connect(&url).await?;
     match args.as_slice() {
-        [] => sqlx::migrate!("../../migrations").run(&mut db).await?,
+        [] => schema::run(&mut db).await?,
         [command, path] if command == "configure-roles" => println!(
             "{}",
             runtime_roles::configure(&mut db, Path::new(path)).await?
@@ -64,8 +66,11 @@ async fn main() -> Result<()> {
         [command, path] if command == "set-capabilities" => {
             println!("{}", capabilities::run(&mut db, path).await?)
         }
+        [command, path] if command == "bootstrap-warehouse-grant" => {
+            println!("{}", warehouse_grant::run(&mut db, path).await?)
+        }
         _ => bail!(
-            "usage: psi-migrate [org-id | configure-roles CONFIG.json | prepare-month YYYY-MM | prepare-partitions | export-audit-month YYYY-MM BUNDLE | detach-audit-month BUNDLE | restore-audit-month BUNDLE | bootstrap-admin CONFIG.json | set-capabilities CONFIG.json | inspect-alert-deliveries ORG ALERT | review-alert-delivery CONFIG.json | read-archived-alert ORG ALERT]"
+            "usage: psi-migrate [org-id | configure-roles CONFIG.json | prepare-month YYYY-MM | prepare-partitions | export-audit-month YYYY-MM BUNDLE | detach-audit-month BUNDLE | restore-audit-month BUNDLE | bootstrap-admin CONFIG.json | bootstrap-warehouse-grant CONFIG.json | set-capabilities CONFIG.json | inspect-alert-deliveries ORG ALERT | review-alert-delivery CONFIG.json | read-archived-alert ORG ALERT]"
         ),
     }
     Ok(())

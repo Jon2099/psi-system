@@ -423,8 +423,11 @@ onUnmounted(() => { life.abort(); closeDetail() })
     </div>
     <template #detail>
       <div class="admin-detail-heading">
-        <h2>{{ mode === 'create' ? '添加成员' : '成员详情' }}</h2>
-        <button type="button" class="quiet" :disabled="saving" @click="canLeave() && closeDetail()">返回列表</button>
+        <button type="button" class="subpage-back" :disabled="saving"
+          @click="(mode && mode !== 'create') ? (mode = undefined, error = '', errorField = '') : historyOpen ? (historyOpen = false) : (canLeave() && closeDetail())">
+          {{ (mode && mode !== 'create') || historyOpen ? '← 返回成员详情' : '← 返回成员列表' }}
+        </button>
+        <h2>{{ mode === 'create' ? '添加成员' : mode ? title(mode) : historyOpen ? '变更记录' : '成员详情' }}</h2>
       </div>
       <p v-if="loadingDetail" role="status">正在读取办理资料…</p>
       <p v-if="feedback" role="status" class="notice">{{ feedback }}</p>
@@ -433,7 +436,7 @@ onUnmounted(() => { life.abort(); closeDetail() })
       </div>
       <button v-if="pending && !saving" type="button" @click="send(true)">重试原提交</button>
       <button v-else-if="!loadingDetail && (mode && !editingReady || id && !member)" type="button" @click="error = ''; readDetail(id, mode, true)">重新载入资料</button>
-      <template v-if="member">
+      <template v-if="member && !mode && !historyOpen">
         <dl class="admin-detail-details">
           <div><dt>成员 ID</dt><dd class="admin-id">{{ member.member_id }}</dd></div>
           <div><dt>主体标识</dt><dd class="admin-id">{{ member.subject }}</dd></div>
@@ -444,13 +447,12 @@ onUnmounted(() => { life.abort(); closeDetail() })
           <div v-if="!finance"><dt>仓库权限</dt><dd>{{ warehouseList(member.warehouse_ids ?? []) }}<p v-if="member.warehouse_ids_complete !== true" class="subline">当前仅可查看部分授权仓库。</p></dd></div>
           <div><dt>版本</dt><dd>{{ member.version ?? '—' }}</dd></div>
         </dl>
-        <div v-if="!mode && !loadingDetail" class="admin-detail-actions">
+        <div v-if="!loadingDetail" class="admin-detail-actions">
           <button v-for="item in (['roles', 'status', 'warehouse-grants', 'cost-access'] as const).filter(allowed)" :key="item" type="button" @click="start(item)">{{ title(item) }}</button>
-          <button v-if="finance" type="button" :disabled="historyLoading" @click="historyOpen ? historyOpen = false : readHistory()"> {{ historyOpen ? '收起变更记录' : '查看变更记录' }}</button>
+          <button v-if="finance" type="button" :disabled="historyLoading" @click="readHistory()">查看变更记录</button>
         </div>
       </template>
       <form v-if="mode" novalidate @submit.prevent="submit">
-        <h3 v-if="mode !== 'create'">{{ title(mode) }}</h3>
         <fieldset :disabled="!editingReady || saving || !!pending">
           <p class="admin-confirm">{{ organization }}<template v-if="member"> · {{ member.subject }}</template>
             <template v-if="mode === 'status' && member?.enabled">。停用将撤回此成员在当前企业的{{ finance ? '财务审批、核销和资金指令等' : '进销存' }}访问权限。</template>
@@ -492,8 +494,7 @@ onUnmounted(() => { life.abort(); closeDetail() })
         </fieldset>
         <button type="button" :disabled="saving || !!pending" @click="mode === 'create' ? closeDetail() : (mode = undefined, error = '', errorField = '')">取消办理</button>
       </form>
-      <section v-if="historyOpen && member" class="admin-history">
-        <h3>变更记录</h3>
+      <section v-if="historyOpen && member && !mode" class="admin-history">
         <p v-if="historyLoading" role="status">正在读取变更记录…</p>
         <p v-else-if="historyError" role="alert">{{ historyError }} <button type="button" @click="readHistory()">重新读取</button></p>
         <p v-else-if="!history?.items.length">暂无可读的变更记录。</p>

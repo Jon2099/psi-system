@@ -29,9 +29,12 @@ GRANT UPDATE ON command_result,count_result,count_scope,inspection,lot,member,op
     reversal_request,reversal_source,sales_order,sales_order_line,sku,stock_balance,stock_doc,
     stock_doc_line,trade_posting,transfer_line,unidentified_return,warehouse TO __ROLE__;
 GRANT UPDATE (status,version,acked_by,acked_at,resolved_by,resolved_at,resolution) ON alert TO __ROLE__;
-GRANT DELETE ON alert_delivery,member_role,stock_doc_line,trade_scan_snapshot,warehouse_grant TO __ROLE__;
+GRANT DELETE ON alert_delivery,member_role,sku_unit,stock_doc_line,trade_scan_snapshot,warehouse_grant TO __ROLE__;
 GRANT UPDATE (org_id) ON member_role,member_capability,warehouse_grant,sku_unit,stock_control TO __ROLE__;
 GRANT UPDATE (id) ON organization,partner,trade_scan_snapshot TO __ROLE__;
+GRANT UPDATE (code,name,enabled,contact_ref,is_supplier,is_customer,is_producer,min_delivery_days,catalog_version)
+    ON partner TO __ROLE__;
+GRANT UPDATE (measure_mode,base_per_unit) ON sku_unit TO __ROLE__;
 GRANT UPDATE (doc_line_id) ON receipt_source,shipment_source TO __ROLE__;
 -- The count separation check uses participation metadata without reading evidence or reasons.
 GRANT SELECT (org_id,resource_id,actor_ref,action) ON audit_event TO __ROLE__;

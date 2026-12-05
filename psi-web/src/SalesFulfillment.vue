@@ -60,7 +60,11 @@ interface Shipment {
     sku_description: string
     tracking_mode: Tracking
     base_qty: string
+    remaining_return_qty?: string
     base_unit: string
+    original_doc_id?: string
+    original_doc_no?: string
+    quality?: 'qualified' | 'pending' | 'quarantined'
     lot_id?: string
     internal_no?: string
     serial_no?: string
@@ -85,13 +89,19 @@ const salesReturns = shallowRef<Shipment[]>([])
 const salesReturn = shallowRef<Shipment>()
 const returnId = ref('')
 const returning = ref(false)
-const dialog = ref<HTMLDialogElement>()
 const title = ref<HTMLElement>()
 const creating = ref(false)
 const registering = ref(false)
 const orderId = ref('')
 const orderNo = ref('')
 const shipmentId = ref('')
+const detailOpen = computed(() => creating.value || !!orderId.value || !!order.value)
+const salesSubView = computed<'order' | 'register' | 'shipment' | 'return'>(() => {
+  if (returning.value || returnId.value || salesReturn.value) return 'return'
+  if (registering.value) return 'register'
+  if (shipmentId.value || shipment.value) return 'shipment'
+  return 'order'
+})
 const reserveLine = ref<SalesLine>()
 const reserveInput = ref<HTMLInputElement>()
 const reserveQuantity = ref('')
@@ -104,7 +114,9 @@ const documentNo = ref('')
 const status = ref('')
 const filters = shallowRef({ documentNo: '', status: '' })
 const cursors = ref<(string | undefined)[]>([undefined])
-const loading = ref(true)
+const initializing = ref(true)
+const loadingList = ref(false)
+const loading = computed(() => initializing.value || loadingList.value)
 const reading = ref(false)
 const sending = ref(false)
 const pending = shallowRef<Command>()
@@ -115,6 +127,7 @@ const submitError = ref('')
 const docId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
 const statusNames: Record<string, string> = { draft: '草稿', confirmed: '已确认', closed: '已关闭', cancelled: '已取消', posted: '已过账' }
 const financeNames: Record<string, string> = { pending: '待入账', booked: '已入账', needs_review: '需财务复核', reversed: '已冲销' }
+const returnQualityNames = { qualified: '合格', pending: '待检', quarantined: '隔离' }
 const success: Record<CommandKind, string> = { create: '销售草稿已保存。', confirm: '销售单已确认。', reserve: '库存已预留。', register: '发货草稿已保存。', post: '发货已过账。', cancel: '销售单已取消。', 'close-remainder': '已关闭销售余量。', reopen: '已重开销售余量。', release: '预留已释放。', reallocate: '库存已改配。', 'return-draft': '已保存退货草稿。', 'return-post': '退货已过账。' }
 const actions: Record<CommandKind, string> = { create: 'sales.create', confirm: 'sales.confirm', reserve: 'reservation.allocate', register: 'shipment.create', post: 'shipment.post', cancel: 'order.cancel', 'close-remainder': 'order.close_remainder', reopen: 'order.reopen', release: 'reservation.release', reallocate: 'reservation.reallocate', 'return-draft': 'sales_return.create', 'return-post': 'sales_return.post' }
 const locked = computed(() => sending.value || !!pending.value)
@@ -123,6 +136,8 @@ const busyDetail = computed(() => reading.value || locked.value)
 const can = (capability: string): boolean => !!access.value?.capabilities.includes(capability)
 const canOrder = (action: string): boolean => can(action) && !!order.value?.allowed_actions.includes(action)
 const warehouseDirectory = computed(() => new Map(warehouses.value.map(item => [item.id, item])))
+const returnableShipmentLines = computed(() => (shipment.value?.lines ?? [])
+  .filter(line => warehouseDirectory.value.get(line.warehouse_id)?.enabled && (scaled(line.remaining_return_qty ?? '') ?? 0n) > 0n))
 const warehouseNames = computed(() => new Map(warehouses.value.map(item => [item.id, item.name])))
 const picks = computed(() => (order.value?.lines ?? []).flatMap(line => line.reservations
   .filter(item => item.state === 'active' && Date.parse(item.expires_at) > Date.now() && !!scaled(item.remaining))
@@ -171,7 +186,7 @@ function clearAccess(): void {
   access.value = undefined
   listing.abort()
   detail.abort()
-  loading.value = false
+  loadingList.value = false
   reading.value = false
   list.value = undefined
   order.value = undefined
@@ -192,7 +207,7 @@ async function loadList(stack = cursors.value, query = filters.value): Promise<v
   listing.abort()
   listing = new AbortController()
   const signal = AbortSignal.any([life.signal, listing.signal])
-  loading.value = true
+  loadingList.value = true
   listError.value = ''
   try {
     const page = await props.read<Page<Order>>('sales-orders', signal, {
@@ -210,12 +225,13 @@ async function loadList(stack = cursors.value, query = filters.value): Promise<v
     listError.value = message(error)
   }
   finally {
-    if (!signal.aborted) loading.value = false
+    if (!signal.aborted) loadingList.value = false
   }
 }
 
 async function initialize(): Promise<void> {
-  loading.value = true
+  const listRequest = listing
+  initializing.value = true
   listError.value = ''
   try {
     access.value = await (props.initialAccess ?? props.read<Access>('me/access', life.signal))
@@ -226,7 +242,7 @@ async function initialize(): Promise<void> {
     }
     warehouses.value = await allPages<Warehouse>((path, query) => props.read(path, life.signal, query), 'warehouses')
     life.signal.throwIfAborted()
-    await loadList()
+    if (listing === listRequest) await loadList()
   }
   catch (error) {
     if (life.signal.aborted) return
@@ -234,7 +250,7 @@ async function initialize(): Promise<void> {
     listError.value = message(error)
   }
   finally {
-    if (!life.signal.aborted) loading.value = false
+    if (!life.signal.aborted) initializing.value = false
   }
 }
 
@@ -263,6 +279,7 @@ async function refreshDetail(): Promise<void> {
     } else {
       shipment.value = undefined
     }
+    if (!returnableShipmentLines.value.length) returning.value = false
     if (shipment.value && can('sales_return.read')) {
       salesReturns.value = await allPages<Shipment>((path, query) => props.read(path, signal, query), 'sales-returns', { source_id: shipment.value.id })
       salesReturn.value = returnId.value && salesReturns.value.some(item => item.id === returnId.value)
@@ -285,8 +302,7 @@ async function refreshDetail(): Promise<void> {
 async function showDialog(event?: MouseEvent): Promise<void> {
   trigger = event?.currentTarget as HTMLElement | undefined
   await nextTick()
-  if (life.signal.aborted || !dialog.value) return
-  if (!dialog.value.open) dialog.value.showModal()
+  if (life.signal.aborted) return
   title.value?.focus({ preventScroll: true })
 }
 
@@ -308,8 +324,6 @@ function closeDialog(): void {
   if (!canLeave()) return
   detail.abort()
   reading.value = false
-  dialog.value?.close()
-  trigger?.focus({ preventScroll: true })
   creating.value = false
   registering.value = false
   reserveLine.value = undefined
@@ -326,6 +340,30 @@ function closeDialog(): void {
   submitError.value = ''
   feedback.value = ''
   keepRoute()
+  trigger?.focus({ preventScroll: true })
+}
+
+function closeShipment(): void {
+  if (Object.values(confirmations.value).some(Boolean) && !canLeave()) return
+  if (returning.value && !canLeave()) return
+  confirmations.value = {}
+  pending.value = undefined
+  shipment.value = undefined
+  shipmentId.value = ''
+  resetReturn()
+  submitError.value = ''
+  feedback.value = ''
+  keepRoute()
+}
+
+function closeReturnView(): void {
+  if (returning.value && !canLeave()) return
+  salesReturn.value = undefined
+  returnId.value = ''
+  returning.value = false
+  submitError.value = ''
+  feedback.value = ''
+  keepRoute()
 }
 
 function resetReturn(): void {
@@ -333,6 +371,12 @@ function resetReturn(): void {
   salesReturn.value = undefined
   returnId.value = ''
   returning.value = false
+}
+
+function startReturn(): void {
+  feedback.value = ''
+  submitError.value = ''
+  returning.value = true
 }
 
 async function openReturn(id: string): Promise<void> {
@@ -557,38 +601,40 @@ onUnmounted(() => {
 
 <template>
   <section class="sales">
-    <div class="title-row">
-      <h1>销售发货</h1>
-      <div class="actions">
-        <button v-if="can('sales.create')" type="button" class="primary" aria-haspopup="dialog"
-          :disabled="loading || !enabledWarehouses.length" @click="showNew">新建销售单</button>
-        <button type="button" :disabled="loading" @click="initialize">刷新销售单</button>
+    <template v-if="!detailOpen">
+      <div class="title-row">
+        <h1>销售发货</h1>
+        <div class="actions">
+          <button v-if="can('sales.create')" type="button" class="primary"
+            :disabled="loading || !enabledWarehouses.length" @click="showNew">新建销售单</button>
+          <button type="button" :disabled="loading" @click="initialize">刷新销售单</button>
+        </div>
       </div>
-    </div>
-    <p v-if="listError" role="alert" class="notice notice-danger">{{ listError }}</p>
-    <form v-if="can('sales.read')" class="filters" @submit.prevent="search">
-      <label>订单状态
-        <select v-model="status">
-          <option value="">全部状态</option>
-          <option v-for="state in ['draft', 'confirmed', 'closed', 'cancelled']" :key="state" :value="state">{{ statusNames[state] }}</option>
-        </select>
-      </label>
-      <label>销售单号<input v-model="documentNo" type="search" placeholder="输入完整销售单号"></label>
-      <button type="submit">查找销售单</button>
-    </form>
-    <div v-if="can('sales.read')" class="grid-frame">
-      <div class="table-scroll" role="region" aria-label="销售单列表" tabindex="0">
-        <table>
-          <thead><tr><th scope="col">销售单号</th><th scope="col">订单状态</th><th scope="col"><span class="visually-hidden">操作</span></th></tr></thead>
-          <tbody><tr v-for="row in list?.items" :key="row.id">
-            <th scope="row" class="code">{{ row.doc_no }}</th>
-            <td><span class="pill" :data-state="row.status">{{ statusNames[row.status] }}</span></td>
-            <td class="row-actions">
-              <button class="text-button" type="button" aria-haspopup="dialog" :disabled="loading" @click="showOrder(row, $event)">查看销售单</button>
-            </td>
-          </tr></tbody>
-        </table>
-      </div>
+      <p v-if="listError" role="alert" class="notice notice-danger">{{ listError }}</p>
+      <form v-if="can('sales.read')" class="filters" @submit.prevent="search">
+        <label>订单状态
+          <select v-model="status">
+            <option value="">全部状态</option>
+            <option v-for="state in ['draft', 'confirmed', 'closed', 'cancelled']" :key="state" :value="state">{{ statusNames[state] }}</option>
+          </select>
+        </label>
+        <label>销售单号<input v-model="documentNo" type="search" placeholder="输入完整销售单号"></label>
+        <button type="submit">查找销售单</button>
+      </form>
+      <div v-if="can('sales.read')" class="cards-frame">
+        <ul v-if="list?.items.length" class="compact-list" role="region" aria-label="销售单列表">
+          <li v-for="row in list.items" :key="row.id" class="compact-row">
+            <div class="row-line">
+              <div class="row-primary">
+                <span class="row-title code">{{ row.doc_no }}</span>
+                <span class="pill" :data-state="row.status">{{ statusNames[row.status] }}</span>
+              </div>
+              <div class="row-trailing">
+                <button class="text-button" type="button" :disabled="loading" @click="showOrder(row, $event)">查看销售单</button>
+              </div>
+            </div>
+          </li>
+        </ul>
       <p v-if="loading || !list?.items.length" role="status" class="empty">
         {{ loading ? '正在读取销售单…' : '没有符合条件的销售单。' }}
       </p>
@@ -601,16 +647,36 @@ onUnmounted(() => {
       </footer>
     </div>
     <p v-else role="status" class="subline">{{ loading ? '正在读取当前企业权限…' : '当前岗位没有销售单读取权限。' }}</p>
+    </template>
 
-    <dialog ref="dialog" class="sales-dialog" aria-labelledby="sales-dialog-title" @cancel.prevent="closeDialog">
-      <header class="sales-dialog-header">
-        <h2 id="sales-dialog-title" ref="title" tabindex="-1">
-          <template v-if="creating">新建销售单</template>
-          <template v-else>销售单 <span v-if="orderNo" class="code">{{ orderNo }}</span></template>
-        </h2>
-        <button type="button" :disabled="sending" aria-label="关闭销售详情" @click="closeDialog">关闭</button>
+    <div v-else class="subpage">
+      <header class="subpage-bar">
+        <div class="subpage-leading">
+          <button v-if="salesSubView === 'return'" type="button" class="subpage-back" :disabled="sending" @click="closeReturnView">
+            ← 返回发货单 <span v-if="shipment?.doc_no" class="code">{{ shipment.doc_no }}</span>
+          </button>
+          <button v-else-if="salesSubView === 'shipment'" type="button" class="subpage-back" :disabled="sending" @click="closeShipment">
+            ← 返回销售单 <span v-if="orderNo" class="code">{{ orderNo }}</span>
+          </button>
+          <button v-else-if="salesSubView === 'register'" type="button" class="subpage-back" :disabled="sending" @click="registering = false; submitError = ''">
+            ← 返回销售单 <span v-if="orderNo" class="code">{{ orderNo }}</span>
+          </button>
+          <button v-else type="button" class="subpage-back" :disabled="sending" @click="closeDialog">← 返回销售单列表</button>
+          <div class="subpage-title">
+            <h2 ref="title" tabindex="-1">
+              <template v-if="creating">新建销售单</template>
+              <template v-else-if="salesSubView === 'register'">登记发货</template>
+              <template v-else-if="salesSubView === 'shipment'">发货单 <span v-if="shipment?.doc_no" class="code">{{ shipment.doc_no }}</span></template>
+              <template v-else-if="salesSubView === 'return'">
+                <template v-if="returning">登记销售退货</template>
+                <template v-else>退货单 <span v-if="salesReturn?.doc_no" class="code">{{ salesReturn.doc_no }}</span></template>
+              </template>
+              <template v-else>销售单 <span v-if="orderNo" class="code">{{ orderNo }}</span></template>
+            </h2>
+          </div>
+        </div>
       </header>
-      <div class="sales-dialog-body">
+      <div class="subpage-body">
         <OrderDraft v-if="creating && can('sales.create')" kind="sales" :read="read" :warehouses="enabledWarehouses"
           :locked="locked" @close="closeDialog" @save="createOrder" />
 
@@ -619,7 +685,7 @@ onUnmounted(() => {
           <p>{{ detailError }}</p>
           <button v-if="orderId" type="button" :disabled="reading || sending" @click="refreshDetail">重读销售详情</button>
         </div>
-        <section v-if="order" class="operation-panel">
+        <section v-if="order && salesSubView === 'order'" class="operation-panel">
           <div class="title-row">
             <div>
               <h3>{{ order.partner_name }} <span class="pill" :data-state="order.status">{{ statusNames[order.status] }}</span></h3>
@@ -634,67 +700,60 @@ onUnmounted(() => {
             </div>
           </div>
           <OrderActions :order="order" :disabled="busyDetail || registering || !!reserveLine" @apply="changeOrder" />
-          <div class="table-scroll grid-frame" tabindex="0" role="region" aria-label="销售订单明细">
-            <table>
-              <thead><tr>
-                <th scope="col">商品</th><th scope="col">发货仓库</th>
-                <th scope="col" class="number">订购基本量</th><th scope="col" class="number">已预留</th>
-                <th scope="col" class="number">已发货</th><th scope="col" class="number">待预留</th>
-                <th v-if="canOrder('reservation.allocate')" scope="col"><span class="visually-hidden">操作</span></th>
-              </tr></thead>
-              <tbody v-for="line in order.lines" :key="line.line_id">
-                <tr>
-                  <th scope="row">{{ line.sku_description }}</th>
-                  <td>{{ warehouseNames.get(line.warehouse_id) || '仓库' }}</td>
-                  <td class="number">{{ quantity(line.ordered) }}</td><td class="number">{{ quantity(line.reserved) }}</td>
-                  <td class="number">{{ quantity(line.shipped) }}</td><td class="number">{{ quantity(unscaled(allocatable(line))) }}</td>
-                  <td v-if="canOrder('reservation.allocate')">
-                    <button v-if="allocatable(line) > 0n" class="text-button" type="button" :disabled="busyDetail || !!reserveLine || registering"
-                      @click="openReservation(line)">预留库存</button>
-                  </td>
-                </tr>
-                <tr v-if="line.reservations.length">
-                  <td :colspan="canOrder('reservation.allocate') ? 7 : 6">
-                    <ul class="reservation-list">
-                      <li v-for="item in line.reservations" :key="item.reservation_id">
-                        {{ stockLabel(item) }} · {{ quantity(item.remaining) }}
-                        <span v-if="item.state === 'pending_realloc'"> · 待改配</span>
-                        <ReservationActions :key="item.version" :read="read" :warehouse-id="line.warehouse_id"
-                          :sku-id="line.sku_id" :source="item" :order-version="order.version"
-                          :disabled="busyDetail || registering || !!reserveLine" :can-release="can('reservation.release')"
-                          :can-reallocate="can('reservation.reallocate') && order.status === 'confirmed'" @change="changeReservation" />
-                      </li>
-                    </ul>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+          <div class="card-grid" role="region" aria-label="销售订单明细">
+            <article v-for="line in order.lines" :key="line.line_id" class="data-card">
+              <header class="card-head">
+                <div>
+                  <strong>{{ line.sku_description }}</strong>
+                  <p class="card-meta">{{ warehouseNames.get(line.warehouse_id) || '仓库' }}</p>
+                </div>
+                <button v-if="canOrder('reservation.allocate') && allocatable(line) > 0n && reserveLine?.line_id !== line.line_id"
+                  class="text-button" type="button" :disabled="busyDetail || !!reserveLine || registering"
+                  @click="openReservation(line)">预留库存</button>
+              </header>
+              <dl class="card-metrics">
+                <div><dt>订购</dt><dd class="number">{{ quantity(line.ordered) }}</dd></div>
+                <div><dt>已预留</dt><dd class="number">{{ quantity(line.reserved) }}</dd></div>
+                <div><dt>已发货</dt><dd class="number">{{ quantity(line.shipped) }}</dd></div>
+                <div><dt>待预留</dt><dd class="number">{{ quantity(unscaled(allocatable(line))) }}</dd></div>
+              </dl>
+              <ul v-if="line.reservations.length" class="reservation-list">
+                <li v-for="item in line.reservations" :key="item.reservation_id">
+                  <span>{{ stockLabel(item) }} · {{ quantity(item.remaining) }}<template v-if="item.state === 'pending_realloc'"> · 待改配</template></span>
+                  <ReservationActions :key="item.version" :read="read" :warehouse-id="line.warehouse_id"
+                    :sku-id="line.sku_id" :source="item" :order-version="order.version"
+                    :disabled="busyDetail || registering || !!reserveLine" :can-release="can('reservation.release')"
+                    :can-reallocate="can('reservation.reallocate') && order.status === 'confirmed'" @change="changeReservation" />
+                </li>
+              </ul>
+              <form v-if="reserveLine?.line_id === line.line_id && canOrder('reservation.allocate')" class="filters inline-reserve" @submit.prevent="reserve">
+                <label>预留基本量
+                  <input ref="reserveInput" v-model="reserveQuantity" :disabled="busyDetail" inputmode="decimal" required>
+                </label>
+                <button type="button" :disabled="locked" @click="reserveLine = undefined; submitError = ''">取消预留</button>
+                <button class="primary" type="submit" :disabled="busyDetail">确认预留</button>
+              </form>
+            </article>
           </div>
-          <form v-if="reserveLine && canOrder('reservation.allocate')" class="filters" @submit.prevent="reserve">
-            <label>{{ reserveLine.sku_description }}的预留基本量
-              <input ref="reserveInput" v-model="reserveQuantity" :disabled="busyDetail" inputmode="decimal" required>
-            </label>
-            <button type="button" :disabled="locked" @click="reserveLine = undefined; submitError = ''">取消预留</button>
-            <button class="primary" type="submit" :disabled="busyDetail">确认预留</button>
-          </form>
         </section>
 
-        <form v-if="registering && order && can('shipment.create')" class="operation-panel" @submit.prevent="register">
-          <h3>登记发货</h3>
+        <form v-if="salesSubView === 'register' && order && can('shipment.create')" class="operation-panel" @submit.prevent="register">
           <fieldset class="receipt-fields" :disabled="busyDetail">
             <label class="form-label dispatch-date">发货业务日期<input ref="dispatchDateInput" v-model="dispatchDate" type="date" required></label>
-            <div class="table-scroll grid-frame" tabindex="0" role="region" aria-label="可发出预留">
-              <table>
-                <thead><tr><th scope="col">商品</th><th scope="col">仓库</th><th scope="col">批次／序列号</th><th scope="col" class="number">可发预留量</th><th scope="col">发货基本量</th></tr></thead>
-                <tbody><tr v-for="{ line, reservation } in picks" :key="reservation.reservation_id">
-                  <th scope="row">{{ line.sku_description }}</th>
-                  <td>{{ warehouseNames.get(line.warehouse_id) || '仓库' }}</td>
-                  <td>{{ stockLabel(reservation) }}</td>
-                  <td class="number">{{ quantity(reservation.remaining) }}</td>
-                  <td><input v-model="dispatchQuantities[reservation.reservation_id]" inputmode="decimal"
-                    :aria-label="`${line.sku_description} ${stockLabel(reservation)} 发货基本量`" placeholder="留空则不发"></td>
-                </tr></tbody>
-              </table>
+            <div class="card-grid" role="region" aria-label="可发出预留">
+              <article v-for="{ line, reservation } in picks" :key="reservation.reservation_id" class="data-card">
+                <header class="card-head">
+                  <div>
+                    <strong>{{ line.sku_description }}</strong>
+                    <p class="card-meta">{{ warehouseNames.get(line.warehouse_id) || '仓库' }} · {{ stockLabel(reservation) }}</p>
+                  </div>
+                  <span class="number">{{ quantity(reservation.remaining) }}</span>
+                </header>
+                <label class="form-label">发货基本量
+                  <input v-model="dispatchQuantities[reservation.reservation_id]" inputmode="decimal"
+                    :aria-label="`${line.sku_description} ${stockLabel(reservation)} 发货基本量`" placeholder="留空则不发">
+                </label>
+              </article>
             </div>
             <div class="operation-actions">
               <button type="button" @click="registering = false; submitError = ''">取消登记</button>
@@ -703,132 +762,155 @@ onUnmounted(() => {
           </fieldset>
         </form>
 
-        <section v-if="order && can('shipment.read')" class="operation-panel">
+        <section v-if="order && salesSubView === 'order' && can('shipment.read')" class="operation-panel">
           <h3>关联发货单</h3>
-          <div v-if="shipments.length" class="table-scroll grid-frame" tabindex="0" role="region" aria-label="关联发货单">
-            <table>
-              <thead><tr><th scope="col">发货单号</th><th scope="col">业务日期</th><th scope="col">状态</th><th scope="col"><span class="visually-hidden">操作</span></th></tr></thead>
-              <tbody><tr v-for="item in shipments" :key="item.id" :class="{ 'selected-row': shipmentId === item.id }">
-                <th scope="row" class="code">{{ item.doc_no }}</th><td>{{ item.business_date }}</td>
-                <td><span class="pill" :data-state="item.status">{{ statusNames[item.status] }}</span></td>
-                <td><button type="button" class="text-button" :aria-current="shipmentId === item.id ? 'true' : undefined"
-                  :disabled="busyDetail || registering || !!reserveLine" @click="openShipment(item.id)">查看发货单</button></td>
-              </tr></tbody>
-            </table>
-          </div>
-          <p v-else class="subline">暂无关联发货单。</p>
+          <ul v-if="shipments.length" class="compact-list" role="region" aria-label="关联发货单">
+            <li v-for="item in shipments" :key="item.id" class="compact-row">
+              <div class="row-line">
+                <div class="row-primary">
+                  <span class="row-title code">{{ item.doc_no }}</span>
+                  <span class="pill" :data-state="item.status">{{ statusNames[item.status] }}</span>
+                  <span class="row-inline-meta">业务日期 {{ item.business_date }}</span>
+                </div>
+                <div class="row-trailing">
+                  <button type="button" class="text-button" :disabled="busyDetail || registering || !!reserveLine"
+                    @click="openShipment(item.id)">查看发货单</button>
+                </div>
+              </div>
+            </li>
+          </ul>
+          <p v-else-if="!reading && !detailError" class="subline">暂无关联发货单。</p>
         </section>
 
-        <form v-if="shipment" class="operation-panel" @submit.prevent="postShipment">
+        <form v-if="shipment && salesSubView === 'shipment'" class="operation-panel" @submit.prevent="postShipment">
           <div class="title-row">
             <div>
-              <h3 ref="shipmentTitle" tabindex="-1">发货单 <span class="code">{{ shipment.doc_no }}</span></h3>
-              <p class="subline">{{ shipment.business_date }} · {{ statusNames[shipment.status] }}
-                <template v-if="shipment.finance_status && financeNames[shipment.finance_status]"> · 财务{{ financeNames[shipment.finance_status] }}</template>
-              </p>
+              <h3 ref="shipmentTitle" tabindex="-1">{{ shipment.business_date }} <span class="pill" :data-state="shipment.status">{{ statusNames[shipment.status] }}</span></h3>
+              <p v-if="shipment.finance_status && financeNames[shipment.finance_status]" class="subline">财务{{ financeNames[shipment.finance_status] }}</p>
             </div>
+            <button v-if="can('shipment.post') && shipment.allowed_actions.includes('shipment.post')" class="primary" type="submit"
+              :disabled="busyDetail || registering || !!reserveLine">发货过账</button>
           </div>
           <fieldset class="receipt-fields" :disabled="busyDetail || registering || !!reserveLine">
-            <div class="table-scroll grid-frame" tabindex="0" role="region" aria-label="发货单明细">
-              <table>
-                <thead><tr><th scope="col">商品</th><th scope="col">仓库</th><th scope="col">批次／序列号</th><th scope="col" class="number">发货量</th>
-                  <th v-if="can('shipment.post') && shipment.allowed_actions.includes('shipment.post')" scope="col">实发核对</th></tr></thead>
-                <tbody><tr v-for="line in shipment.lines" :key="line.line_id">
-                  <th scope="row">{{ line.sku_description }}</th><td>{{ warehouseNames.get(line.warehouse_id) || '仓库' }}</td>
-                  <td>{{ stockLabel(line) }}</td><td class="number">{{ quantityWithUnit(line.base_qty, line.base_unit) }}</td>
-                  <td v-if="can('shipment.post') && shipment.allowed_actions.includes('shipment.post')">
-                    <input v-if="line.tracking_mode !== 'quantity'" v-model="confirmations[line.line_id]" required
-                      :aria-label="`实发${line.tracking_mode === 'serial' ? '序列号' : '批号'} ${line.sku_description}`"
-                      :placeholder="line.tracking_mode === 'serial' ? '输入实发序列号' : '输入实发批号'">
-                    <span v-else>—</span>
-                  </td>
-                </tr></tbody>
-              </table>
-            </div>
-            <div v-if="can('shipment.post') && shipment.allowed_actions.includes('shipment.post')" class="operation-actions">
-              <button class="primary" type="submit">发货过账</button>
+            <div class="card-grid" role="region" aria-label="发货单明细">
+              <article v-for="line in shipment.lines" :key="line.line_id" class="data-card">
+                <header class="card-head">
+                  <div>
+                    <strong>{{ line.sku_description }}</strong>
+                    <p class="card-meta">{{ warehouseNames.get(line.warehouse_id) || '仓库' }} · {{ stockLabel(line) }}</p>
+                  </div>
+                </header>
+                <dl class="card-metrics">
+                  <div><dt>发货量</dt><dd class="number">{{ quantityWithUnit(line.base_qty, line.base_unit) }}</dd></div>
+                  <div v-if="shipment.status === 'posted'"><dt>剩余可退</dt><dd class="number">{{ line.remaining_return_qty === undefined ? '—' : quantityWithUnit(line.remaining_return_qty, line.base_unit) }}</dd></div>
+                </dl>
+                <label v-if="can('shipment.post') && shipment.allowed_actions.includes('shipment.post') && line.tracking_mode !== 'quantity'" class="form-label">
+                  实发{{ line.tracking_mode === 'serial' ? '序列号' : '批号' }}
+                  <input v-model="confirmations[line.line_id]" required
+                    :aria-label="`实发${line.tracking_mode === 'serial' ? '序列号' : '批号'} ${line.sku_description}`"
+                    :placeholder="line.tracking_mode === 'serial' ? '输入实发序列号' : '输入实发批号'">
+                </label>
+              </article>
             </div>
           </fieldset>
         </form>
 
-        <section v-if="shipment?.status === 'posted' && can('sales_return.read')" class="operation-panel">
+        <section v-if="shipment?.status === 'posted' && salesSubView === 'shipment' && can('sales_return.read')" class="operation-panel">
           <div class="title-row">
             <h3>关联退货单</h3>
-            <button v-if="can('sales_return.create') && !returning" type="button" :disabled="busyDetail || registering || !!reserveLine"
-              @click="returning = true">登记退货</button>
+            <button v-if="can('sales_return.create') && returnableShipmentLines.length && !returning" type="button" :disabled="busyDetail || registering || !!reserveLine"
+              @click="startReturn">登记退货</button>
           </div>
-          <ReturnDraft v-if="returning && can('sales_return.create')" kind="sales" :read="read" :lines="shipment.lines"
-            :warehouses="warehouseDirectory" :disabled="busyDetail" @close="returning = false"
-            @save="body => submit('return-draft', 'sales-returns', body)" />
-          <ul v-if="salesReturns.length">
-            <li v-for="item in salesReturns" :key="item.id">
-              <button type="button" class="text-button" :disabled="busyDetail || returning"
-                @click="openReturn(item.id)">{{ item.doc_no }}</button> · {{ statusNames[item.status] }}
+          <ul v-if="salesReturns.length" class="compact-list" role="region" aria-label="关联退货单">
+            <li v-for="item in salesReturns" :key="item.id" class="compact-row">
+              <div class="row-line">
+                <div class="row-primary">
+                  <span class="row-title code">{{ item.doc_no }}</span>
+                  <span class="pill" :data-state="item.status">{{ statusNames[item.status] }}</span>
+                </div>
+                <div class="row-trailing">
+                  <button type="button" class="text-button" :disabled="busyDetail || returning"
+                    @click="openReturn(item.id)">查看退货单</button>
+                </div>
+              </div>
             </li>
           </ul>
-          <p v-else class="subline">暂无关联退货单。</p>
-          <template v-if="salesReturn">
-            <h3>退货单 <span class="code">{{ salesReturn.doc_no }}</span></h3>
-            <p class="subline">{{ salesReturn.business_date }} · {{ statusNames[salesReturn.status] }}</p>
-            <ul>
-              <li v-for="line in salesReturn.lines" :key="line.line_id">
-                {{ line.sku_description }} · {{ stockLabel(line) }} · {{ quantityWithUnit(line.base_qty, line.base_unit) }}
-              </li>
-            </ul>
-            <button v-if="can('sales_return.post') && salesReturn.allowed_actions.includes('sales_return.post')" type="button"
-              class="primary" :disabled="busyDetail || returning"
-              @click="submit('return-post', 'sales-returns/' + salesReturn.id + '/post', { expected_version: salesReturn.version })">退货过账</button>
+          <p v-else-if="!reading && !detailError" class="subline">暂无关联退货单。</p>
+        </section>
+        <section v-if="salesSubView === 'return'" class="operation-panel">
+          <ReturnDraft v-if="returning && returnableShipmentLines.length && can('sales_return.create')" kind="sales" :read="read" :lines="returnableShipmentLines"
+            :warehouses="warehouseDirectory" :disabled="busyDetail" @close="closeReturnView"
+            @save="body => submit('return-draft', 'sales-returns', body)" />
+          <template v-else-if="salesReturn">
+            <div class="title-row">
+              <div>
+                <p class="subline">{{ salesReturn.business_date }} · <span class="pill" :data-state="salesReturn.status">{{ statusNames[salesReturn.status] }}</span>
+                  <template v-if="salesReturn.finance_status"> · 财务{{ financeNames[salesReturn.finance_status] || salesReturn.finance_status }}</template>
+                </p>
+                <p v-if="salesReturn.posting_id" class="subline">过账号 <span class="code">{{ salesReturn.posting_id }}</span></p>
+              </div>
+              <button v-if="can('sales_return.post') && salesReturn.allowed_actions.includes('sales_return.post')" type="button"
+                class="primary" :disabled="busyDetail || returning"
+                @click="submit('return-post', 'sales-returns/' + salesReturn.id + '/post', { expected_version: salesReturn.version })">退货过账</button>
+            </div>
+            <div class="card-grid" role="region" aria-label="退货单明细">
+              <article v-for="line in salesReturn.lines" :key="line.line_id" class="data-card">
+                <header class="card-head">
+                  <div>
+                    <strong>{{ line.sku_description }}</strong>
+                    <p class="card-meta">{{ warehouseNames.get(line.warehouse_id) || '仓库' }} · {{ stockLabel(line) }}</p>
+                  </div>
+                  <span class="number">{{ quantityWithUnit(line.base_qty, line.base_unit) }}</span>
+                </header>
+                <p v-if="salesReturn.status === 'posted' && line.quality" class="card-meta">入库质态 {{ returnQualityNames[line.quality] }}</p>
+                <p v-if="line.original_doc_no" class="card-meta">原发货单
+                  <button v-if="line.original_doc_id && shipments.some(item => item.id === line.original_doc_id)"
+                    type="button" class="text-button code" :disabled="busyDetail || returning" @click="openShipment(line.original_doc_id)">
+                    {{ line.original_doc_no }}
+                  </button>
+                  <span v-else class="code">{{ line.original_doc_no }}</span>
+                </p>
+              </article>
+            </div>
           </template>
         </section>
 
-        <div v-if="sending || submitError || feedback"  class="outcome sales-outcome" :class="{ 'outcome-error': submitError, 'outcome-ok': feedback }" role="status">
+        <div v-if="sending || submitError || feedback" class="outcome sales-outcome" :class="{ 'outcome-error': submitError, 'outcome-ok': feedback }" role="status">
           <p>{{ sending ? '正在提交单据…' : submitError || feedback }}</p>
           <button v-if="pending && !sending" type="button" @click="send">重试原提交</button>
         </div>
       </div>
-    </dialog>
+    </div>
   </section>
 </template>
 
 <style scoped>
 .sales > .title-row { margin-bottom: 16px; }
 .sales .actions { flex-wrap: wrap; }
-.sales-dialog {
-  position: fixed;
-  inset: 0;
-  inline-size: 100%;
-  block-size: 100dvh;
-  max-inline-size: none;
-  max-block-size: none;
+.subpage-body { display: grid; gap: 16px; }
+.subpage-body .grid-frame { margin-top: 12px; }
+.subpage-body .operation-panel h3 { overflow-wrap: anywhere; }
+.reservation-list {
+  display: grid;
+  gap: 8px;
   margin: 0;
   padding: 0;
-  border: 0;
-  background: var(--surface);
-  color: var(--ink);
-  overflow: hidden;
+  list-style: none;
+  color: var(--quiet);
+  font-size: var(--text-caption);
 }
-.sales-dialog[open] { display: flex; flex-direction: column; }
-.sales-dialog-header {
+.reservation-list li {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 12px;
-  padding: 12px clamp(12px, 3vw, 40px);
-  border-bottom: 1px solid var(--rule);
+  gap: 6px 12px;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  background: var(--well);
 }
-.sales-dialog-header h2 { overflow-wrap: anywhere; }
-.sales-dialog-body {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 0 clamp(12px, 3vw, 40px) 24px;
-}
-.sales-dialog-body > * { max-width: 1440px; margin-inline: auto; }
-.sales-dialog .grid-frame { margin-top: 12px; }
-.sales-dialog .operation-panel h3 { overflow-wrap: anywhere; }
-.reservation-list { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 0; padding-inline-start: 16px; color: var(--quiet); }
+.inline-reserve { margin-top: 4px; }
 .dispatch-date { width: fit-content; }
-.sales-dialog input[inputmode="decimal"] { max-inline-size: 12rem; }
+.subpage-body input[inputmode="decimal"] { max-inline-size: 12rem; }
 .sales-outcome { position: sticky; bottom: 0; z-index: var(--z-sticky); }
 </style>

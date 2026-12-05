@@ -27,9 +27,16 @@ const result = shallowRef<Page<Bucket>>()
 const cursorStack = ref<(string | undefined)[]>([undefined])
 const pagePosition = ref<HTMLElement>()
 const retryRead = ref<HTMLButtonElement>()
+const viewMode = ref<'rows' | 'cards'>('rows')
+const expandedBuckets = ref<Set<string>>(new Set())
+function toggleBucket(id: string): void {
+  const next = new Set(expandedBuckets.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedBuckets.value = next
+}
 const selected = shallowRef<Bucket>()
 const evidence = shallowRef<Trace>()
-const traceDialog = ref<HTMLDialogElement>()
 const traceHeading = ref<HTMLElement>()
 const traceCursors = ref<(string | undefined)[]>([undefined])
 const tracePagePosition = ref<HTMLElement>()
@@ -265,7 +272,6 @@ async function changePage(step: -1 | 1, event: MouseEvent): Promise<void> {
 
 function closeTrace(): void {
   detail.abort()
-  if (traceDialog.value?.open) traceDialog.value.close()
   traceTrigger = undefined
   selected.value = undefined
   evidence.value = undefined
@@ -280,18 +286,16 @@ async function showTrace(row: Bucket, event: MouseEvent): Promise<void> {
   const reading = openTrace(row)
   const signal = detail.signal
   await nextTick()
-  const dialog = traceDialog.value
-  if (!signal.aborted && dialog && !dialog.open) {
-    dialog.showModal()
-    traceHeading.value?.focus({ preventScroll: true })
-  }
+  if (!signal.aborted) traceHeading.value?.focus({ preventScroll: true })
   await reading
 }
 
 function dismissTrace(): void {
   const trigger = traceTrigger
   closeTrace()
-  if (trigger?.isConnected) trigger.focus({ preventScroll: true })
+  void nextTick(() => {
+    if (trigger?.isConnected) trigger.focus({ preventScroll: true })
+  })
 }
 
 async function changeTracePage(step: -1 | 1, event: MouseEvent): Promise<void> {
@@ -362,7 +366,92 @@ onUnmounted(() => {
 
 <template>
   <section class="inventory">
-    <div class="title-row">
+    <template v-if="selected">
+      <div class="subpage-bar">
+        <div class="subpage-leading">
+          <button type="button" class="subpage-back" @click="dismissTrace">← 返回库存余额</button>
+          <div class="subpage-title">
+            <h1 id="inventory-trace-heading" ref="traceHeading" tabindex="-1">追溯明细</h1>
+            <p class="subline">{{ selected.sku_name }} · {{ names.get(selected.warehouse_id) || '仓库' }} · <span class="code">{{ selected.internal_no || selected.serial_no }}</span></p>
+          </div>
+        </div>
+        <button type="button" :disabled="tracing" @click="openTrace(selected, traceCursors.at(-1))">刷新追溯</button>
+      </div>
+      <div v-if="evidence?.lot?.supplier_lot_no || evidence?.lot?.produced_on || evidence?.lot?.expires_on" class="detail-grid trace-lot-summary">
+        <div v-if="evidence.lot.supplier_lot_no"><dt>供应商批号</dt><dd class="code">{{ evidence.lot.supplier_lot_no }}</dd></div>
+        <div v-if="evidence.lot.produced_on"><dt>生产日</dt><dd>{{ evidence.lot.produced_on }}</dd></div>
+        <div v-if="evidence.lot.expires_on"><dt>到期日</dt><dd>{{ evidence.lot.expires_on }}</dd></div>
+        <div v-if="evidence.lot.produced_on || evidence.lot.expires_on"><dt>核验状态</dt><dd>{{ evidence.lot.date_verified_at ? '日期已核验' : '日期待核验' }}</dd></div>
+      </div>
+      <p v-if="tracing" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取追溯明细…</p>
+      <div v-else-if="traceError" role="alert" class="notice notice-danger">
+        <p>{{ traceError }}</p>
+        <button type="button" @click="openTrace(selected, traceCursors.at(-1))">重读本页追溯</button>
+      </div>
+      <div v-else class="grid-frame trace-frame">
+        <ul v-if="evidence?.items.length" class="trace-list">
+          <li v-for="entry in evidence.items" :key="`${entry.kind}:${entry.id}`">
+            <strong>{{ traceLabel(entry) }}</strong>
+            <div class="trace-source">
+              <a v-if="orderSourceLink(entry)" :href="orderSourceLink(entry)"
+                @click.left.exact.prevent="emit('openSource', orderSourceLink(entry))"
+                :aria-label="`打开${traceLabel(entry)} ${entry.doc_no}`">{{ entry.doc_no }}</a>
+              <span v-else>{{ entry.doc_no || entry.order_no || entry.case_no || entry.customer_name || names.get(entry.warehouse_id) || '—' }}</span>
+              <small v-if="entry.kind === 'movement' && entry.posted_at">
+                {{ names.get(entry.warehouse_id) || '仓库' }} · <time :datetime="entry.posted_at">{{ displayLocalTimestamp(entry.posted_at) }}</time>
+              </small>
+              <small v-if="entry.doc_kind === 'quality_change' && labels[entry.quality]">
+                {{ entry.delta_qty?.startsWith('-') ? '转出' : '转入' }} · {{ labels[entry.quality] }}
+              </small>
+              <small v-if="entry.dispatch_doc_no && entry.dispatch_doc_no !== entry.doc_no">原调拨单 <span class="code">{{ entry.dispatch_doc_no }}</span></small>
+              <small v-if="entry.source_warehouse_id || entry.destination_warehouse_id">
+                <span v-if="entry.source_warehouse_id">发出仓 {{ names.get(entry.source_warehouse_id) || '仓库' }}</span>
+                <span v-if="entry.destination_warehouse_id">{{ entry.source_warehouse_id ? ' · ' : '' }}签收仓 {{ names.get(entry.destination_warehouse_id) || '仓库' }}</span>
+              </small>
+              <small v-if="entry.kind === 'in_transit'">
+                已发 {{ quantity(entry.dispatched_qty) }} {{ selected.base_unit }} · 已签收 {{ quantity(entry.received_qty) }} {{ selected.base_unit }}
+                <template v-if="Number(entry.sent_back_qty) > 0"> · 已退回 {{ quantity(entry.sent_back_qty) }} {{ selected.base_unit }}</template>
+                <template v-if="Number(entry.lost_qty) > 0"> · 已报损 {{ quantity(entry.lost_qty) }} {{ selected.base_unit }}</template>
+              </small>
+              <small v-if="entry.kind === 'transit_loss' && entry.cost_minor !== undefined">途损货值 {{ yuan(entry.cost_minor) }}</small>
+              <template v-if="entry.kind === 'shipment'">
+                <small>原销售单 <span class="code">{{ entry.sales_order_no || '—' }}</span> · 客户 {{ entry.customer_name }}</small>
+                <small>同次出库库存减少 {{ quantity(entry.shipped_qty) }} {{ selected.base_unit }} · 累计已退 {{ quantity(entry.returned_qty) }} {{ selected.base_unit }}</small>
+              </template>
+              <template v-if="entry.doc_kind === 'sales_return'">
+                <small v-if="entry.original_shipment_no">原发货单 <span class="code">{{ entry.original_shipment_no }}</span></small>
+                <small v-if="labels[entry.quality]">入库质态 {{ labels[entry.quality] }}</small>
+              </template>
+              <small v-if="entry.kind === 'reservation'">{{ names.get(entry.warehouse_id) || '仓库' }} · {{ reservationLabels[entry.state] || '预留待确认' }}</small>
+              <template v-if="entry.kind === 'recall'">
+                <small>{{ recallLabel(entry) }}</small>
+                <small v-if="entry.activated_at">生效 <time :datetime="entry.activated_at">{{ displayLocalTimestamp(entry.activated_at) }}</time></small>
+                <small v-if="entry.released_at">解禁 <time :datetime="entry.released_at">{{ displayLocalTimestamp(entry.released_at) }}</time></small>
+              </template>
+            </div>
+            <span v-if="entry.delta_qty || entry.shipped_qty || entry.on_hand || entry.remaining_qty || entry.lost_qty" class="number">
+              <template v-if="entry.kind === 'in_transit'">剩余在途 </template>
+              <template v-else-if="entry.kind === 'shipment'">实发 </template>
+              {{ quantity(entry.delta_qty || entry.shipped_qty || entry.on_hand || entry.remaining_qty || entry.lost_qty) }} {{ selected.base_unit }}
+            </span>
+          </li>
+        </ul>
+        <p v-else class="empty" role="status">此仓库没有对应的追溯记录。</p>
+        <footer class="table-footer actions trace-pagination" role="group" aria-label="追溯分页">
+          <span ref="tracePagePosition" role="status" tabindex="-1">
+            {{ tracing ? `正在读取第 ${traceCursors.length} 页` : `追溯第 ${traceCursors.length} 页` }}
+          </span>
+          <div class="actions">
+            <button type="button" :disabled="traceCursors.length === 1" :aria-disabled="tracing || undefined"
+              @click="changeTracePage(-1, $event)">上一页追溯记录</button>
+            <button type="button" :disabled="!tracing && !evidence?.next_cursor" :aria-disabled="tracing || undefined"
+              @click="changeTracePage(1, $event)">下一页追溯记录</button>
+          </div>
+        </footer>
+      </div>
+    </template>
+    <template v-else>
+      <div class="title-row">
       <div>
         <h1>库存余额</h1>
         <p v-if="result" class="subline">
@@ -370,10 +459,16 @@ onUnmounted(() => {
         </p>
         <p v-if="clearedRows && clearedRows === result?.items.length" class="subline">本页无实物，已清空的库存桶仍可追溯。</p>
       </div>
-      <button type="button" :disabled="loading" @click="refreshScope()">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>
-        <span>刷新库存</span>
-      </button>
+      <div class="actions">
+        <div v-if="!noWarehouses" class="segmented" role="group" aria-label="视图切换">
+          <button type="button" :aria-pressed="viewMode === 'rows'" @click="viewMode = 'rows'">列表</button>
+          <button type="button" :aria-pressed="viewMode === 'cards'" @click="viewMode = 'cards'">卡片</button>
+        </div>
+        <button type="button" :disabled="loading" @click="refreshScope()">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>
+          <span>刷新库存</span>
+        </button>
+      </div>
     </div>
 
     <p v-if="noWarehouses" class="notice" role="status">当前账号没有可查看的仓库。请联系企业管理员分配仓库后，点击「刷新库存」。</p>
@@ -422,47 +517,76 @@ onUnmounted(() => {
     <p v-if="lookupError" class="subline" role="status">{{ lookupError }}</p>
     <TransitTransfers v-if="access?.capabilities.includes('transfer.read') && !noWarehouses" :read="read" :warehouses="names" />
 
-    <div v-if="!noWarehouses" class="grid-frame">
-      <div class="table-scroll" role="region" tabindex="0" aria-label="库存余额表，可横向滚动">
-        <table>
-          <thead><tr>
-            <th scope="col">商品</th><th scope="col">仓库</th><th scope="col">批次／序列号</th><th scope="col">状态</th>
-            <th scope="col" class="number">在库</th><th scope="col" class="number">预留</th><th scope="col" class="number">可配</th>
-            <th scope="col">到期日</th><th v-if="access?.field_access?.cost" scope="col" class="number">货值</th>
-            <th scope="col" class="number"><span class="visually-hidden">操作</span></th>
-          </tr></thead>
-          <tbody>
-            <tr v-for="row in result?.items" :key="row.bucket_id" :class="{ 'selected-row': selected?.bucket_id === row.bucket_id }">
-              <th scope="row">
-                {{ row.sku_name }} <small>{{ row.base_unit }}</small>
-                <small v-if="row.sku_code" class="code inventory-sku">{{ row.sku_code }}</small>
-              </th>
-              <td>{{ names.get(row.warehouse_id) || '仓库' }}</td>
-              <td class="code">{{ row.internal_no || row.serial_no || '—' }}</td>
-              <td>
-                <div class="inventory-states">
-                  <span class="pill" :data-state="row.quality">{{ labels[row.quality] }}</span>
-                  <span v-if="row.frozen" class="pill" data-state="blocked">盘点冻结</span>
-                  <span v-if="row.recall_status === 'blocked'" class="pill" data-state="blocked">召回冻结</span>
-                  <span v-if="emptyBucket(row)" class="pill">已清空</span>
-                </div>
-              </td>
-              <td class="number">{{ quantity(row.on_hand) }}</td>
-              <td class="number">{{ quantity(row.reserved) }}</td>
-              <td class="number available">{{ quantity(row.available_qty) }}</td>
-              <td>{{ row.expires_on || '—' }}<small v-if="row.expires_on" class="date-status">{{ row.date_verified_at ? '已核验' : '待核验' }}</small></td>
-              <td v-if="access?.field_access?.cost" class="number">{{ yuan(row.value_minor) }}</td>
-              <td class="row-actions"><button v-if="row.lot_id || row.serial_id" type="button" class="text-button"
-                  aria-haspopup="dialog" @click="showTrace(row, $event)">追溯</button>
-                <button v-if="agentEnabled" type="button" class="text-button" @click="emit('ask', {
-                  context: { sku_ids: [row.sku_id], warehouse_ids: [row.warehouse_id],
-                    ...(row.lot_id ? { reference: { kind: 'lot', id: row.lot_id } } : {}) }, label: row.sku_name
-                }, $event.currentTarget as HTMLButtonElement)">提问</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+    <div v-if="!noWarehouses" class="cards-frame">
+      <div v-if="viewMode === 'cards' && result?.items.length" class="card-grid" role="region" aria-label="库存余额卡片列表">
+        <article v-for="row in result.items" :key="row.bucket_id" class="data-card">
+          <div class="card-head">
+            <div class="card-title-group">
+              <h2 class="card-title">{{ row.sku_name }} <small class="card-unit">{{ row.base_unit }}</small></h2>
+              <p v-if="row.sku_code" class="card-subtitle code">{{ row.sku_code }}</p>
+            </div>
+            <div class="card-head-trailing">
+              <div class="inventory-states">
+                <span class="pill" :data-state="row.quality">{{ labels[row.quality] }}</span>
+                <span v-if="row.frozen" class="pill" data-state="blocked">盘点冻结</span>
+                <span v-if="row.recall_status === 'blocked'" class="pill" data-state="blocked">召回冻结</span>
+                <span v-if="emptyBucket(row)" class="pill">已清空</span>
+              </div>
+              <button v-if="row.lot_id || row.serial_id" type="button" class="text-button" @click="showTrace(row, $event)">追溯明细</button>
+              <button v-if="agentEnabled" type="button" class="text-button" @click="emit('ask', {
+                context: { sku_ids: [row.sku_id], warehouse_ids: [row.warehouse_id],
+                  ...(row.lot_id ? { reference: { kind: 'lot', id: row.lot_id } } : {}) }, label: row.sku_name
+              }, $event.currentTarget as HTMLButtonElement)">提问</button>
+            </div>
+          </div>
+          <div class="card-meta">
+            <span>仓库：{{ names.get(row.warehouse_id) || '仓库' }}</span>
+            <span v-if="row.internal_no || row.serial_no">批次/序列：<strong class="code">{{ row.internal_no || row.serial_no }}</strong></span>
+            <span v-if="row.expires_on">到期：{{ row.expires_on }}（{{ row.date_verified_at ? '已核验' : '待核验' }}）</span>
+          </div>
+          <dl class="card-metrics">
+            <div class="card-metric"><dt>在库</dt><dd>{{ quantity(row.on_hand) }}</dd></div>
+            <div class="card-metric"><dt>预留</dt><dd>{{ quantity(row.reserved) }}</dd></div>
+            <div class="card-metric"><dt>可配</dt><dd class="available">{{ quantity(row.available_qty) }}</dd></div>
+            <div v-if="access?.field_access?.cost" class="card-metric"><dt>货值</dt><dd>{{ yuan(row.value_minor) }}</dd></div>
+          </dl>
+        </article>
       </div>
+      <ul v-else-if="viewMode === 'rows' && result?.items.length" class="compact-list" role="region" aria-label="库存余额列表">
+        <li v-for="row in result.items" :key="row.bucket_id" class="compact-row">
+          <div class="row-line">
+            <div class="row-primary">
+              <span class="row-title">{{ row.sku_name }} <small class="card-unit">{{ row.base_unit }}</small></span>
+              <span class="row-inline-meta">{{ names.get(row.warehouse_id) || '仓库' }}</span>
+              <span class="pill" :data-state="row.quality">{{ labels[row.quality] }}</span>
+              <span v-if="row.frozen" class="pill" data-state="blocked">盘点冻结</span>
+              <span v-if="row.recall_status === 'blocked'" class="pill" data-state="blocked">召回冻结</span>
+              <span v-if="emptyBucket(row)" class="pill">已清空</span>
+            </div>
+            <div class="row-trailing">
+              <span class="row-kpi available">可配 {{ quantity(row.available_qty) }}</span>
+              <span class="row-inline-meta">在库 {{ quantity(row.on_hand) }}</span>
+              <button v-if="row.sku_code || row.internal_no || row.serial_no || row.expires_on || Number(row.reserved) > 0 || access?.field_access?.cost"
+                type="button" class="text-button row-expand-toggle" :aria-expanded="expandedBuckets.has(row.bucket_id)"
+                @click="toggleBucket(row.bucket_id)">{{ expandedBuckets.has(row.bucket_id) ? '收起' : '展开' }}</button>
+              <button v-if="row.lot_id || row.serial_id" type="button" class="text-button" @click="showTrace(row, $event)">追溯明细</button>
+              <button v-if="agentEnabled" type="button" class="text-button" @click="emit('ask', {
+                context: { sku_ids: [row.sku_id], warehouse_ids: [row.warehouse_id],
+                  ...(row.lot_id ? { reference: { kind: 'lot', id: row.lot_id } } : {}) }, label: row.sku_name
+              }, $event.currentTarget as HTMLButtonElement)">提问</button>
+            </div>
+          </div>
+          <div v-if="expandedBuckets.has(row.bucket_id)" class="row-drawer">
+            <dl class="detail-grid">
+              <div v-if="row.sku_code"><dt>SKU 编码</dt><dd class="code">{{ row.sku_code }}</dd></div>
+              <div v-if="row.internal_no || row.serial_no"><dt>批次／序列号</dt><dd class="code">{{ row.internal_no || row.serial_no }}</dd></div>
+              <div><dt>已预留</dt><dd>{{ quantity(row.reserved) }}</dd></div>
+              <div v-if="row.expires_on"><dt>到期日</dt><dd>{{ row.expires_on }}（{{ row.date_verified_at ? '已核验' : '待核验' }}）</dd></div>
+              <div v-if="access?.field_access?.cost"><dt>货值</dt><dd>{{ yuan(row.value_minor) }}</dd></div>
+            </dl>
+          </div>
+        </li>
+      </ul>
       <div v-if="loading || error || !result?.items.length" class="empty" role="status">
         {{ loading ? '正在读取库存…' : error || '当前筛选范围没有库存记录。' }}
         <button v-if="error && !warehouseUnavailable" ref="retryRead" type="button" @click="refreshScope()">重新读取</button>
@@ -480,86 +604,7 @@ onUnmounted(() => {
         </div>
       </footer>
     </div>
-
-    <dialog v-if="selected" ref="traceDialog" class="trace-dialog" aria-labelledby="inventory-trace-heading" @cancel.prevent="dismissTrace">
-      <header class="trace-header">
-        <div>
-          <h2 id="inventory-trace-heading" ref="traceHeading" tabindex="-1">追溯明细</h2>
-          <p class="subline">{{ selected.sku_name }} · {{ names.get(selected.warehouse_id) || '仓库' }} · {{ selected.internal_no || selected.serial_no }}</p>
-        </div>
-        <button type="button" @click="dismissTrace">关闭追溯</button>
-      </header>
-      <div class="trace-body">
-        <p v-if="evidence?.lot?.supplier_lot_no || evidence?.lot?.produced_on || evidence?.lot?.expires_on" class="subline trace-labels">
-          <span v-if="evidence.lot.supplier_lot_no">供应商批号 {{ evidence.lot.supplier_lot_no }}</span>
-          <span v-if="evidence.lot.produced_on">生产日 {{ evidence.lot.produced_on }}</span>
-          <span v-if="evidence.lot.expires_on">到期日 {{ evidence.lot.expires_on }}</span>
-          <span v-if="evidence.lot.produced_on || evidence.lot.expires_on">{{ evidence.lot.date_verified_at ? '日期已核验' : '日期待核验' }}</span>
-        </p>
-        <p v-if="tracing" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取追溯明细…</p>
-        <div v-else-if="traceError" role="alert" class="notice notice-danger">
-          <p>{{ traceError }}</p>
-          <button type="button" @click="openTrace(selected, traceCursors.at(-1))">重读本页追溯</button>
-        </div>
-        <ul v-else-if="evidence?.items.length" class="trace-list">
-          <li v-for="entry in evidence.items" :key="`${entry.kind}:${entry.id}`">
-            <strong>{{ traceLabel(entry) }}</strong>
-            <div class="trace-source">
-              <a v-if="orderSourceLink(entry)" :href="orderSourceLink(entry)"
-                @click.left.exact.prevent="emit('openSource', orderSourceLink(entry))"
-                :aria-label="`打开${traceLabel(entry)} ${entry.doc_no}`">{{ entry.doc_no }}</a>
-              <span v-else>{{ entry.doc_no || entry.order_no || entry.case_no || entry.customer_name || names.get(entry.warehouse_id) || '—' }}</span>
-              <small v-if="entry.kind === 'movement' && entry.posted_at">
-                {{ names.get(entry.warehouse_id) || '仓库' }} · <time :datetime="entry.posted_at">{{ displayLocalTimestamp(entry.posted_at) }}</time>
-              </small>
-              <small v-if="entry.doc_kind === 'quality_change' && labels[entry.quality]">
-                {{ entry.delta_qty?.startsWith('-') ? '转出' : '转入' }} · {{ labels[entry.quality] }}
-              </small>
-              <small v-if="entry.dispatch_doc_no && entry.dispatch_doc_no !== entry.doc_no">原调拨单 <span class="code">{{ entry.dispatch_doc_no }}</span></small>
-              <small v-if="entry.source_warehouse_id || entry.destination_warehouse_id">
-                <span v-if="entry.source_warehouse_id">发出仓 {{ names.get(entry.source_warehouse_id) || '仓库' }}</span>
-                <span v-if="entry.destination_warehouse_id">{{ entry.source_warehouse_id ? ' · ' : '' }}签收仓 {{ names.get(entry.destination_warehouse_id) || '仓库' }}</span>
-              </small>
-              <small v-if="entry.kind === 'in_transit'">
-                已发 {{ quantity(entry.dispatched_qty) }} {{ selected.base_unit }} · 已签收 {{ quantity(entry.received_qty) }} {{ selected.base_unit }}
-                <template v-if="Number(entry.sent_back_qty) > 0"> · 已退回 {{ quantity(entry.sent_back_qty) }} {{ selected.base_unit }}</template>
-                <template v-if="Number(entry.lost_qty) > 0"> · 已报损 {{ quantity(entry.lost_qty) }} {{ selected.base_unit }}</template>
-              </small>
-              <small v-if="entry.kind === 'transit_loss' && entry.cost_minor !== undefined">途损货值 {{ yuan(entry.cost_minor) }}</small>
-              <template v-if="entry.kind === 'shipment'">
-                <small>原销售单 <span class="code">{{ entry.sales_order_no || '—' }}</span> · 客户 {{ entry.customer_name }}</small>
-                <small>同次出库库存减少 {{ quantity(entry.shipped_qty) }} {{ selected.base_unit }} · 累计已退 {{ quantity(entry.returned_qty) }} {{ selected.base_unit }}</small>
-              </template>
-              <template v-if="entry.doc_kind === 'sales_return'">
-                <small v-if="entry.original_shipment_no">原发货单 <span class="code">{{ entry.original_shipment_no }}</span></small>
-                <small v-if="labels[entry.quality]">入库质态 {{ labels[entry.quality] }}</small>
-              </template>
-              <small v-if="entry.kind === 'reservation'">{{ names.get(entry.warehouse_id) || '仓库' }} · {{ reservationLabels[entry.state] || '预留待确认' }}</small>
-              <template v-if="entry.kind === 'recall'">
-                <small>{{ recallLabel(entry) }}</small>
-                <small v-if="entry.activated_at">生效 <time :datetime="entry.activated_at">{{ displayLocalTimestamp(entry.activated_at) }}</time></small>
-                <small v-if="entry.released_at">解禁 <time :datetime="entry.released_at">{{ displayLocalTimestamp(entry.released_at) }}</time></small>
-              </template>
-            </div>
-            <span v-if="entry.delta_qty || entry.shipped_qty || entry.on_hand || entry.remaining_qty || entry.lost_qty" class="number">
-              <template v-if="entry.kind === 'in_transit'">剩余在途 </template>
-              <template v-else-if="entry.kind === 'shipment'">实发 </template>
-              {{ quantity(entry.delta_qty || entry.shipped_qty || entry.on_hand || entry.remaining_qty || entry.lost_qty) }} {{ selected.base_unit }}
-            </span>
-          </li>
-        </ul>
-        <p v-else role="status">此仓库没有对应的追溯记录。</p>
-      </div>
-      <footer class="actions trace-pagination" role="group" aria-label="追溯分页">
-        <span ref="tracePagePosition" role="status" tabindex="-1">
-          {{ tracing ? `正在读取第 ${traceCursors.length} 页` : `追溯第 ${traceCursors.length} 页` }}
-        </span>
-        <button type="button" :disabled="traceCursors.length === 1" :aria-disabled="tracing || undefined"
-          @click="changeTracePage(-1, $event)">上一页追溯记录</button>
-        <button type="button" :disabled="!tracing && !evidence?.next_cursor" :aria-disabled="tracing || undefined"
-          @click="changeTracePage(1, $event)">下一页追溯记录</button>
-      </footer>
-    </dialog>
+    </template>
   </section>
 </template>
 
@@ -576,58 +621,30 @@ onUnmounted(() => {
 .inventory-sku { display: block; line-height: 1.5; }
 .table-footer [role="group"] { margin-inline-start: auto; }
 .table-footer button[aria-disabled="true"] { opacity: 0.65; cursor: wait; }
-.trace-dialog {
-  inline-size: min(60rem, calc(100% - 32px));
-  max-inline-size: none;
-  max-block-size: min(84dvh, 48rem);
-  padding: 0;
-  border: 1px solid var(--rule);
-  border-radius: 12px;
-  background: var(--surface);
-  color: var(--ink);
-  box-shadow: var(--shadow-panel);
-  overflow: hidden;
-}
-.trace-dialog[open] { display: flex; flex-direction: column; }
-.trace-dialog::backdrop { background: rgba(21, 33, 32, 0.28); }
-.trace-header, .trace-pagination {
-  padding: 12px clamp(12px, 2vw, 24px);
-  background: var(--surface-subtle);
-}
-.trace-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  border-block-end: 1px solid var(--rule);
-  overflow-wrap: anywhere;
-}
-.trace-header h2 { margin: 0; inline-size: fit-content; }
-.trace-header button { flex: none; }
-.trace-body {
-  min-block-size: 0;
-  padding: 14px clamp(12px, 2vw, 24px);
-  overflow: auto;
-  overscroll-behavior: contain;
-}
-.trace-body > :first-child { margin-block-start: 0; }
-.trace-body > :last-child { margin-block-end: 0; }
-.trace-list { margin: 12px 0; padding: 0; list-style: none; }
+.cards-frame .table-footer { margin-top: 16px; border: 1px solid var(--rule); border-radius: var(--radius-control); }
+.card-unit { font-size: 12px; font-weight: 400; color: var(--quiet); margin-inline-start: 4px; }
+.trace-lot-summary { margin-bottom: 16px; }
+.trace-frame { padding: 0; }
+.trace-list { margin: 0; padding: 0 18px; list-style: none; }
 .trace-list li {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 3fr) minmax(5rem, 1fr);
+  grid-template-columns: minmax(90px, 1fr) minmax(0, 3fr) minmax(5.5rem, auto);
   align-items: center;
-  gap: 12px;
-  padding: 10px 0;
+  gap: 14px;
+  padding: 14px 0;
   border-block-end: 1px solid var(--rule);
   overflow-wrap: anywhere;
 }
 .trace-list li:last-child { border-block-end: 0; }
 .trace-source { min-width: 0; overflow-wrap: anywhere; }
-.trace-source small { display: block; color: var(--quiet); }
-.inventory-states, .trace-labels { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.trace-source small { display: block; color: var(--quiet); margin-top: 2px; }
+.inventory-states { display: flex; flex-wrap: wrap; gap: 4px 6px; justify-content: flex-end; }
 .date-status { display: block; color: var(--quiet); }
-.trace-labels span + span { border-inline-start: 1px solid var(--rule); padding-inline-start: 8px; }
-.trace-pagination { flex-wrap: wrap; justify-content: flex-end; border-block-start: 1px solid var(--rule); }
+.trace-pagination { justify-content: space-between; }
 .trace-pagination button[aria-disabled="true"] { opacity: 0.65; cursor: wait; }
+@media (max-width: 640px) {
+  .trace-list li { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .trace-list li .number { text-align: left; font-weight: 600; color: var(--accent); }
+  .inventory-states { justify-content: flex-start; }
+}
 </style>

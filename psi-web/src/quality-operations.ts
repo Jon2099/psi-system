@@ -42,15 +42,22 @@ function inspectionBody({ values, row }: FormContext): object {
   if (qualified === undefined || quarantine === undefined || qualified + quarantine <= 0n) {
     throw new Error('请核对合格与隔离数量，合计须大于零。')
   }
+  const timestamp = values.inspected_at ? new Date(values.inspected_at) : undefined
+  if (timestamp && (!Number.isFinite(timestamp.getTime()) || timestamp.getTime() > Date.now())) {
+    throw new Error('质检时间不能晚于当前时间，请核对质检时间。')
+  }
   return { source_stock_line_id: values.source_stock_line_id || row?.source_stock_line_id,
-    inspected_at: values.inspected_at ? new Date(values.inspected_at).toISOString() : new Date().toISOString(),
+    inspected_at: timestamp?.toISOString(),
     result: values.result.trim(), qualified_qty: unscaled(qualified), quarantined_qty: unscaled(quarantine),
     measured_temp: values.measured_temp || undefined, temperature_unit: values.temperature_unit || undefined,
     evidence_ref: values.evidence_ref || undefined }
 }
+const usesExpiry = (line: Record<string, unknown>) => line.expiry_required ?? !!line.date_rule_version
+const canVerifyDates = (line: Record<string, unknown>) => usesExpiry(line) && !!line.lot_id
+  && !!line.lot_version && !!line.date_rule_version && !line.date_locked_at
 const receiptLot: Field = {
   key: 'lot_id', label: '待核验批次', type: 'select',
-  choices: ({ row }) => rows(row?.lines).filter(line => line.lot_id && line.lot_version && line.date_rule_version && !line.date_locked_at)
+  choices: ({ row }) => rows(row?.lines).filter(canVerifyDates)
     .map(data => ({ value: text(data.lot_id), label: `${text(data.sku_description)} · ${text(data.internal_no)}`, data })),
 }
 const recallLot: Field = {
@@ -141,9 +148,9 @@ export const qualityResources: Resource[] = [
     title: '收货效期核验', label: 'doc_no', path: 'receipts', capability: 'lot.verify_dates', columns: [documentNo,statusColumn], listQuery: { status: 'posted' },
     lines: [{ key: 'lines', title: '收货批次', columns: [{ key: 'sku_description', label: '商品' }, { key: 'internal_no', label: '批次' },
       { key: 'label_produced_on', label: '原标签生产日' }, { key: 'label_expires_on', label: '原标签到期日' },
-      { key: 'verified_at', label: '核验状态', format: value => value ? '已核验' : '待核验' }] }],
+      { key: 'verified_at', label: '核验状态', format: (value, line) => !usesExpiry(line) ? '不适用' : value ? '已核验' : '待核验' }] }],
     operations: [{
-      title: '核验批次日期', capability: 'lot.verify_dates', visible: row => rows(row.lines).some(item => item.lot_version && item.date_rule_version && !item.date_locked_at),
+      title: '核验批次日期', capability: 'lot.verify_dates', visible: row => rows(row.lines).some(canVerifyDates),
       fields: [receiptLot, field('produced_on','生产日期','date'), field('expires_on','到期日期','date'), optional('best_before_on','最佳食用日期','date'),
         { key: 'date_source', label: '日期来源', type: 'select', choices: enumChoices({ supplier_label: '供应商标签', manual: '人工核验', gs1_ai17: '条码到期日', gs1_ai15_derived: '条码最佳食用日换算' }) }, evidence],
       request: context => {

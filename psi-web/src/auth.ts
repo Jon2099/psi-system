@@ -24,6 +24,7 @@ interface Authorization {
   createdAt: number
   returnPath: string
   logoutGeneration?: string
+  resume?: Identity & { grantId: string }
 }
 
 const client: oauth.Client = { client_id: oidcClientId, id_token_signed_response_alg: 'RS256' }
@@ -136,6 +137,20 @@ export async function signIn(domain: Domain, silent = false, signal?: AbortSigna
   else location.assign(url)
 }
 
+export async function resumeByNavigation(
+  domain: Domain, grantId: string, saved: Identity & { generation: string }, signal: AbortSignal,
+): Promise<void> {
+  const flow = transaction(domain)
+  if (!uuid.test(grantId) || saved.generation !== flow.logoutGeneration) throw new AuthorizationResumeRejected()
+  flow.resume = { grantId, subject: saved.subject, sessionId: saved.sessionId }
+  const url = await authorizationUrl(flow, true)
+  url.searchParams.set('resume_grant_id', grantId)
+  signal.throwIfAborted()
+  checkLoginGeneration(flow)
+  sessionStorage.setItem(transactionKey, JSON.stringify(flow))
+  location.replace(url.href)
+}
+
 async function exchange(flow: Authorization, url: URL): Promise<Credential> {
   if (flow.domain === 'agent') throw new Error('Agent 授权需要 DPoP')
   checkLoginGeneration(flow)
@@ -205,12 +220,23 @@ export async function handleCallback(): Promise<{ domain: Domain, credential: Cr
   if (!raw) throw new Error('缺少对应的登录请求')
   const flow: Authorization = JSON.parse(raw)
   if (flow.domain === 'agent') throw new Error('Agent 授权须从企业工作台打开')
+  const domain = flow.domain
   const destination = new URL(flow.returnPath, location.origin)
   if (destination.origin === location.origin && isWorkbenchPath(destination.pathname)) {
     history.replaceState(null, '', destination)
   }
-  const credential = await exchange(flow, url)
-  return { domain: flow.domain, credential }
+  const credential = await exchange(flow, url).catch((error: unknown) => {
+    if (flow.resume && error instanceof oauth.AuthorizationResponseError
+      && ['access_denied', 'consent_required', 'login_required'].includes(error.error)) {
+      grants.forget(domain, flow.resume.grantId)
+    }
+    throw error
+  })
+  if (flow.resume && (credential.subject !== flow.resume.subject || credential.sessionId !== flow.resume.sessionId)) {
+    grants.forget(domain, flow.resume.grantId)
+    throw new AuthorizationResumeRejected()
+  }
+  return { domain, credential }
 }
 
 export function rememberSession(domain: Domain): void {

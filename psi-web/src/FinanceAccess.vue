@@ -165,6 +165,7 @@ const capabilityLabels: Record<string, string> = {
   'allocation.read': '查看核销记录',
 }
 const capabilities = computed(() => [...new Set(data.value?.capabilities)])
+const labeledCapabilities = computed(() => capabilities.value.filter(cap => Object.hasOwn(capabilityLabels, cap)))
 const canReadInstructions = computed(() => capabilities.value.includes('instruction.read'))
 
 async function load(): Promise<void> {
@@ -222,6 +223,54 @@ watch(() => props.payoutOrder, (order) => {
       <PurchasePayment ref="paymentPage" :key="payoutOrder" :order-id="payoutOrder" :read="read" :read-order="readOrder" :write="write"
         @open-source="emit('openSource', $event)" />
     </template>
+    <template v-else-if="instruction">
+      <header class="subpage-bar">
+        <div class="subpage-leading">
+          <button type="button" class="subpage-back" @click="instruction = undefined; instructionRequestId = ''; copyStatus = ''">← 返回财务权限</button>
+          <div class="subpage-title">
+            <h1>资金指令 <span class="code">{{ instruction.instruction_id }}</span></h1>
+          </div>
+        </div>
+        <button v-if="agentEnabled" type="button" @click="emit('ask', {
+          context: { reference: { kind: 'instruction', id: instruction.instruction_id } },
+          label: (instructionKinds[instruction.kind] || '资金') + '指令 ' + instruction.instruction_id,
+        }, $event.currentTarget as HTMLButtonElement)">问这张单</button>
+      </header>
+      <div v-if="instructionRequestId" class="instruction-request-reference">
+        <span>报障编号 <code>{{ instructionRequestId }}</code></span>
+        <button type="button" class="quiet" @click="copyRequestId">复制报障编号</button>
+        <span v-if="copyStatus" role="status">{{ copyStatus }}</span>
+      </div>
+      <dl class="detail-grid">
+        <div><dt>已读取指令号</dt><dd class="code">{{ instruction.instruction_id }}</dd></div>
+        <div><dt>类型</dt><dd>{{ instructionKinds[instruction.kind] || instruction.kind }}</dd></div>
+        <div><dt>当前状态</dt><dd><span class="pill" :data-state="instructionTone">{{ instructionStates[instruction.status] || '状态待确认' }}</span></dd></div>
+        <div><dt>指令金额</dt><dd class="code">{{ instructionAmount(instruction.amount_minor, instruction.currency) }}</dd></div>
+        <div v-if="instruction.kind === 'refund' && instruction.original_payment_id">
+          <dt>原收款指令</dt><dd><button type="button" class="text-button" @click="openOriginal(instruction.original_payment_id)">
+            查看原收款 · <span class="code">{{ instruction.original_payment_id }}</span>
+          </button></dd>
+        </div>
+        <div v-if="instruction.status === 'failed' && instruction.failure_code">
+          <dt>失败原因</dt><dd>{{ failureLabels[instruction.failure_code] || '指令未能完成，请联系财务核实。' }}</dd>
+        </div>
+        <template v-if="instruction.merchant_id && instruction.channel">
+          <div><dt>渠道核实</dt><dd>{{ instruction.channel.coverage === 'complete'
+            ? instruction.channel.simulated ? '模拟回执，仅供联调' : '已读取渠道记录'
+            : channelLimits[instruction.channel.missing || ''] || '渠道结果待核实。' }}</dd></div>
+          <template v-if="instruction.kind === 'collection' || instruction.kind === 'refund'">
+            <template v-if="instruction.channel.coverage === 'complete' && instruction.channel.refund_balance">
+              <div><dt>累计已退</dt><dd class="code">{{ instructionAmount(instruction.channel.refund_balance.refunded_minor, instruction.channel.refund_balance.currency) }}</dd></div>
+              <div><dt>当前可退</dt><dd class="code">{{ instructionAmount(instruction.channel.refund_balance.refundable_minor, instruction.channel.refund_balance.currency) }}</dd></div>
+            </template>
+            <div v-else>
+              <dt>退款余额</dt><dd>{{ instruction.channel.coverage === 'complete' || instruction.channel.missing === 'restricted'
+                ? '当前权限下不可查看。' : '待读取渠道记录。' }}</dd>
+            </div>
+          </template>
+        </template>
+      </dl>
+    </template>
     <template v-else>
       <div class="title-row">
         <h1>财务权限</h1>
@@ -232,32 +281,17 @@ watch(() => props.payoutOrder, (order) => {
       </div>
       <p v-if="loading" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取财务岗位…</p>
       <p v-else-if="error" role="alert" class="notice notice-danger">{{ error }}</p>
-      <dl v-if="data" class="permissions">
-        <dt>当前岗位</dt>
-        <dd>{{ data.roles.map(role => roles[role] || role).join('、') || '无' }}</dd>
-        <dt>当前权限</dt>
-        <dd>
-          <template v-if="capabilities.length">
-            <div class="capability-list">
-              <span v-for="cap in capabilities.filter(cap => Object.hasOwn(capabilityLabels, cap))" :key="cap" class="capability-chip">{{ capabilityLabels[cap] }}</span>
-              <span v-if="capabilities.some(cap => !Object.hasOwn(capabilityLabels, cap))">其他权限请查看技术详情。</span>
-            </div>
-            <details class="subline">
-              <summary>权限技术详情</summary>
-              <ul><li v-for="cap in capabilities" :key="cap" class="code">{{ cap }}</li></ul>
-            </details>
-          </template>
-          <span v-else>无</span>
-        </dd>
+      <dl v-if="data" class="detail-grid">
+        <div><dt>当前岗位</dt><dd>{{ data.roles.map(role => roles[role] || role).join('、') || '无' }}</dd></div>
+        <div><dt>当前权限</dt><dd>
+          <div v-if="labeledCapabilities.length" class="capability-list">
+            <span v-for="cap in labeledCapabilities" :key="cap" class="capability-chip">{{ capabilityLabels[cap] }}</span>
+          </div>
+          <span v-else>{{ capabilities.length ? '已授权' : '无' }}</span>
+        </dd></div>
       </dl>
       <section v-if="agentEnabled || instructionId || canReadInstructions" class="operation-panel">
-        <div class="title-row">
-          <h2>资金指令</h2>
-          <button v-if="agentEnabled && instruction" type="button" @click="emit('ask', {
-            context: { reference: { kind: 'instruction', id: instruction.instruction_id } },
-            label: (instructionKinds[instruction.kind] || '资金') + '指令 ' + instruction.instruction_id,
-          }, $event.currentTarget as HTMLButtonElement)">问这张单</button>
-        </div>
+        <h2>资金指令</h2>
         <form class="filters" @submit.prevent="loadInstruction">
           <label>指令 ID <input v-model="instructionId" class="code" size="38" placeholder="输入 36 位资金指令 UUID" autocomplete="off"
             :disabled="!canReadInstructions" :aria-describedby="!canReadInstructions ? 'finance-instruction-access' : undefined" required></label>
@@ -270,35 +304,6 @@ watch(() => props.payoutOrder, (order) => {
           <button type="button" class="quiet" @click="copyRequestId">复制报障编号</button>
           <span v-if="copyStatus" role="status">{{ copyStatus }}</span>
         </div>
-        <dl v-if="instruction" class="permissions">
-          <dt>已读取指令号</dt><dd class="code">{{ instruction.instruction_id }}</dd>
-          <dt>类型</dt><dd>{{ instructionKinds[instruction.kind] || instruction.kind }}</dd>
-          <dt>当前状态</dt><dd><span class="pill" :data-state="instructionTone">{{ instructionStates[instruction.status] || '状态待确认' }}</span></dd>
-          <dt>指令金额</dt><dd class="code">{{ instructionAmount(instruction.amount_minor, instruction.currency) }}</dd>
-          <template v-if="instruction.kind === 'refund' && instruction.original_payment_id">
-            <dt>原收款指令</dt><dd><button type="button" class="text-button" @click="openOriginal(instruction.original_payment_id)">
-              查看原收款 · <span class="code">{{ instruction.original_payment_id }}</span>
-            </button></dd>
-          </template>
-          <template v-if="instruction.status === 'failed' && instruction.failure_code">
-            <dt>失败原因</dt><dd>{{ failureLabels[instruction.failure_code] || '指令未能完成，请联系财务核实。' }}</dd>
-          </template>
-          <template v-if="instruction.merchant_id && instruction.channel">
-            <dt>渠道核实</dt><dd>{{ instruction.channel.coverage === 'complete'
-              ? instruction.channel.simulated ? '模拟回执，仅供联调' : '已读取渠道记录'
-              : channelLimits[instruction.channel.missing || ''] || '渠道结果待核实。' }}</dd>
-            <template v-if="instruction.kind === 'collection' || instruction.kind === 'refund'">
-              <template v-if="instruction.channel.coverage === 'complete' && instruction.channel.refund_balance">
-                <dt>累计已退</dt><dd class="code">{{ instructionAmount(instruction.channel.refund_balance.refunded_minor, instruction.channel.refund_balance.currency) }}</dd>
-                <dt>当前可退</dt><dd class="code">{{ instructionAmount(instruction.channel.refund_balance.refundable_minor, instruction.channel.refund_balance.currency) }}</dd>
-              </template>
-              <template v-else>
-                <dt>退款余额</dt><dd>{{ instruction.channel.coverage === 'complete' || instruction.channel.missing === 'restricted'
-                  ? '当前权限下不可查看。' : '待读取渠道记录。' }}</dd>
-              </template>
-            </template>
-          </template>
-        </dl>
       </section>
       <FinanceRequestAudit v-if="data?.roles.includes('admin')" :read="read" />
     </template>

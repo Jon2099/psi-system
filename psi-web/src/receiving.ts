@@ -94,9 +94,12 @@ export interface ReceiptLine {
   purchase_line_id: string
   purchase_order_id?: string
   purchase_order_no?: string
+  original_doc_id?: string
+  original_doc_no?: string
   sku_description: string
   warehouse_id: string
   base_qty: string
+  remaining_return_qty?: string
   base_unit?: string
   unit_qty: string
   unit_code: string

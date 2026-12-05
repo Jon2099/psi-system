@@ -1,3 +1,9 @@
+mod maintenance;
+
+pub use maintenance::{
+    Edit, Entity, Revision, SkuEdit, UnitChange, Warehouse, edit, set_enabled, unit,
+};
+
 use crate::command::{Command, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -116,24 +122,19 @@ fn is_one(raw: &str) -> bool {
 pub enum New {
     Sku(Sku),
     Partner(Partner),
+    Warehouse(Warehouse),
 }
 impl New {
     async fn insert(&self, db: &mut PgConnection, org: Uuid, id: Uuid) -> Result<Value> {
         match self {
             Self::Partner(p) => {
-                if !nonblank(&p.code)
-                    || !nonblank(&p.name)
-                    || p.min_delivery_days < 0
-                    || !(p.is_supplier || p.is_producer || p.is_customer)
-                {
-                    return Err(Error::Invalid);
-                }
+                p.validate()?;
                 let n=sqlx::query("INSERT INTO partner(org_id,id,code,name,is_customer,is_supplier,is_producer,min_delivery_days,contact_ref)
                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(org_id,code) DO NOTHING")
                     .bind(org).bind(id).bind(&p.code).bind(&p.name).bind(p.is_customer).bind(p.is_supplier).bind(p.is_producer)
                     .bind(p.min_delivery_days).bind(&p.contact_ref).execute(db).await?;
                 if n.rows_affected() != 1 {
-                    return Err(Error::State);
+                    return Err(Error::CatalogCodeDuplicate);
                 }
                 Ok(json!({"id":id,"code":p.code,"name":p.name,"enabled":true}))
             }
@@ -146,7 +147,7 @@ impl New {
                     .bind(s.expiry_required).bind(s.inspection_required).bind(&s.shelf_life_rule).bind(s.min_receipt_days).bind(s.min_ship_days)
                     .bind(s.warning_days).bind(&s.storage_requirements).execute(&mut *db).await?;
                 if n.rows_affected() != 1 {
-                    return Err(Error::State);
+                    return Err(Error::CatalogCodeDuplicate);
                 }
                 sqlx::query("INSERT INTO sku_unit(org_id,sku_id,unit_code,measure_mode,base_per_unit) VALUES($1,$2,$3,'fixed',1)")
                     .bind(org).bind(id).bind(&s.base_unit).execute(&mut *db).await?;
@@ -158,6 +159,7 @@ impl New {
                     json!({"id":id,"code":s.code,"name":s.name,"enabled":true,"tracking_mode":s.tracking_mode,"expiry_required":s.expiry_required,"rule_version":1}),
                 )
             }
+            Self::Warehouse(warehouse) => warehouse.insert(db, org, id).await,
         }
     }
 }
@@ -165,6 +167,7 @@ pub async fn create(pool: &PgPool, cmd: Command<'_>, input: New) -> Result<Value
     let action = match &input {
         New::Sku(_) => "sku.create",
         New::Partner(_) => "partner.create",
+        New::Warehouse(_) => "warehouse.create",
     };
     let mut tx = pool.begin().await?;
     let member = cmd.require_capability(&mut tx, "catalog.manage").await?;
@@ -189,8 +192,8 @@ pub struct Tracking {
 pub async fn tracking(pool: &PgPool, cmd: Command<'_>, id: Uuid, input: Tracking) -> Result<Value> {
     let mut tx = pool.begin().await?;
     let member = cmd.require_capability(&mut tx, "catalog.manage").await?;
-    let (version,scale,old_mode,old_expiry):(i32,i16,String,bool)=sqlx::query_as(
-        "SELECT rule_version,qty_scale,tracking_mode,expiry_required FROM sku WHERE org_id=$1 AND id=$2 FOR UPDATE")
+    let (version,scale,old_mode,old_expiry,enabled):(i32,i16,String,bool,bool)=sqlx::query_as(
+        "SELECT rule_version,qty_scale,tracking_mode,expiry_required,enabled FROM sku WHERE org_id=$1 AND id=$2 FOR UPDATE")
         .bind(cmd.org).bind(id).fetch_optional(&mut *tx).await?.ok_or(Error::Hidden)?;
     let hash = Sha256::digest(serde_json::to_vec(&(id, &input)).expect("tracking serialization"));
     if let Some(reply) = cmd
@@ -203,21 +206,18 @@ pub async fn tracking(pool: &PgPool, cmd: Command<'_>, id: Uuid, input: Tracking
     if input.expected_version != version {
         return Err(Error::Version);
     }
+    if !enabled {
+        return Err(Error::State);
+    }
     if !valid_policy(&input.tracking_mode, input.expiry_required, scale) {
         return Err(Error::Invalid);
     }
-    let used:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM purchase_order_line WHERE org_id=$1 AND sku_id=$2)
-        OR EXISTS(SELECT FROM sales_order_line WHERE org_id=$1 AND sku_id=$2)
-        OR EXISTS(SELECT FROM lot WHERE org_id=$1 AND sku_id=$2)
-        OR EXISTS(SELECT FROM count_scope WHERE org_id=$1 AND sku_id=$2)
-        OR EXISTS(SELECT FROM opening_import_row WHERE org_id=$1 AND payload->>'sku_id'=$2::uuid::text)")
-        .bind(cmd.org).bind(id).fetch_one(&mut *tx).await?;
-    if used {
+    if sku_used(&mut tx, cmd.org, id).await? {
         return Err(Error::State);
     }
     let mut new_version = version;
     if old_mode != input.tracking_mode || old_expiry != input.expiry_required {
-        new_version=sqlx::query_scalar("UPDATE sku SET tracking_mode=$3,expiry_required=$4,rule_version=rule_version+1,
+        new_version=sqlx::query_scalar("UPDATE sku SET tracking_mode=$3,expiry_required=$4,rule_version=rule_version+1,catalog_version=catalog_version+1,
             shelf_life_rule=CASE WHEN $4 THEN shelf_life_rule ELSE '{}'::jsonb END,
             min_receipt_days=CASE WHEN $4 THEN min_receipt_days ELSE 0 END,min_ship_days=CASE WHEN $4 THEN min_ship_days ELSE 0 END,
             warning_days=CASE WHEN $4 THEN warning_days ELSE 0 END WHERE org_id=$1 AND id=$2 RETURNING rule_version")
@@ -228,4 +228,26 @@ pub async fn tracking(pool: &PgPool, cmd: Command<'_>, id: Uuid, input: Tracking
         .await?;
     tx.commit().await?;
     Ok(reply)
+}
+
+impl Partner {
+    fn validate(&self) -> Result<()> {
+        if !nonblank(&self.code)
+            || !nonblank(&self.name)
+            || self.min_delivery_days < 0
+            || !(self.is_supplier || self.is_producer || self.is_customer)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}
+
+async fn sku_used(db: &mut PgConnection, org: Uuid, id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT FROM purchase_order_line WHERE org_id=$1 AND sku_id=$2)
+        OR EXISTS(SELECT FROM sales_order_line WHERE org_id=$1 AND sku_id=$2)
+        OR EXISTS(SELECT FROM lot WHERE org_id=$1 AND sku_id=$2)
+        OR EXISTS(SELECT FROM count_scope WHERE org_id=$1 AND sku_id=$2)
+        OR EXISTS(SELECT FROM opening_import_row WHERE org_id=$1 AND payload->>'sku_id'=$2::uuid::text)")
+        .bind(org).bind(id).fetch_one(db).await?)
 }

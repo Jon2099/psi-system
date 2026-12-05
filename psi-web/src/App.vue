@@ -11,7 +11,9 @@ import { businessReceiptStorage, claimBusinessReceipt, clearBusinessReceipts } f
 import { businessRenewalLead } from './business-refresh'
 import { AuthorizationResumeRejected, AuthorizationWindowError, authorizeAdditional, authorizeAgent, beginLogout, forgetAuthorization, forgetPageSession, forgetRememberedAuthorizations, handleCallback, handleLogoutCallback, hasPendingLogout, logoutGeneration, logoutGenerationKey, recordLogout, rememberedAuthorizations, rememberedDomain, rememberAuthorization, rememberSession, resumeBusiness, signIn, signOut } from './auth'
 import { uuid } from './authorization-memory'
-import { agentPath, agentPreferencesPath, serviceNames, servicePaths } from './config'
+import { agentPath, agentPreferencesPath, issuers, serviceNames, servicePaths } from './config'
+import { resumeByNavigation } from './auth'
+import { catalogResources } from './catalog-operations'
 import { acceptLocation, clearScopedFilters, isWorkbenchPath, locationChanged, navigate, restoreAcceptedLocation } from './navigation'
 import AgentView from './AgentView.vue'
 import AccountPassword from './AccountPassword.vue'
@@ -54,7 +56,7 @@ const domain = ref<Domain>(isAccountAdminPath(location.pathname) ? 'account'
     : (location.pathname.startsWith('/finance') || location.pathname === financeMemberPath) ? 'finance' : availableDomains[0] ?? 'psi')
 const locationIsAccountDirectory = computed(() => inAccess.value && !accessLanding.value && domain.value === 'account' && !organizationAdminPage.value)
 const visibleLoginDomains = computed<Domain[]>(() => {
-  if (accessLanding.value) return authorizationDomains
+  if (accessLanding.value) return availableDomains
   if (inAccess.value) return servicePaths[domain.value] ? [domain.value] : []
   return availableDomains
 })
@@ -86,13 +88,14 @@ const agentWorkspace = shallowRef<Workspace>()
 const agentNotice = ref('')
 const agentPending = ref(false)
 let agentScope = new AbortController()
-type PsiModule = 'inventory' | 'purchase' | 'sales' | 'members' | 'warehouse' | 'quality' | 'finance-operations'
-const psiPaths: Record<PsiModule, string> = { inventory: '/warehouse/inventory', purchase: '/purchasing/receipts', sales: '/sales', members: inventoryMemberPath, warehouse: '/warehouse', quality: '/quality', 'finance-operations': '/finance/operations' }
+type PsiModule = 'inventory' | 'purchase' | 'sales' | 'members' | 'warehouse' | 'quality' | 'catalog' | 'finance-operations'
+const psiPaths: Record<PsiModule, string> = { inventory: '/warehouse/inventory', purchase: '/purchasing/receipts', sales: '/sales', members: inventoryMemberPath, warehouse: '/warehouse', quality: '/quality', catalog: '/catalog', 'finance-operations': '/finance/operations' }
 function currentPsiModule(): PsiModule {
   if (location.pathname === psiPaths.purchase) return 'purchase'
   if (location.pathname === psiPaths.sales) return 'sales'
   if (location.pathname === psiPaths.warehouse) return 'warehouse'
   if (location.pathname === psiPaths.quality) return 'quality'
+  if (location.pathname === psiPaths.catalog) return 'catalog'
   if (location.pathname === psiPaths['finance-operations']) return 'finance-operations'
   if ([psiPaths.members, financeMemberPath].includes(location.pathname)) return 'members'
   return 'inventory'
@@ -160,6 +163,12 @@ const purchaseAccess = computed(() => !!psiAccess.value?.capabilities.includes('
 const salesAccess = computed(() => !!psiAccess.value?.capabilities.includes('sales.read'))
 const warehouseAccess = computed(() => warehouseResources.some(section => psiAccess.value?.capabilities.includes(section.capability)))
 const qualityAccess = computed(() => !!psiAccess.value?.capabilities.includes('inspection.read'))
+const catalogAccess = computed(() => !!psiAccess.value?.capabilities.includes('catalog.manage'))
+const operationsModule = computed(() => {
+  if (psiModule.value === 'warehouse' && warehouseAccess.value) return { title: '仓储作业', resources: warehouseResources }
+  if (psiModule.value === 'quality' && qualityAccess.value) return { title: '质量管理', resources: qualityResources }
+  if (psiModule.value === 'catalog' && catalogAccess.value) return { title: '商品、往来单位与仓库档案', resources: catalogResources }
+})
 const memberAccess = computed(() => !!psiAccess.value?.capabilities.some(item => item === 'member.read' || item === 'member.manage'))
 const accountPermissions = shallowRef<{ sub: string, capabilities: string[] }>()
 const accountAccessPending = ref(false)
@@ -312,6 +321,16 @@ function chooseDomain(value: Domain, module: PsiModule = 'inventory', order = ''
 
 function openAccountAdmin(path: string) {
   if (location.pathname !== path) chooseDomain('account', 'members', '', new URL(path, location.origin))
+}
+
+function enterAdminAccess(): void {
+  if (pending.value) return
+  if (servicePaths.account) {
+    openAccountAdmin(accountAdminPath)
+    void login('account')
+    return
+  }
+  chooseDomain(availableDomains[0] ?? 'psi')
 }
 
 function openEnterpriseAdmin() {
@@ -818,7 +837,17 @@ onMounted(async () => {
     else if (!callback) {
       const grants = rememberedAuthorizations()
       const remembered = grants ? null : rememberedDomain()
-      if (grants) await restoreAuthorizations(grants, active)
+      if (grants) {
+        if (location.origin !== issuers.account) {
+          const fallback = location.pathname === '/' || accessLanding.value || agentPage.value
+          const source = grants.business[domain.value] ? domain.value
+            : fallback ? authorizationDomains.find(item => grants.business[item]) : undefined
+          const grant = source && grants.business[source]
+          if (source && grant) await resumeByNavigation(source, grant, grants, active)
+        } else {
+          await restoreAuthorizations(grants, active)
+        }
+      }
       else if (remembered) {
         const requested = location.pathname === '/' || accessLanding.value || agentPage.value ? remembered : domain.value
         const source = servicePaths[requested] ? requested : availableDomains[0]
@@ -829,7 +858,10 @@ onMounted(async () => {
   catch {
     if (!active.aborted) {
       forgetPageSession()
-      if (callback && isAccountAdminPath(location.pathname)) domain.value = 'account'
+      if (callback && isAccountAdminPath(location.pathname)) {
+        domain.value = 'account'
+        organizationAdminPage.value = location.pathname === organizationAdminPath
+      }
       if (hasPendingLogout()) logoutState.value = 'retry'
       else notice.value = '登录或退出确认未完成，请重新登录。'
     }
@@ -977,6 +1009,11 @@ const writeOrganizations = scopedWriter('account', 'psi')
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9.5 12 4l9 5.5V20a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9.5Z" /><path d="M7 21v-8h10v8M7 17h10" /></svg>
           <span>仓储作业</span>
         </button>
+        <button v-if="catalogAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && psiModule === 'catalog' ? 'page' : undefined"
+          @click="chooseDomain('psi', 'catalog')">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20" /></svg>
+          <span>档案管理</span>
+        </button>
         <button v-if="qualityAccess" type="button" :aria-current="!missingPage && !agentPage && domain === 'psi' && psiModule === 'quality' ? 'page' : undefined"
           @click="chooseDomain('psi', 'quality')">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1" /><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" /><path d="m9 14 2 2 4-4" /></svg>
@@ -1041,7 +1078,7 @@ const writeOrganizations = scopedWriter('account', 'psi')
           </button>
         </div>
         <p v-else-if="!initialized && !logoutState" class="loading-bar"><span class="spinner" aria-hidden="true" />请稍候</p>
-        <p class="welcome-foot">经由统一账号中心认证 <a v-if="!inAccess && initialized && !logoutState" :href="accessPath">管理员后台</a></p>
+        <p class="welcome-foot">经由统一账号中心认证 <a v-if="!inAccess && initialized && !logoutState && servicePaths.account" :href="accountAdminPath" @click.prevent="enterAdminAccess">管理员后台</a></p>
       </div>
       <template v-else-if="inAccess">
         <div v-if="accessLanding" class="welcome">
@@ -1128,9 +1165,9 @@ const writeOrganizations = scopedWriter('account', 'psi')
               <OperationsPanel v-if="domain === 'finance' && psiModule === 'finance-operations' && financePermissions && financeOperationsAccess"
                 :key="`finance:${orgId}:${navigationRevision}`" ref="operationsPage"
                 :resources="financeResources" title="财务办理" :access="financePermissions" :read="readFinance" :write="writeFinance" />
-              <OperationsPanel v-else-if="domain === 'psi'  && psiAccess && ((psiModule === 'warehouse' && warehouseAccess) || (psiModule === 'quality' && qualityAccess))"
+              <OperationsPanel v-else-if="domain === 'psi' && psiAccess && operationsModule"
                 :key="`${psiModule}:${orgId}:${navigationRevision}`" ref="operationsPage"
-                :resources="psiModule === 'warehouse' ? warehouseResources : qualityResources" :title="psiModule === 'warehouse' ? '仓储作业' : '质量管理'"
+                :resources="operationsModule.resources" :title="operationsModule.title"
                 :access="psiAccess" :read="readInventory" :write="writePurchase" />
 
               <PurchaseReceipts v-else-if="purchaseAccess && domain === 'psi' && psiModule === 'purchase'"
@@ -1151,7 +1188,7 @@ const writeOrganizations = scopedWriter('account', 'psi')
                 <h1>进销存权限</h1>
                 <p v-if="psiAccessPending" role="status">正在核对当前企业的进销存权限…</p>
                 <p v-else-if="psiAccessError" role="status">{{ psiAccessError }}</p>
-                <p v-else-if="inventoryAccess || purchaseAccess || salesAccess || warehouseAccess || qualityAccess || memberAccess">当前岗位无法打开此模块。请从业务模块选择可用入口。</p>
+                <p v-else-if="inventoryAccess || purchaseAccess || salesAccess || warehouseAccess || qualityAccess || catalogAccess || memberAccess">当前岗位无法打开此模块。请从业务模块选择可用入口。</p>
                 <p v-else>当前账号没有可在工作台使用的进销存模块。请联系企业管理员核对岗位与权限。</p>
                 <button v-if="!psiAccessPending" type="button" @click="psiAccessRefresh++">刷新进销存权限</button>
               </div>

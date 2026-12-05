@@ -39,6 +39,7 @@ pub struct AuthorizationQuery {
     prompt: Option<String>,
     max_age: Option<u32>,
     org_id: Option<Uuid>,
+    resume_grant_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -363,11 +364,11 @@ fn callback(
 fn authorization_response(
     app: &App,
     request: &Authorization,
-    resume: Option<Uuid>,
+    json_response: bool,
     key: &str,
     value: &str,
 ) -> Reply {
-    if resume.is_some() {
+    if json_response {
         let mut body = json!({"state": request.state, "iss": app.issuer});
         body[key] = json!(value);
         Ok(Json(body).into_response())
@@ -703,7 +704,17 @@ pub async fn authorize(
     headers: HeaderMap,
     Query(query): Query<AuthorizationQuery>,
 ) -> Reply {
-    authorize_request(app, headers, query, None).await
+    let resume = query.resume_grant_id;
+    if resume.is_some()
+        && (query.prompt.as_deref() != Some("none")
+            || !Url::parse(&query.redirect_uri).ok().is_some_and(|url| {
+                let origin = url.origin().ascii_serialization();
+                app.resume_origins.contains(&origin)
+            }))
+    {
+        return Err(invalid());
+    }
+    authorize_request(app, headers, query, resume, false).await
 }
 
 pub async fn resume_authorization(
@@ -717,13 +728,13 @@ pub async fn resume_authorization(
     let redirect_origin = Url::parse(&form.authorization.redirect_uri)
         .ok()
         .map(|url| url.origin().ascii_serialization());
-    if (origin != Some(app.workbench_origin.as_str()) && origin != Some(app.issuer.as_str()))
+    if !origin.is_some_and(|origin| app.resume_origins.iter().any(|allowed| allowed == origin))
         || origin != redirect_origin.as_deref()
         || form.authorization.prompt.as_deref() != Some("none")
     {
         return Err(Failure::api(403, "ORIGIN_MISMATCH"));
     }
-    authorize_request(app, headers, form.authorization, Some(form.grant_id)).await
+    authorize_request(app, headers, form.authorization, Some(form.grant_id), true).await
 }
 
 async fn authorize_request(
@@ -731,6 +742,7 @@ async fn authorize_request(
     headers: HeaderMap,
     query: AuthorizationQuery,
     resume: Option<Uuid>,
+    json_response: bool,
 ) -> Reply {
     if !client::identifier(&query.client_id)
         || !client::login_uri(&query.redirect_uri)
@@ -770,7 +782,7 @@ async fn authorize_request(
         force_consent: query.prompt.as_deref() == Some("consent"),
         delegation: vec![],
     };
-    let error = |error| authorization_response(&app, &request, resume, "error", error);
+    let error = |error| authorization_response(&app, &request, json_response, "error", error);
     if query.response_type != "code" {
         return error("unsupported_response_type");
     }
@@ -835,16 +847,28 @@ async fn authorize_request(
     request.scopes = scopes;
     if request.audience == crate::delegation::ROOT {
         if request.org_id.is_none() {
-            return authorization_response(&app, &request, resume, "error", "invalid_request");
+            return authorization_response(
+                &app,
+                &request,
+                json_response,
+                "error",
+                "invalid_request",
+            );
         }
         request.delegation = match crate::delegation::plan(&mut tx, &request.scopes).await? {
             Some(plan) => plan,
             None => {
-                return authorization_response(&app, &request, resume, "error", "invalid_scope");
+                return authorization_response(
+                    &app,
+                    &request,
+                    json_response,
+                    "error",
+                    "invalid_scope",
+                );
             }
         };
     } else if request.org_id.is_some() {
-        return authorization_response(&app, &request, resume, "error", "invalid_request");
+        return authorization_response(&app, &request, json_response, "error", "invalid_request");
     }
     let active = current(&mut tx, &headers).await?;
     let clock = now(&mut tx).await?;
@@ -860,7 +884,7 @@ async fn authorize_request(
         && let Some(session) = lock_session(&mut tx, s.id).await?
     {
         if !check_audience(&mut tx, &session, &request).await? {
-            return authorization_response(&app, &request, resume, "error", "access_denied");
+            return authorization_response(&app, &request, json_response, "error", "access_denied");
         }
         let needs_consent = if let Some(grant) = resume {
             !resumable_grant(&mut tx, &request, &session, grant).await?
@@ -869,16 +893,28 @@ async fn authorize_request(
         };
         if needs_consent {
             if silent {
-                return authorization_response(&app, &request, resume, "error", "consent_required");
+                return authorization_response(
+                    &app,
+                    &request,
+                    json_response,
+                    "error",
+                    "consent_required",
+                );
             }
             consent_page(&app, &mut tx, &headers, &request, &session, &client.name).await?
         } else {
             let code = issue_code(&mut tx, &request, &session).await?;
-            authorization_response(&app, &request, resume, "code", &code)?
+            authorization_response(&app, &request, json_response, "code", &code)?
         }
     } else {
         if silent {
-            return authorization_response(&app, &request, resume, "error", "login_required");
+            return authorization_response(
+                &app,
+                &request,
+                json_response,
+                "error",
+                "login_required",
+            );
         }
         let binding = FormBinding::fresh(&headers);
         binding

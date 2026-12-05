@@ -86,11 +86,12 @@ pub fn router_with_metrics(
     clock: psi_clock::Clock,
 ) -> anyhow::Result<Router> {
     let app = App::new(db, accounts, cursor_key, clock)?;
-    let catalog = |resource| {
+    let catalog = |resource, mode| {
         Router::new()
             .route("/", get(catalog::list).post(catalog::create))
             .route("/{id}", get(catalog::detail))
             .layer(Extension(resource))
+            .layer(Extension(mode))
     };
     let return_routes = |kind| {
         Router::new()
@@ -257,8 +258,26 @@ pub fn router_with_metrics(
             "/purchase-returns",
             return_routes(psi_application::returns::Kind::Purchase),
         )
-        .nest("/skus", catalog(catalog::Resource::Skus))
-        .nest("/partners", catalog(catalog::Resource::Partners))
+        .nest(
+            "/skus",
+            catalog(catalog::Resource::Skus, catalog::Mode::Business),
+        )
+        .nest(
+            "/partners",
+            catalog(catalog::Resource::Partners, catalog::Mode::Business),
+        )
+        .nest(
+            "/catalog/skus",
+            catalog::management(catalog::Resource::Skus),
+        )
+        .nest(
+            "/catalog/partners",
+            catalog::management(catalog::Resource::Partners),
+        )
+        .nest(
+            "/catalog/warehouses",
+            catalog::management(catalog::Resource::Warehouses),
+        )
         .route(
             "/skus/{id}/tracking-policy",
             axum::routing::put(catalog::tracking),
@@ -433,6 +452,7 @@ enum Error {
     LotExpired(Uuid, Uuid),
     SerialConflict,
     InspectionQtyExceeded,
+    InspectionTimeInFuture,
     ReturnExceeded,
     AlreadyReversed(Option<Uuid>),
     ReversalDependency(serde_json::Value),
@@ -443,6 +463,10 @@ enum Error {
     MemberVersion(i64),
     Version,
     State,
+    CatalogCodeDuplicate,
+    CatalogStructureLocked,
+    WarehouseInUse,
+    WarehouseTimezoneInvalid,
     Semantic,
     Invalid,
     ReportExpired,
@@ -461,6 +485,26 @@ enum Error {
 impl Error {
     fn details(&self) -> (StatusCode, &'static str, &'static str) {
         match self {
+            Self::CatalogCodeDuplicate => (
+                StatusCode::CONFLICT,
+                "CATALOG_CODE_DUPLICATE",
+                "档案编码已存在",
+            ),
+            Self::CatalogStructureLocked => (
+                StatusCode::CONFLICT,
+                "CATALOG_STRUCTURE_LOCKED",
+                "档案已经用于业务，相关规则已锁定",
+            ),
+            Self::WarehouseInUse => (
+                StatusCode::CONFLICT,
+                "WAREHOUSE_IN_USE",
+                "仓库有库存或未完成的作业",
+            ),
+            Self::WarehouseTimezoneInvalid => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "WAREHOUSE_TIMEZONE_INVALID",
+                "仓库时区无效",
+            ),
             Self::ReportRange => (
                 StatusCode::BAD_REQUEST,
                 "REPORT_RANGE_TOO_LARGE",
@@ -521,6 +565,11 @@ impl Error {
                 StatusCode::CONFLICT,
                 "RETURN_QTY_EXCEEDED",
                 "退货数量超过来源行可退余量",
+            ),
+            Self::InspectionTimeInFuture => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "INSPECTION_TIME_IN_FUTURE",
+                "质检时间不能晚于当前时间",
             ),
             Self::InspectionQtyExceeded => (
                 StatusCode::CONFLICT,

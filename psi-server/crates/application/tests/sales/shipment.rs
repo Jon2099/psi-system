@@ -339,6 +339,18 @@ async fn returned_packs_reconcile_original_qty_cost_and_price(db: PgPool) -> sql
             .unwrap();
         docs.push(serde_json::from_value(d["id"].clone()).unwrap());
     }
+    sqlx::query("UPDATE warehouse SET enabled=false WHERE id=$1")
+        .bind(u(4))
+        .execute(&db)
+        .await?;
+    assert!(matches!(
+        returns::post(&db, cmd("one"), Kind::Sales, docs[0], 1).await,
+        Err(Error::Denied)
+    ));
+    sqlx::query("UPDATE warehouse SET enabled=true WHERE id=$1")
+        .bind(u(4))
+        .execute(&db)
+        .await?;
     let first = returns::post(&db, cmd("one"), Kind::Sales, docs[0], 1)
         .await
         .unwrap();

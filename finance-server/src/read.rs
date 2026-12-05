@@ -562,9 +562,15 @@ async fn read_resource(
         historical.as_ref().map(|s| s.snapshot_id)
     ]);
     let after: Option<Uuid> = decode(app, &scope, cursor)?;
-    let mut query = QueryBuilder::<Postgres>::new(
-        aggregate.map_or_else(|| "SELECT id,data FROM ".into(), OpenItemsAggregate::select),
-    );
+    let current_allocation = matches!(resource, Resource::Allocation) && historical.is_none();
+    let mut query = QueryBuilder::<Postgres>::new(if current_allocation {
+        "SELECT a.id,a.data || jsonb_build_object('reversed_by_allocation_id',
+            (SELECT rev.id FROM allocation rev
+             WHERE rev.org_id=a.org_id AND rev.reverses_allocation_id=a.id)) FROM "
+            .into()
+    } else {
+        aggregate.map_or_else(|| "SELECT id,data FROM ".into(), OpenItemsAggregate::select)
+    });
     if let Some(Snapshot {
         projected:
             Projection {
@@ -612,10 +618,11 @@ async fn read_resource(
             .push_bind(entries)
             .push(") AS e(data)) q WHERE true");
     } else {
-        query
-            .push(resource.view())
-            .push(" WHERE org_id=")
-            .push_bind(actor.org);
+        query.push(resource.view());
+        if current_allocation {
+            query.push(" a");
+        }
+        query.push(" WHERE org_id=").push_bind(actor.org);
     }
     if let Some(id) = id {
         query.push(" AND id=").push_bind(id);

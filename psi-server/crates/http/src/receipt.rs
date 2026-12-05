@@ -230,8 +230,14 @@ pub(super) async fn detail(
         Kind::Transfer => include_str!("../sql/transfer_lines.sql"),
         Kind::Count => include_str!("../sql/count_lines.sql"),
         Kind::Loss => include_str!("../sql/loss_lines.sql"),
-        Kind::Receipt => include_str!("../sql/receipt_lines.sql"),
-        Kind::Shipment => include_str!("../sql/shipment_lines.sql"),
+        Kind::Receipt => concat!(
+            include_str!("../sql/receipt_lines.sql"),
+            include_str!("../sql/source_return_quantity.sql")
+        ),
+        Kind::Shipment => concat!(
+            include_str!("../sql/shipment_lines.sql"),
+            include_str!("../sql/source_return_quantity.sql")
+        ),
         Kind::Return(_) => include_str!("../sql/return_lines.sql"),
     })
     .bind(org)

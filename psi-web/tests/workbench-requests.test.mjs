@@ -5,6 +5,7 @@ import ts from 'typescript'
 import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import * as receiving from '../src/receiving.ts'
+import { quantityWithUnit } from '../src/format.ts'
 
 const id = '10000000-0000-4000-8000-000000000001'
 const nextRequest = () => new Promise(resolve => setImmediate(resolve))
@@ -24,7 +25,7 @@ function setup(filename, props, path = '/warehouse/inventory', emit = () => {}) 
   const modules = {
     vue: { ...vue, onMounted() {}, onUnmounted() {}, useId: () => crypto.randomUUID() },
     './api': { allPages: async (read, path) => (await read(path)).items, ApiError: class extends Error {}, message: String },
-    './format': { yuan: String, quantity: String },
+    './format': { yuan: String, quantity: String, quantityWithUnit },
     './idempotency': { newIdempotencyKey: () => crypto.randomUUID() },
     './navigation': { navigate() {} },
     './PurchasePayment.vue': {},
@@ -355,6 +356,44 @@ it('distinguishes rejected, uncertain and unsent receipt commands', async () => 
   assert.deepEqual(writes[0], writes[1])
 })
 
+for (const scenario of [
+  { file: 'PurchaseReceipts.vue', route: '/purchasing/receipts', resource: 'purchase-orders', scope: 'purchase.read', search: 'searchOrders' },
+  { file: 'SalesFulfillment.vue', route: '/sales', resource: 'sales-orders', scope: 'sales.read', search: 'search' },
+]) {
+  it(`keeps a submitted ${scenario.resource} search while the warehouse directory loads`, async () => {
+    const warehouseDirectory = deferred()
+    const filteredOrders = deferred()
+    const requests = []
+    const found = { id, doc_no: 'QA-MATCH' }
+    const page = setup(scenario.file, {
+      initialAccess: Promise.resolve({ capabilities: [scenario.scope] }),
+      read: (path, signal, query) => {
+        if (path === 'warehouses') return warehouseDirectory.promise
+        assert.equal(path, scenario.resource)
+        requests.push({ signal, number: query.doc_no })
+        return query.doc_no ? filteredOrders.promise : Promise.resolve({ items: [{ doc_no: 'UNFILTERED' }] })
+      },
+    }, scenario.route)
+
+    const initializing = page.initialize()
+    await nextRequest()
+    page.documentNo.value = found.doc_no
+    page[scenario.search]()
+    assert.equal(requests[0].number, found.doc_no)
+
+    warehouseDirectory.resolve({ items: [] })
+    await initializing
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].signal.aborted, false)
+    assert.equal(page.loading.value, true)
+
+    filteredOrders.resolve({ items: [found] })
+    await nextRequest()
+    assert.deepEqual(page.list.value.items, [found])
+    assert.equal(page.loading.value, false)
+  })
+}
+
 it('ignores a delayed purchase order after its details are closed', async () => {
   const details = deferred()
   let signal
@@ -398,6 +437,88 @@ it('cancels a receipt number search when the number is edited', async () => {
   ])
   assert.equal(page.detailOpen.value, false)
   assert.match(page.receiptLookupError.value, /没有找到可查看的收货单/)
+})
+
+it('opens the original receipt from a return, including receipts outside the selected order', async () => {
+  const originalId = '10000000-0000-4000-8000-000000000002'
+  const original = { id: originalId, doc_no: 'RC-original', kind: 'receipt' }
+  const reads = []
+  const page = setup('PurchaseReceipts.vue', { read: async path => {
+    reads.push(path)
+    return original
+  } }, '/purchasing/receipts')
+  const selectedOrder = { id, source_refs: [{ id: originalId, kind: 'receipt' }] }
+
+  page.order.value = selectedOrder
+  page.openOriginalReceipt(originalId)
+  await nextRequest()
+  assert.deepEqual(page.order.value, selectedOrder)
+  assert.deepEqual(page.receipt.value, original)
+
+  page.order.value = { id, source_refs: [] }
+  page.openOriginalReceipt(originalId)
+  await nextRequest()
+  assert.equal(page.order.value, undefined)
+  assert.deepEqual(page.receipt.value, original)
+  assert.deepEqual(reads, [`receipts/${originalId}`, `receipts/${originalId}`])
+})
+
+it('offers only enabled source lines with remaining return quantity in both workbenches', () => {
+  const enabled = { id, name: '启用仓', enabled: true }
+  const paused = { id: 'paused', name: '停用仓', enabled: false }
+  const lines = [
+    { line_id: 'partial', warehouse_id: enabled.id, remaining_return_qty: '1.25' },
+    { line_id: 'finished', warehouse_id: enabled.id, remaining_return_qty: '0.000000' },
+    { line_id: 'unknown', warehouse_id: enabled.id },
+    { line_id: 'paused', warehouse_id: paused.id, remaining_return_qty: '3' },
+  ]
+  const props = { read: async () => assert.fail('eligibility must use the original document'), write: async () => {} }
+  const purchase = setup('PurchaseReceipts.vue', props)
+  purchase.warehouses.value = new Map([[id, enabled], [paused.id, paused]])
+  purchase.receipt.value = { status: 'posted', lines }
+  assert.deepEqual(purchase.returnableReceiptLines.value.map(line => line.line_id), ['partial'])
+
+  const sales = setup('SalesFulfillment.vue', props)
+  sales.warehouses.value = [enabled, paused]
+  sales.shipment.value = { status: 'posted', lines }
+  assert.deepEqual(sales.returnableShipmentLines.value.map(line => line.line_id), ['partial'])
+})
+
+it('rejects more than the remaining quantity and accepts an exact final return', async () => {
+  const line = { line_id: id, sku_id: id, warehouse_id: id, base_qty: '5', base_unit: '件', remaining_return_qty: '1.25' }
+  const events = []
+  const form = setup('ReturnDraft.vue', {
+    kind: 'sales', lines: [line], disabled: false, warehouses: new Map([[id, { timezone: 'Asia/Shanghai' }]]),
+  }, undefined, (...event) => events.push(event))
+  await form.choose(id)
+  form.reason.value = '分次退货'
+  form.amount.value = '1.250001'
+  form.save()
+  assert.match(form.error.value, /剩余可退量（1\.25 件）/)
+  assert.equal(events.length, 0)
+
+  form.amount.value = '1.25'
+  form.save()
+  assert.equal(events.length, 1)
+  assert.equal(events[0][1].lines[0].base_qty, '1.25')
+})
+
+it('clears the previous sales result when starting another return on the same shipment', () => {
+  const page = setup('SalesFulfillment.vue', { read: async () => {}, write: async () => {} }, '/sales')
+  const previous = { id, doc_no: 'SR-test', status: 'posted' }
+  page.salesReturn.value = previous
+  page.salesReturns.value = [previous]
+  page.feedback.value = '退货已过账。'
+  page.startReturn()
+  assert.equal(page.returning.value, true)
+  assert.equal(page.feedback.value, '')
+  assert.equal(page.salesReturn.value, previous)
+  assert.deepEqual(page.salesReturns.value, [previous])
+
+  page.returning.value = false
+  page.submitError.value = '上笔退单失败。'
+  page.startReturn()
+  assert.equal(page.submitError.value, '')
 })
 
 it('checks the actual shipment lot and reuses the exact posting command after a lost response', async () => {

@@ -38,14 +38,13 @@ watch(() => props.detailOpen, async (open) => {
   <section class="admin-directory" :class="{ 'admin-detail-open': detailOpen }">
     <header class="admin-heading">
       <div><h1>{{ title }}</h1><p class="subline">{{ scope }}</p></div>
-      <slot name="action" />
+      <div class="actions">
+        <button v-if="canRead && !detailOpen" type="button" :disabled="locked || loading" @click="emit('refresh')">刷新列表</button>
+        <slot v-if="!detailOpen" name="action" />
+      </div>
     </header>
     <div class="admin-body">
-      <section v-if="canRead" class="admin-list" aria-labelledby="admin-list-title">
-        <div class="admin-list-heading">
-          <h2 id="admin-list-title">{{ listTitle }}</h2>
-          <button type="button" :disabled="locked || loading" @click="emit('refresh')">刷新列表</button>
-        </div>
+      <section v-if="canRead" class="admin-list" :aria-label="listTitle">
         <slot name="filters" />
         <p v-if="loading" class="admin-state" role="status">正在读取{{ listTitle }}…</p>
         <p v-else-if="error" class="admin-state notice-danger" role="alert">{{ error }}</p>

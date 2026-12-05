@@ -237,8 +237,11 @@ onUnmounted(() => { life.abort(); close() })
     </div>
     <template #detail>
       <div class="admin-detail-heading">
-        <h2>{{ creating ? '新建企业' : '企业详情' }}</h2>
-        <button type="button" class="quiet" :disabled="saving" @click="canLeave() && close()">返回列表</button>
+        <button type="button" class="subpage-back" :disabled="saving"
+          @click="editing ? (canLeave() && (editing = false, error = '')) : (canLeave() && close())">
+          {{ editing ? '← 返回企业详情' : '← 返回企业列表' }}
+        </button>
+        <h2>{{ creating ? '新建企业' : editing ? title : '企业详情' }}</h2>
       </div>
       <p v-if="detailLoading" role="status">正在核对管理员状态…</p>
       <p v-if="feedback" role="status" class="notice">{{ feedback }}</p>
@@ -251,7 +254,7 @@ onUnmounted(() => { life.abort(); close() })
           <button class="primary">{{ saving ? '正在创建…' : '确认新建企业' }}</button>
         </fieldset>
       </form>
-      <dl v-if="org" class="admin-detail-details">
+      <dl v-if="org && !editing" class="admin-detail-details">
         <div><dt>企业名称</dt><dd><bdi>{{ org.name }}</bdi></dd></div>
         <div><dt>企业 ID</dt><dd class="admin-id">{{ org.org_id }}</dd></div>
         <div><dt>管理员状态</dt><dd>{{ detail ? detail.allowed_mode === 'first' ? '尚未绑定管理员' : detail.allowed_mode === 'recovery' ? '暂无有效管理员' : '已有管理员' : '—' }}</dd></div>
@@ -261,13 +264,15 @@ onUnmounted(() => { life.abort(); close() })
       <button v-if="detail?.allowed_mode && !editing" class="primary" type="button" @click="editing = true; feedback = ''; error = ''">{{ title }}</button>
       <template v-if="editing">
         <form v-if="detail?.allowed_mode" @submit.prevent="submit">
-          <h3>{{ title }}</h3>
           <fieldset :disabled="saving || !!pending || detailLoading || accountLoading">
             <label class="form-label">管理员登录名
               <input v-model="login" placeholder="输入完整登录名" required>
             </label>
             <label class="form-label">办理原因<textarea v-model="reason" rows="2" required /></label>
-            <button class="primary">{{ saving ? '正在提交…' : accountLoading ? '正在核对账号…' : '确认' + title }}</button>
+            <div class="actions">
+              <button class="primary">{{ saving ? '正在提交…' : accountLoading ? '正在核对账号…' : '确认' + title }}</button>
+              <button type="button" :disabled="saving || !!pending" @click="canLeave() && (editing = false, error = '')">取消办理</button>
+            </div>
           </fieldset>
         </form>
       </template>

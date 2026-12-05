@@ -290,7 +290,40 @@ async fn inspection_splits_cost_and_serializes_source_quota(db: PgPool) {
         .fetch_one(&db)
         .await
         .unwrap();
-    let a = make_inspection(&db, "a", original, "2", "1").await;
+    let mut entry = json!({"source_stock_line_id":original,"result":"分拣完成",
+        "qualified_qty":"2","quarantined_qty":"1"});
+    let input = |value: &serde_json::Value| {
+        serde_json::from_value::<psi_application::inspection::Create>(value.clone()).unwrap()
+    };
+    entry["inspected_at"] = json!(chrono::Utc::now() + chrono::Duration::hours(1));
+    assert!(matches!(
+        psi_application::inspection::create(&db, command("future"), input(&entry)).await,
+        Err(Error::InspectionTimeInFuture)
+    ));
+    entry.as_object_mut().unwrap().remove("inspected_at");
+    let started: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let defaulted = psi_application::inspection::create(&db, command("a"), input(&entry))
+        .await
+        .unwrap();
+    let a: Uuid = serde_json::from_value(defaulted["id"].clone()).unwrap();
+    let server_default: bool = sqlx::query_scalar(
+        "SELECT inspected_at BETWEEN $2 AND clock_timestamp() FROM inspection WHERE id=$1",
+    )
+    .bind(a)
+    .bind(started)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(server_default);
+    assert_eq!(
+        psi_application::inspection::create(&db, command("a"), input(&entry))
+            .await
+            .unwrap(),
+        defaulted
+    );
     let b = make_inspection(&db, "b", original, "2", "1").await;
     let (one, two) = tokio::join!(
         transition(&db, command("pa"), a, 1, Action::Post),
@@ -539,6 +572,19 @@ async fn purchase_return_separates_payable_and_bucket_cost_and_preserves_reserva
         .await
         .unwrap();
     let doc = serde_json::from_value(d["id"].clone()).unwrap();
+    // A draft from before warehouse maintenance must still be checked at posting.
+    sqlx::query("UPDATE warehouse SET enabled=false WHERE id=$1")
+        .bind(Uuid::from_u128(4))
+        .execute(&db)
+        .await?;
+    assert!(matches!(
+        returns::post(&db, command("post"), Kind::Purchase, doc, 1).await,
+        Err(Error::Denied)
+    ));
+    sqlx::query("UPDATE warehouse SET enabled=true WHERE id=$1")
+        .bind(Uuid::from_u128(4))
+        .execute(&db)
+        .await?;
     assert!(matches!(
         returns::post(&db, command("post"), Kind::Purchase, doc, 1).await,
         Err(Error::Insufficient)

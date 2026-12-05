@@ -1,7 +1,8 @@
 SELECT jsonb_strip_nulls(jsonb_build_object(
     'line_id', l.id, 'line_no', l.line_no, 'warehouse_id', l.warehouse_id, 'sku_id', l.sku_id,
     'sales_line_id', a.sales_line_id,'reservation_id',r.reservation_id,'bucket_id',a.bucket_id,'order_id',ol.order_id, 'sku_description', l.sku_description, 'unit_code', l.unit_code,
-    'unit_qty', l.unit_qty::text, 'base_qty', l.base_qty::text, 'tracking_mode', l.tracking_mode,
+    'unit_qty', l.unit_qty::text, 'base_qty', l.base_qty::text, 'remaining_return_qty', return_quantity.remaining,
+    'tracking_mode', l.tracking_mode,
     'quality',b.quality,'base_unit',s.base_unit,'base_per_unit',l.base_per_unit::text,
     'amount_minor',t.amount_minor::text,'currency','CNY',
     'lot_id', CASE WHEN l.tracking_mode = 'lot' THEN lot.id END,
@@ -23,5 +24,3 @@ JOIN sku s ON (s.org_id,s.id) = (l.org_id,l.sku_id)
 JOIN warehouse_grant g ON (g.org_id, g.warehouse_id) = (l.org_id, l.warehouse_id) AND g.member_id = $2
 JOIN member m ON (m.org_id,m.id) = (g.org_id,g.member_id)
 LEFT JOIN trade_line t ON (t.org_id,t.doc_line_id) = (l.org_id,l.id)
-WHERE l.org_id = $1 AND l.doc_id = $3
-ORDER BY l.line_no

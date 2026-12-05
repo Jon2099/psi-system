@@ -122,6 +122,7 @@ export const warehouseResources: Resource[] = [
     title: '报损单', label: 'doc_no', path: 'losses', search: { key: 'doc_no', label: '单据号' }, capability: 'loss.read', columns: stockColumns,
     lines: [{ key: 'lines', title: '报损明细', columns: [product, trace, countQty('base_qty','数量'), { key: 'reason', label: '报损原因' }] }],
     create: { title: '新建报损单', capability: 'loss.create', fields: lossFields,
+      unavailable: access => access.warehouse_ids?.length === 0 ? '当前账号没有可办理报损的仓库。请联系企业管理员分配仓库权限。' : undefined,
       request: context => ({ path: 'losses', body: lossBody(context) }) },
     operations: [
       { title: '修改报损草稿', action: 'loss.edit', method: 'PUT', fields: lossFields,

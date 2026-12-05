@@ -260,8 +260,11 @@ onUnmounted(() => { life.abort(); closeDetail() })
     </div>
     <template #detail>
       <div class="admin-detail-heading">
-        <h2>{{ action === 'create' ? '新建账号' : '账号详情' }}</h2>
-        <button type="button" class="quiet" :disabled="saving" @click="canLeave() && closeDetail()">返回列表</button>
+        <button type="button" class="subpage-back" :disabled="saving"
+          @click="action && action !== 'create' ? (action = undefined, error = '', errorField = '') : ticket ? (ticket = undefined, copied = false) : (canLeave() && closeDetail())">
+          {{ (action && action !== 'create') || ticket ? '← 返回账号详情' : '← 返回账号列表' }}
+        </button>
+        <h2>{{ action === 'create' ? '新建账号' : action ? titles[action] : ticket ? (ticket.ticket ? '一次性票据' : '投递回执') : '账号详情' }}</h2>
       </div>
       <p v-if="loadingDetail" role="status">正在读取账号详情…</p>
       <p v-if="feedback" role="status" class="notice">{{ feedback }}</p>
@@ -272,7 +275,7 @@ onUnmounted(() => { life.abort(); closeDetail() })
       </div>
       <button v-if="pending && !saving" type="button" @click="send(true)">重试原提交</button>
       <button v-if="id && !account && !loadingDetail && !pending && canRead" type="button" @click="error = ''; readDetail(id)">重读详情</button>
-      <template v-if="account">
+      <template v-if="account && !action && !ticket">
         <dl class="admin-detail-details">
           <div><dt>登录名</dt><dd><bdi>{{ account.login_name }}</bdi></dd></div>
           <div><dt>状态</dt><dd><span class="admin-status" :data-status="account.status === 'disabled' ? 'disabled' : account.activated_at ? 'active' : 'pending'">{{ account.status === 'disabled' ? '已停用' : account.activated_at ? '已激活' : '待激活' }}</span></dd></div>
@@ -282,12 +285,11 @@ onUnmounted(() => { life.abort(); closeDetail() })
           <div><dt>激活时间</dt><dd><time v-if="account.activated_at" :datetime="account.activated_at">{{ displayLocalTime(account.activated_at) }}</time><span v-else>—</span></dd></div>
           <div><dt>版本</dt><dd>{{ account.version }}</dd></div>
         </dl>
-        <div v-if="!action && !loadingDetail && !ticket?.ticket" class="admin-detail-actions">
+        <div v-if="!loadingDetail" class="admin-detail-actions">
           <button v-for="item in availableActions" :key="item" type="button" @click="start(item)">{{ titles[item] }}</button>
         </div>
       </template>
       <div v-if="ticket" class="admin-ticket">
-        <h3>{{ ticket.ticket ? '一次性票据' : '投递回执' }}</h3>
         <output v-if="ticket.ticket">{{ ticket.ticket }}</output>
         <p v-if="ticket.delivery_ref" class="admin-id">投递编号 {{ ticket.delivery_ref }}</p>
         <p>到期时间 <time :datetime="ticket.expires_at">{{ displayLocalTime(ticket.expires_at) }}</time></p>
@@ -298,7 +300,6 @@ onUnmounted(() => { life.abort(); closeDetail() })
         </div>
       </div>
       <form v-if="action" novalidate @submit.prevent="submit">
-        <h3 v-if="action !== 'create'">{{ titles[action] }}</h3>
         <fieldset :disabled="saving || !!pending || loadingDetail || !allowed(action)">
           <p v-if="account" class="admin-confirm">为全局账号 <strong><bdi>{{ account.login_name }}</bdi></strong> 办理「{{ titles[action] }}」。<template v-if="action === 'disable'"> 停用将关闭现有会话，影响该账号在所有企业的登录与续期。</template><template v-if="action === 'activate' || action === 'reset'"> 重新签发会作废此前未使用的票据。</template></p>
           <label v-if="action === 'create' || action === 'rename'" class="form-label">{{ action === 'rename' ? '新登录名' : '登录名' }}

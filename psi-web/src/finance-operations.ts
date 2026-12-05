@@ -7,6 +7,8 @@ import { scaled } from './receiving'
 const currency = 'CNY'
 const bookNames: Record<string, string> = { customer:'应收', supplier:'应付' }
 const directions: Record<string, string> = { debit:'借方', credit:'贷方', in:'收款', out:'付款', forward:'核销', reverse:'反核销' }
+const allocationState = { key:'reversed_by_allocation_id',label:'状态',format:(value:unknown,row:RecordRow)=>
+  row.direction==='reverse'?'反核销记录':value?'已反核销':value===null?'有效':'—' }
 const instructionTypes: Record<string,string> = { collection:'收款', payout:'付款', refund:'退款' }
 const reference = (key: string, label: string) => ({ key, label })
 const amount = (key: string, label: string) => ({ key, label, format: (value: unknown) => value == null ? '—' : yuan(text(value)) })
@@ -183,10 +185,21 @@ export const financeResources:Resource[]=[
   {
     title:'核销记录',label:'allocation_id',id:'allocation_id',path:'allocations',capability:'allocation.read',
     search:{key:'settlement_id',label:'来源编号',fields:enumChoices({settlement_id:'收付款凭证',item_id:'应收应付往来项'})},
-    columns:[reference('allocation_id','记录编号'),book,amount('amount_minor','金额'),direction,booked],
-    detail:[reference('allocation_id','记录编号'),book,amount('amount_minor','金额'),direction,booked,
-      reference('debit_item_id','借方来源'),reference('credit_item_id','贷方来源'),reference('reverses_allocation_id','原核销记录'),reference('reason','原因')],
+    columns:[reference('allocation_id','记录编号'),book,amount('amount_minor','金额'),direction,allocationState,booked],
+    detail:[reference('allocation_id','记录编号'),book,amount('amount_minor','金额'),direction,allocationState,booked,
+      reference('debit_item_id','借方来源'),reference('credit_item_id','贷方来源'),reference('reason','原因')],
+    links:[{key:'reverses_allocation_id',label:'原核销记录'},{key:'reversed_by_allocation_id',label:'反向记录'}],
     enrich:async (row,read,signal)=>{
+      if(row.direction!=='forward') return row
+      if(!Object.hasOwn(row,'reversed_by_allocation_id')){
+        const side=row.debit as RecordRow|undefined
+        if (!side?.id) return row
+        const key=side.kind==='settlement'?'settlement_id':'item_id'
+        const candidates=await allPages<RecordRow>((path,query)=>read(path,signal,query),'allocations',{[key]:text(side.id)})
+        const reversal=candidates.find(item=>item.reverses_allocation_id===row.allocation_id)
+        row={...row,reversed_by_allocation_id:reversal?.allocation_id??null}
+      }
+      if (row.reversed_by_allocation_id) return row
       const sides=await Promise.all(['debit','credit'].map(async key=>{
         const side=row[key] as RecordRow|undefined
         if (!side?.id) return undefined
@@ -195,7 +208,8 @@ export const financeResources:Resource[]=[
       return {...row,debit_version:sides[0]?.version,credit_version:sides[1]?.version}
     },
     operations:[{
-      title:'反核销',capability:'allocation.reverse',visible:row=>row.direction==='forward' && !!row.debit_version && !!row.credit_version,fields:[reason],
+      title:'反核销',capability:'allocation.reverse',visible:row=>row.direction==='forward'
+        && row.reversed_by_allocation_id===null && !!row.debit_version && !!row.credit_version,fields:[reason],
       request:({row,values})=>({path:`allocations/${row?.allocation_id}/reverse`,body:{
         expected_debit_version:row?.debit_version,expected_credit_version:row?.credit_version,reason:values.reason.trim(),
       }}),

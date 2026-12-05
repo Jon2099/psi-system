@@ -206,8 +206,12 @@ pub async fn export(db: &mut PgConnection, month: NaiveDate, bundle: &Path) -> R
         .write_all(&serde_json::to_vec_pretty(&manifest)?)
         .await?;
     metadata.sync_all().await?;
+    drop(metadata);
+    drop(file);
+    #[cfg(unix)]
     std::fs::File::open(temp.path())?.sync_all()?;
     std::fs::rename(temp.path(), bundle)?;
+    #[cfg(unix)]
     std::fs::File::open(root)?.sync_all()?;
     Ok(manifest)
 }

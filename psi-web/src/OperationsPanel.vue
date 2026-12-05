@@ -43,13 +43,27 @@ const life = new AbortController()
 let view = new AbortController()
 let form = new AbortController()
 let fieldRequests = new Map<string, AbortController>()
-const dialog = ref<HTMLDialogElement>()
-const dialogTitle = ref<HTMLElement>()
+const viewMode = ref<'rows' | 'cards'>('rows')
+const expandedRows = ref<Set<string>>(new Set())
+const detailHeading = ref<HTMLElement>()
+const detailOpen = computed(() => !!currentId.value || !!document.value || !!operation.value)
 const locked = computed(() => saving.value || !!pending.value || loading.value)
+const createUnavailable = computed(() => resource.value?.create?.unavailable?.(props.access))
+const isStatusColumn = (column: Column): boolean =>
+  column.key === 'status' || column.key === 'enabled' || column.key === 'reversed_by_allocation_id'
+const statusColumn = computed(() => resource.value?.columns.find(isStatusColumn))
+const inlineColumns = computed(() => (resource.value?.columns.slice(1).filter(c => !isStatusColumn(c)) ?? []).slice(0, 2))
+const drawerColumns = computed(() => (resource.value?.columns.slice(1).filter(c => !isStatusColumn(c)) ?? []).slice(2))
+function toggleExpand(id: string): void {
+  const next = new Set(expandedRows.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedRows.value = next
+}
 const dictionary: Record<string, string> = {
   draft: '草稿', posted: '已过账', submitted: '待审批', confirmed: '已确认', approved: '已通过',
   cancelled: '已取消', rejected: '已驳回', active: '生效中', completed: '已完成', pending: '待处理',
-  resolved: '已处理', closed: '已关闭', pending_approval: '待审批', completed_no_adjustment: '无差异已完成',
+  open: '待处理', resolved: '已处理', closed: '已关闭', pending_approval: '待审批', completed_no_adjustment: '无差异已完成',
   qualified: '合格', quarantined: '隔离', in_transit: '在途', reversed: '已冲销', succeeded: '已成功',
   processing: '处理中', review: '待复核', failed: '失败',
 }
@@ -68,6 +82,7 @@ function eligible(item: Operation, row = document.value): boolean {
 function print(column: Column, row: RecordRow): string {
   const value = row[column.key]
   if (column.format) return column.format(value, row)
+  if (column.key === 'quality' && value === 'pending') return '待检'
   if (column.key === 'status' || column.key === 'quality' || column.key === 'progress') return dictionary[text(value)] || '—'
   return text(value) || '—'
 }
@@ -93,7 +108,7 @@ async function load(stack = cursors.value): Promise<void> {
     }
     const page = await props.read<Page<RecordRow>>(target.path, signal, {
       ...target.listQuery,
-      ...(statusFilter.value ? { status: statusFilter.value } : {}),
+      ...(statusFilter.value ? { [target.statusFilter?.parameter ?? 'status']: statusFilter.value } : {}),
       ...(target.search && appliedSearch.value ? { [appliedField.value || target.search.key]: appliedSearch.value } : {}),
       limit: '20', cursor: stack.at(-1),
     })
@@ -171,8 +186,8 @@ function open(id: string): void {
   clearForm()
   status.value = ''
   result.value = undefined
-  dialog.value?.showModal()
-  void nextTick(() => dialogTitle.value?.focus())
+  currentId.value = id
+  void nextTick(() => detailHeading.value?.focus({ preventScroll: true }))
   void readDocument(id)
 }
 
@@ -190,7 +205,6 @@ function close(): void {
   view.abort()
   loading.value = false
   clearForm()
-  dialog.value?.close()
   document.value = undefined
   currentId.value = ''
   status.value = ''
@@ -219,12 +233,11 @@ async function fetchOptions(field: Field): Promise<void> {
 }
 
 function start(item: Operation, create = false): void {
-  if (locked.value || !eligible(item)) return
+  if (locked.value || !eligible(item) || create && createUnavailable.value) return
   clearForm()
   if (create) {
     document.value = undefined
     currentId.value = ''
-    dialog.value?.showModal()
   }
   error.value = ''
   status.value = ''
@@ -232,6 +245,7 @@ function start(item: Operation, create = false): void {
   values.value = Object.fromEntries(fields(item).map(field =>
     [field.key, typeof field.default === 'function' ? field.default(document.value) : field.default ?? '']))
   operation.value = item
+  void nextTick(() => detailHeading.value?.focus({ preventScroll: true }))
   for (const field of fields(item)) void fetchOptions(field)
 }
 
@@ -246,6 +260,7 @@ function changeValue(field: Field, value: string): void {
 
 function submit(): void {
   const item = operation.value
+  if (item === resource.value?.create && createUnavailable.value) return
   if (!item || locked.value || !eligible(item) || Object.values(loadingOptions.value).some(Boolean)) return
   for (const field of fields(item)) {
     if ((!field.visible || field.visible(values.value)) && field.required !== false && !values.value[field.key]?.trim()) {
@@ -275,6 +290,7 @@ async function send(): Promise<void> {
     const reveal = command.operation.reveal
     if (reveal && text(reply[reveal.key])) result.value = { label: reveal.label, value: text(reply[reveal.key]) }
     if (reply.code === 'TICKET_ALREADY_ISSUED') status.value = '票据已签发。原票据仅在首次提交成功时显示。'
+    if (resource.value?.refreshAfterWrite) await load()
     if (target && resource.value) await readDocument(target)
   }
   catch (cause) {
@@ -292,49 +308,99 @@ onUnmounted(() => life.abort())
 
 <template>
   <section class="operations">
-    <h1>{{ title }}</h1>
-    <nav v-if="resources.length > 1" class="actions operation-tabs" :aria-label="title">
-      <button v-for="item in resources" :key="item.path" type="button" :aria-current="item === resource ? 'page' : undefined"
-        @click="switchResource(item)">{{ item.title }}</button>
-    </nav>
-    <template v-if="resource">
-      <div class="title-row operation-heading">
-        <h2>{{ resource.title }}</h2>
-        <div class="actions">
-          <button v-if="resource.create && eligible(resource.create)" class="primary" type="button" :disabled="locked"
+    <template v-if="!detailOpen">
+      <div class="title-row">
+        <div>
+          <h1>{{ title }}</h1>
+          <p v-if="resources.length === 1 && resource" class="subline">{{ resource.title }}</p>
+        </div>
+        <div v-if="resource" class="actions">
+          <div v-if="resource.columns.length >= 4" class="segmented" role="group" aria-label="视图切换">
+            <button type="button" :aria-pressed="viewMode === 'rows'" @click="viewMode = 'rows'">列表</button>
+            <button type="button" :aria-pressed="viewMode === 'cards'" @click="viewMode = 'cards'">卡片</button>
+          </div>
+          <button v-if="resource.create && eligible(resource.create)" class="primary" type="button" :disabled="locked || !!createUnavailable"
             @click="start(resource.create, true)">{{ resource.create.title }}</button>
           <button type="button" :disabled="locked" @click="load()">刷新</button>
         </div>
       </div>
-      <p v-if="error && !dialog?.open" class="notice notice-danger" role="alert">{{ error }}</p>
-      <form v-if="resource.search" class="filters" @submit.prevent="appliedField = searchField; appliedSearch = search.trim(); load([undefined])">
-        <label v-if="resource.search.fields">核销来源<select v-model="searchField">
-          <option v-for="choice in resource.search.fields" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
-        </select></label>
-        <label>{{ resource.search.label }}<input v-model="search" type="search" :required="!!resource.search.fields"></label>
-        <button type="submit">查找</button>
-      </form>
-      <div v-if="resource.statusFilter?.capability.some(has)" class="filters">
-        <label>凭证状态<select v-model="statusFilter" :disabled="locked" @change="load([undefined])">
-          <option value="">已过账</option>
-          <option v-for="choice in resource.statusFilter.choices" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
-        </select></label>
-      </div>
-      <form v-if="resource.lookupLabel" class="filters" @submit.prevent="openByNumber">
-        <label>{{ resource.lookupLabel }}<input v-model="documentNumber" type="search" required></label>
-        <button type="submit" :disabled="locked">按编号打开</button>
-      </form>
-      <div class="grid-frame">
-        <div class="table-scroll" :aria-label="resource.title" role="region" tabindex="0">
-          <table>
-            <thead><tr><th v-for="column in resource.columns" :key="column.key" scope="col">{{ column.label }}</th>
-              <th scope="col"><span class="visually-hidden">操作</span></th></tr></thead>
-            <tbody><tr v-for="entry in entries?.items" :key="identifier(entry)">
-              <td v-for="column in resource.columns" :key="column.key">{{ print(column, entry) }}</td>
-              <td><button type="button" class="text-button" :disabled="locked" @click="open(identifier(entry))">查看详情</button></td>
-            </tr></tbody>
-          </table>
+      <nav v-if="resources.length > 1" class="segmented operation-tabs" :aria-label="title">
+        <button v-for="item in resources" :key="item.path" type="button" :aria-current="item === resource ? 'page' : undefined"
+          @click="switchResource(item)">{{ item.title }}</button>
+      </nav>
+      <template v-if="resource">
+        <p v-if="resource.create && eligible(resource.create) && createUnavailable" class="notice" role="status">{{ createUnavailable }}</p>
+        <p v-if="error" class="notice notice-danger" role="alert">{{ error }}</p>
+        <div v-if="resource.search || resource.statusFilter?.capability.some(has) || resource.lookupLabel" class="filters unified-filters">
+          <form v-if="resource.search" class="filter-group" @submit.prevent="appliedField = searchField; appliedSearch = search.trim(); load([undefined])">
+            <label v-if="resource.search.fields">核销来源<select v-model="searchField">
+              <option v-for="choice in resource.search.fields" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
+            </select></label>
+            <label>{{ resource.search.label }}<input v-model="search" type="search" :required="!!resource.search.fields"></label>
+            <button type="submit">查找</button>
+          </form>
+          <label v-if="resource.statusFilter?.capability.some(has)">{{ resource.statusFilter.label ?? '凭证状态' }}<select v-model="statusFilter" :disabled="locked" @change="load([undefined])">
+            <option value="">{{ resource.statusFilter.defaultLabel ?? '已过账' }}</option>
+            <option v-for="choice in resource.statusFilter.choices" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
+          </select></label>
+          <form v-if="resource.lookupLabel" class="filter-group" @submit.prevent="openByNumber">
+            <label>{{ resource.lookupLabel }}<input v-model="documentNumber" type="search" required></label>
+            <button type="submit" :disabled="locked">按编号打开</button>
+          </form>
         </div>
+        <div class="cards-frame">
+          <div v-if="viewMode === 'cards' && resource.columns.length >= 4 && entries?.items.length" class="card-grid" role="region" :aria-label="resource.title">
+            <article v-for="entry in entries.items" :key="identifier(entry)" class="data-card">
+              <div class="card-head">
+                <div class="card-title-group">
+                  <span class="card-subtitle">{{ resource.columns[0]?.label }}</span>
+                  <h2 class="card-title code">{{ print(resource.columns[0], entry) }}</h2>
+                </div>
+                <div class="card-head-trailing">
+                  <span v-if="statusColumn" class="pill"
+                    :data-state="text(entry.status || (entry.enabled === false ? 'cancelled' : '')) || undefined">
+                    {{ print(statusColumn, entry) }}
+                  </span>
+                  <button type="button" class="text-button" :disabled="locked" @click="open(identifier(entry))">查看详情</button>
+                </div>
+              </div>
+              <dl v-if="inlineColumns.length || drawerColumns.length" class="card-metrics">
+                <div v-for="column in [...inlineColumns, ...drawerColumns]" :key="column.key" class="card-metric">
+                  <dt>{{ column.label }}</dt><dd>{{ print(column, entry) }}</dd>
+                </div>
+              </dl>
+            </article>
+          </div>
+          <ul v-else-if="entries?.items.length" class="compact-list" :aria-label="resource.title" role="region">
+            <li v-for="entry in entries.items" :key="identifier(entry)" class="compact-row">
+              <div class="row-line">
+                <div class="row-primary">
+                  <span class="row-title code">{{ print(resource.columns[0], entry) }}</span>
+                  <span v-if="statusColumn" class="pill"
+                    :data-state="text(entry.status || (entry.enabled === false ? 'cancelled' : '')) || undefined">
+                    {{ print(statusColumn, entry) }}
+                  </span>
+                  <span v-for="column in inlineColumns" :key="column.key" class="row-inline-meta">
+                    {{ column.label }} {{ print(column, entry) }}
+                  </span>
+                </div>
+                <div class="row-trailing">
+                  <button v-if="drawerColumns.length" type="button" class="text-button row-expand-toggle"
+                    :aria-expanded="expandedRows.has(identifier(entry))" @click="toggleExpand(identifier(entry))">
+                    {{ expandedRows.has(identifier(entry)) ? '收起' : '更多' }}
+                  </button>
+                  <button type="button" class="text-button" :disabled="locked" @click="open(identifier(entry))">查看详情</button>
+                </div>
+              </div>
+              <div v-if="drawerColumns.length && expandedRows.has(identifier(entry))" class="row-drawer">
+                <dl class="detail-grid">
+                  <div v-for="column in drawerColumns" :key="column.key">
+                    <dt>{{ column.label }}</dt><dd>{{ print(column, entry) }}</dd>
+                  </div>
+                </dl>
+              </div>
+            </li>
+          </ul>
         <p v-if="loading || !entries?.items.length" role="status" class="empty">
           {{ loading ? '正在读取…' : resource.search?.fields && !appliedSearch ? '请输入往来项或凭证编号查看对应的核销记录。' : '暂无记录。' }}
         </p>
@@ -346,38 +412,34 @@ onUnmounted(() => life.abort())
           </div>
         </footer>
       </div>
+      </template>
     </template>
-    <dialog ref="dialog" class="operations-dialog" aria-labelledby="business-operation-title" @cancel.prevent="close">
-      <header>
-        <h2 id="business-operation-title" ref="dialogTitle" tabindex="-1">{{ operation?.title || resource?.title }}
-          <span v-if="document">{{ text(document[resource?.label ?? 'doc_no']) }}</span>
-        </h2>
-        <button type="button" :disabled="saving" @click="close">关闭</button>
-      </header>
-      <div class="operations-body">
-        <p v-if="loading" class="subline" role="status">正在读取…</p>
-        <template v-if="document && resource">
-          <dl class="permissions">
-            <template v-for="column in resource.detail ?? resource.columns" :key="column.key">
-              <dt>{{ column.label }}</dt><dd>{{ print(column, document) }}</dd>
-            </template>
-          </dl>
-          <section v-for="group in (resource.lines ?? []).filter(item => rows(document?.[item.key]).length)" :key="group.key" class="operation-panel">
-            <h3>{{ group.title }}</h3>
-            <div class="table-scroll" role="region" :aria-label="group.title" tabindex="0">
-              <table>
-                <thead><tr><th v-for="column in group.columns" :key="column.key">{{ column.label }}</th></tr></thead>
-                <tbody><tr v-for="(item, index) in rows(document[group.key])" :key="index">
-                  <td v-for="column in group.columns" :key="column.key">{{ print(column, item) }}</td>
-                </tr></tbody>
-              </table>
-            </div>
-          </section>
-          <div v-if="!operation" class="actions detail-actions">
-            <button v-for="item in availableActions" :key="item.title" type="button" :disabled="locked" @click="start(item)">{{ item.title }}</button>
+    <template v-else>
+      <div class="subpage-bar">
+        <div class="subpage-leading">
+          <button type="button" class="subpage-back" :disabled="saving" @click="operation && document ? clearForm() : close()">
+            ← {{ operation && document ? '返回详情' : `返回${resource?.title ?? '列表'}` }}
+          </button>
+          <div class="subpage-title">
+            <h1 id="business-operation-title" ref="detailHeading" tabindex="-1">{{ operation?.title || resource?.title }}</h1>
+            <p v-if="document" class="subline code">{{ text(document[resource?.label ?? 'doc_no']) }}</p>
           </div>
-        </template>
+        </div>
+        <div v-if="document && !operation && availableActions.length" class="actions">
+          <button v-for="(item, index) in availableActions" :key="item.title" type="button"
+            :class="{ primary: index === 0 }" :disabled="locked" @click="start(item)">{{ item.title }}</button>
+        </div>
+      </div>
+      <div class="operations-body">
+        <p v-if="loading" class="loading-bar" role="status"><span class="spinner" aria-hidden="true" />正在读取…</p>
+        <p v-if="status" class="notice notice-success" role="status">{{ status }}</p>
+        <label v-if="result" class="form-label result-box">{{ result.label }}
+          <input :value="result.value" readonly autocomplete="off" spellcheck="false">
+        </label>
+        <p v-if="error" class="notice notice-danger" role="alert">{{ error }}</p>
+        <button v-if="pending && !saving" type="button" @click="send">重试原提交</button>
         <form v-if="operation" class="operation-panel" @submit.prevent="submit">
+          <p v-if="operation.description" class="subline">{{ operation.description }}</p>
           <fieldset class="receipt-fields" :disabled="locked">
             <div class="form-grid">
               <template v-for="field in fields(operation)" :key="field.key">
@@ -405,30 +467,62 @@ onUnmounted(() => life.abort())
               </template>
             </div>
             <div class="operation-actions">
-              <button v-if="document" type="button" @click="clearForm">返回</button>
+              <button v-if="document" type="button" @click="clearForm">返回详情</button>
               <button type="submit" class="primary">{{ operation.title.startsWith('确认') ? operation.title : `确认${operation.title}` }}</button>
             </div>
           </fieldset>
         </form>
-        <p v-if="status" class="notice notice-success" role="status">{{ status }}</p>
-        <label v-if="result" class="form-label">{{ result.label }}
-          <input :value="result.value" readonly autocomplete="off" spellcheck="false">
-        </label>
-        <p v-if="error" class="notice notice-danger" role="alert">{{ error }}</p>
-        <button v-if="pending && !saving" type="button" @click="send">重试原提交</button>
+        <template v-if="document && resource && !operation">
+          <dl class="detail-grid">
+            <div v-for="column in resource.detail ?? resource.columns" :key="column.key">
+              <dt>{{ column.label }}</dt><dd>{{ print(column, document) }}</dd>
+            </div>
+            <div v-for="link in (resource.links ?? []).filter(link => text(document?.[link.key]))" :key="link.key">
+              <dt>{{ link.label }}</dt>
+              <dd><button type="button" class="text-button" :disabled="locked" @click="open(text(document[link.key]))">{{ text(document[link.key]) }}</button></dd>
+            </div>
+          </dl>
+          <section v-for="group in (resource.lines ?? []).filter(item => rows(document?.[item.key]).length)" :key="group.key" class="operation-panel">
+            <h3>{{ group.title }}</h3>
+            <ul class="compact-list line-cards" :aria-label="group.title" role="region">
+              <li v-for="(item, index) in rows(document[group.key])" :key="index" class="compact-row">
+                <div class="row-line">
+                  <div class="row-primary">
+                    <span class="row-title">{{ print(group.columns[0], item) }}</span>
+                    <span v-for="column in group.columns.slice(1, 3)" :key="column.key" class="row-inline-meta">
+                      {{ column.label }} {{ print(column, item) }}
+                    </span>
+                  </div>
+                  <div v-if="group.columns.length > 3" class="row-trailing">
+                    <button type="button" class="text-button row-expand-toggle"
+                      :aria-expanded="expandedRows.has(`${group.key}:${index}`)" @click="toggleExpand(`${group.key}:${index}`)">
+                      {{ expandedRows.has(`${group.key}:${index}`) ? '收起' : '更多' }}
+                    </button>
+                  </div>
+                </div>
+                <div v-if="group.columns.length > 3 && expandedRows.has(`${group.key}:${index}`)" class="row-drawer">
+                  <dl class="detail-grid">
+                    <div v-for="column in group.columns.slice(3)" :key="column.key">
+                      <dt>{{ column.label }}</dt><dd>{{ print(column, item) }}</dd>
+                    </div>
+                  </dl>
+                </div>
+              </li>
+            </ul>
+          </section>
+        </template>
       </div>
-    </dialog>
+    </template>
   </section>
 </template>
 
 <style scoped>
-.operation-tabs, .detail-actions { flex-wrap: wrap; margin-block: 12px; }
-.operation-tabs [aria-current="page"] { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
-.operation-heading { margin-block: 16px 10px; }
-.operations-dialog { width: 100%; height: 100dvh; max-width: none; max-height: none; inset: 0; padding: 0; margin: 0; border: 0; background: var(--surface); color: var(--ink); }
-.operations-dialog[open] { display: flex; flex-direction: column; }
-.operations-dialog header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 24px; border-block-end: 1px solid var(--rule); }
-.operations-dialog header h2 { overflow-wrap: anywhere; }
-.operations-body { padding: 12px clamp(12px, 3vw, 40px) 24px; min-height: 0; overflow: auto; overscroll-behavior: contain; }
-.operations-body > * { max-inline-size: 1440px; margin-inline: auto; }
+.operation-tabs { margin-block: 14px 16px; }
+.unified-filters { width: fit-content; max-width: 100%; align-items: flex-end; gap: 12px 18px; }
+.filter-group { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.cards-frame .table-footer { margin-top: 16px; border: 1px solid var(--rule); border-radius: var(--radius-control); }
+.operations-body { display: grid; gap: 16px; }
+.operations-body .operation-panel { margin-top: 0; }
+.line-cards { margin-top: 14px; }
+.result-box { max-width: 34rem; }
 </style>

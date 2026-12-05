@@ -1,0 +1,4 @@
+psi-server/migrations/*.sql text eol=lf
+finance-server/migrations/*.sql text eol=lf
+psi-agent/agent-service/migrations/*.sql text eol=lf
+psi-agent/agent-service/vault/*.sql text eol=lf

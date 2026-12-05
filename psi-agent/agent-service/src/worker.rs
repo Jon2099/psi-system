@@ -1674,6 +1674,7 @@ impl RunPort for BusinessRun<'_> {
             || run.contract_version >= db::RECALL_EXPLANATION_CONTRACT
                 && intent == Some(Intent::RecallReason))
             && !answer.facts.is_empty()
+            && !answer.has_verified_time_scope()
             && run.model_route.is_some()
             && worker.models.configured(run.org_id)
         {

@@ -23,6 +23,7 @@ export interface Access {
   org_id: string
   roles: string[]
   capabilities: string[]
+  warehouse_ids?: string[]
   field_access: { cost?: boolean }
 }
 

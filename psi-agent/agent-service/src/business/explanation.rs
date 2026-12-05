@@ -84,7 +84,8 @@ impl Explanation {
     }
 
     pub fn matches(&self, answer: &Answer) -> bool {
-        !self.input_facts.is_empty()
+        !answer.has_verified_time_scope()
+            && !self.input_facts.is_empty()
             && self.coverage == answer.coverage
             && self
                 .missing
@@ -141,6 +142,12 @@ mod tests {
         assert_eq!(explanation.text, "单据未登记哪一项标签有误。");
         answer.facts.reverse();
         assert!(explanation.matches(&answer));
+        answer
+            .evidence
+            .push(json!({"window":{"expression":"昨天"}}));
+        assert!(answer.has_verified_time_scope());
+        assert!(!explanation.matches(&answer));
+        answer.evidence.clear();
         let gap = answer.missing.pop().unwrap();
         assert!(!explanation.matches(&answer));
         answer.missing.push(gap);

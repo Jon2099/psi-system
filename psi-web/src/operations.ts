@@ -26,12 +26,14 @@ export interface Field {
 }
 export interface Operation {
   title: string
+  description?: string
   capability?: string
   action?: string
   method?: 'POST' | 'PUT'
   fields?: Field[] | ((row?: RecordRow) => Field[])
   visible?: (row: RecordRow, access: FormContext['access']) => boolean
   reveal?: { key: string, label: string }
+  unavailable?: (access: FormContext['access']) => string | undefined
   request: (context: FormContext) => { path: string, body: object }
 }
 export interface Column {
@@ -48,11 +50,14 @@ export interface Resource {
   listQuery?: { status?: string, doc_no?: string, pending_my_approval?: string }
   lookupLabel?: string
   search?: { key: string, label: string, fields?: Choice[] }
-  statusFilter?: { choices: Choice[], capability: string[] }
+  statusFilter?: { choices: Choice[], capability: string[], parameter?: 'enabled', label?: string, defaultLabel?: string }
+  refreshAfterWrite?: boolean
+  showDetailsDuringEdit?: false
   columns: Column[]
   detail?: Column[]
   lines?: { key: string, title: string, columns: Column[] }[]
   enrich?: (row: RecordRow, read: ScopedRead, signal: AbortSignal) => Promise<RecordRow>
+  links?: { key: string, label: string }[]
   create?: Operation
   operations?: Operation[]
 }

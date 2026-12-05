@@ -37,7 +37,6 @@ const detailOpen = ref(false)
 const returning = ref(false)
 const creatingPurchase = ref(false)
 const createdPurchase = shallowRef<Pick<Order, 'id' | 'doc_no'>>()
-const detailDialog = ref<HTMLDialogElement>()
 const detailScroll = ref<HTMLElement>()
 const detailHeading = ref<HTMLElement>()
 const draftSection = ref<HTMLElement>()
@@ -46,6 +45,7 @@ const receiptHeading = ref<HTMLElement>()
 const sourceWarehouse = ref('')
 const sourceDate = ref('')
 const firstLine = ref('')
+const inSubView = computed(() => !!firstLine.value || !!receipt.value || !!receiptError.value)
 const operation = shallowRef<Command>()
 const status = ref('')
 const documentNo = ref('')
@@ -54,7 +54,9 @@ const receiptLookupPending = ref(false)
 const receiptLookupError = ref('')
 const appliedFilters = shallowRef({ status: '', document: '' })
 const cursor = ref<(string | undefined)[]>([undefined])
-const loading = ref(true)
+const initializing = ref(true)
+const loadingList = ref(false)
+const loading = computed(() => initializing.value || loadingList.value)
 const loadingDetail = ref(false)
 const sending = ref(false)
 const offline = ref(navigator.onLine === false)
@@ -85,7 +87,11 @@ const canLookupReceipt = computed(() => access.value?.capabilities.includes('rec
 const canCreate = computed(() => access.value?.capabilities.includes('receipt.create') && order.value?.status === 'confirmed')
 const locked = computed(() => sending.value || operation.value !== undefined)
 const isReturn = computed(() => receipt.value?.kind === 'purchase_return')
+const showReturnQuantity = computed(() => !isReturn.value && receipt.value?.status === 'posted')
+const returnableReceiptLines = computed(() => (receipt.value?.lines ?? [])
+  .filter(line => warehouses.value.get(line.warehouse_id)?.enabled && (scaled(line.remaining_return_qty ?? '') ?? 0n) > 0n))
 const hasSourceOrders = computed(() => receipt.value?.lines.some(line => line.purchase_order_id && line.purchase_order_no))
+const hasSourceReceipts = computed(() => isReturn.value && receipt.value?.lines.some(line => line.original_doc_no))
 const sourceDocuments = computed(() => (order.value?.source_refs || [])
   .filter(item => item.kind === 'receipt' || item.kind === 'purchase_return')
   .sort((a, b) => (b.business_date || '').localeCompare(a.business_date || '')
@@ -95,6 +101,14 @@ const sourceWarehouses = computed(() => [...new Set(sourceDocuments.value.flatMa
 const filteredSources = computed(() => sourceDocuments.value.filter(item =>
   (!sourceDate.value || sourceDate.value === item.business_date)
   && (!sourceWarehouse.value || item.quantities?.some(line => line.warehouse_id === sourceWarehouse.value))))
+
+function toggleSource(id: string): void {
+  const next = new Set(expandedSources.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedSources.value = next
+}
+const expandedSources = ref<Set<string>>(new Set())
 
 function fulfillment(row: Order): string {
   if (row.coverage === 'partial') return '部分采购行可见'
@@ -168,7 +182,7 @@ async function loadList(requestedPage = cursor.value, filters = appliedFilters.v
   directory.abort()
   directory = new AbortController()
   const signal = AbortSignal.any([life.signal, directory.signal])
-  loading.value = true
+  loadingList.value = true
   listError.value = ''
   try {
     const next = await read<Page<Order>>('purchase-orders', signal, {
@@ -189,7 +203,7 @@ async function loadList(requestedPage = cursor.value, filters = appliedFilters.v
     }
   }
   finally {
-    if (!signal.aborted) loading.value = false
+    if (!signal.aborted) loadingList.value = false
   }
 }
 
@@ -203,21 +217,33 @@ function resetDetail(): AbortSignal {
 }
 
 watch(detailOpen, (open) => {
-  const dialog = detailDialog.value
-  if (!dialog) return
   if (open) {
-    if (typeof dialog.showModal === 'function') dialog.showModal()
-    else dialog.setAttribute('open', '')
     detailHeading.value?.focus({ preventScroll: true })
   }
   else {
-    if (typeof dialog.close === 'function') dialog.close()
-    else dialog.removeAttribute('open')
     const trigger = detailTrigger?.isConnected ? detailTrigger : searchField.value
     detailTrigger = undefined
     trigger?.focus({ preventScroll: true })
   }
 }, { flush: 'post' })
+
+function closeSubView(): void {
+  if (!canLeave()) return
+  if (!order.value) {
+    closeDetail()
+    return
+  }
+  resetDetail()
+  returning.value = false
+  receipt.value = undefined
+  firstLine.value = ''
+  receiptError.value = ''
+  submissionError.value = ''
+  information.value = ''
+  loadingDetail.value = false
+  keepRoute()
+  void nextTick(() => detailHeading.value?.focus({ preventScroll: true }))
+}
 
 function closeDetail(): void {
   if (!canLeave()) return
@@ -233,11 +259,6 @@ function closeDetail(): void {
   operation.value = undefined
   loadingDetail.value = false
   keepRoute()
-}
-
-function cancelDetail(): void {
-  if (props.assistantOpen) emit('closeAssistant')
-  else closeDetail()
 }
 
 function startPurchase(event: MouseEvent): void {
@@ -404,6 +425,15 @@ async function showReceipt(id: string, kind = 'receipt', trigger?: HTMLElement):
   }
 }
 
+function openOriginalReceipt(id: string): void {
+  if (!canLeave()) return
+  if (!order.value?.source_refs.some(item => item.kind === 'receipt' && item.id === id)) {
+    order.value = undefined
+    createdPurchase.value = undefined
+  }
+  void showReceipt(id)
+}
+
 function makeCommand(kind: Command['kind'], path: string, body: object): void {
   if (locked.value) return
   if (kind === 'purchase' && !canCreatePurchase.value) return
@@ -497,7 +527,7 @@ async function send(isRetry: boolean): Promise<void> {
           }
           submissionError.value = '部分收货明细正在盘点。整张收货单未过账，草稿已保留。'
         }
-        if (command.kind === 'post' || command.kind === 'return-post') await refreshReceipt()
+        if (command.kind === 'post' || command.kind === 'return-post' || command.kind === 'return-draft') await refreshReceipt()
         await refreshOrder(selectedOrder, revision)
       }
     }
@@ -542,6 +572,7 @@ async function refreshReceipt(): Promise<void> {
     const current = await read<Receipt>(documentPath(id, receipt.value?.kind || 'receipt'), signal)
     if (!signal.aborted && receipt.value?.id === id) {
       receipt.value = current
+      if (!returnableReceiptLines.value.length) returning.value = false
       receiptError.value = ''
     }
   }
@@ -560,14 +591,15 @@ function movePage(next: boolean): void {
 }
 
 async function initialize(): Promise<void> {
-  loading.value = true
+  const listRequest = directory
+  initializing.value = true
   listError.value = ''
   try {
     access.value = await (props.initialAccess ?? read<Access>('me/access', life.signal))
     if (!canRead.value) return
     const list = await allPages<Warehouse>((path, query) => read(path, life.signal, query), 'warehouses')
     warehouses.value = new Map(list.map(item => [item.id, item]))
-    await loadList()
+    if (directory === listRequest) await loadList()
     const params = new URLSearchParams(location.search)
     const orderId = params.get('order') || ''
     const receiptId = params.get('receipt') || ''
@@ -580,7 +612,7 @@ async function initialize(): Promise<void> {
     if (!life.signal.aborted) listError.value = message(error)
   }
   finally {
-    if (!life.signal.aborted) loading.value = false
+    if (!life.signal.aborted) initializing.value = false
   }
 }
 
@@ -653,58 +685,60 @@ onUnmounted(() => {
 
 <template>
   <section class="inventory purchasing">
-    <div class="title-row">
-      <h1>采购收货</h1>
-      <div class="actions">
-      <button v-if="canCreatePurchase" type="button" class="primary" aria-haspopup="dialog"
-        :disabled="loading || locked || !enabledWarehouses.length" @click="startPurchase">新建采购单</button>
-      <button type="button" :disabled="loading || locked || !!firstLine" @click="initialize">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>
-        <span>刷新采购</span>
-      </button>
-      </div>
-    </div>
-    <p v-if="listError" role="alert" class="notice notice-danger">{{ listError }}</p>
-    <p v-if="loading && !access" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取当前企业权限…</p>
-    <p v-else-if="!canRead" role="status" class="subline">当前岗位没有采购单读取权限。</p>
-    <template v-else>
-      <form class="filters" @submit.prevent="searchOrders">
-        <label>采购状态
-          <select v-model="status" @change="changeStatus">
-            <option value="">全部状态</option>
-            <option value="draft">草稿</option><option value="confirmed">已确认</option>
-            <option value="closed">已关闭</option><option value="cancelled">已取消</option>
-          </select>
-        </label>
-        <label>采购单号<input ref="searchField" v-model="documentNo" type="search" placeholder="输入完整采购单号"></label>
-        <button type="submit">查找采购单</button>
-      </form>
-      <details v-if="canLookupReceipt" class="receipt-lookup">
-        <summary>按收货单号或过账号查找</summary>
-        <form class="filters" @submit.prevent="lookupReceipt">
-          <label>收货单号或过账号
-            <input v-model="receiptNumber" type="search" maxlength="128" placeholder="粘贴完整编号" @input="changeReceiptNumber">
-          </label>
-          <button type="submit" aria-haspopup="dialog" :disabled="receiptLookupPending || locked">查找收货单</button>
-        </form>
-        <p v-if="receiptLookupPending" role="status" class="subline">正在查找收货单…</p>
-        <p v-if="receiptLookupError" role="alert" class="notice notice-danger">{{ receiptLookupError }}</p>
-      </details>
-      <div class="grid-frame">
-        <div class="table-scroll action-grid" role="region" tabindex="0" aria-label="采购单列表，可横向滚动">
-          <table>
-            <thead><tr><th scope="col">采购单号</th><th scope="col">订单状态</th><th scope="col">履约进度</th><th scope="col" class="number"><span class="visually-hidden">操作</span></th></tr></thead>
-            <tbody>
-              <tr v-for="row in list?.items" :key="row.id" :class="{ 'selected-row': row.id === order?.id }">
-                <th scope="row"><span class="code doc-key" :title="row.doc_no">{{ row.doc_no }}</span></th>
-                <td><span class="pill" :data-state="row.status">{{ statusText[row.status] || row.status }}</span></td>
-                <td>{{ fulfillment(row) }}</td>
-                <td class="row-actions"><button type="button" class="text-button" aria-haspopup="dialog" :disabled="sending"
-                  @click="selectOrder(row.id, $event.currentTarget as HTMLButtonElement)">查看采购单</button></td>
-              </tr>
-            </tbody>
-          </table>
+    <template v-if="!detailOpen">
+      <div class="title-row">
+        <h1>采购收货</h1>
+        <div class="actions">
+          <button v-if="canCreatePurchase" type="button" class="primary"
+            :disabled="loading || locked || !enabledWarehouses.length" @click="startPurchase">新建采购单</button>
+          <button type="button" :disabled="loading || locked || !!firstLine" @click="initialize">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" /></svg>
+            <span>刷新采购</span>
+          </button>
         </div>
+      </div>
+      <p v-if="listError" role="alert" class="notice notice-danger">{{ listError }}</p>
+      <p v-if="loading && !access" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取当前企业权限…</p>
+      <p v-else-if="!canRead" role="status" class="subline">当前岗位没有采购单读取权限。</p>
+      <template v-else>
+        <form class="filters" @submit.prevent="searchOrders">
+          <label>采购状态
+            <select v-model="status" @change="changeStatus">
+              <option value="">全部状态</option>
+              <option value="draft">草稿</option><option value="confirmed">已确认</option>
+              <option value="closed">已关闭</option><option value="cancelled">已取消</option>
+            </select>
+          </label>
+          <label>采购单号<input ref="searchField" v-model="documentNo" type="search" placeholder="输入完整采购单号"></label>
+          <button type="submit">查找采购单</button>
+        </form>
+        <details v-if="canLookupReceipt" class="receipt-lookup">
+          <summary>按收货单号或过账号查找</summary>
+          <form class="filters" @submit.prevent="lookupReceipt">
+            <label>收货单号或过账号
+              <input v-model="receiptNumber" type="search" maxlength="128" placeholder="粘贴完整编号" @input="changeReceiptNumber">
+            </label>
+            <button type="submit" :disabled="receiptLookupPending || locked">查找收货单</button>
+          </form>
+          <p v-if="receiptLookupPending" role="status" class="subline">正在查找收货单…</p>
+          <p v-if="receiptLookupError" role="alert" class="notice notice-danger">{{ receiptLookupError }}</p>
+        </details>
+        <div class="cards-frame">
+          <ul v-if="list?.items.length" class="compact-list" role="region" aria-label="采购单列表">
+            <li v-for="row in list.items" :key="row.id" class="compact-row">
+              <div class="row-line">
+                <div class="row-primary">
+                  <span class="row-title code">{{ row.doc_no }}</span>
+                  <span class="pill" :data-state="row.status">{{ statusText[row.status] || row.status }}</span>
+                  <span class="row-inline-meta">{{ fulfillment(row) }}</span>
+                </div>
+                <div class="row-trailing">
+                  <button type="button" class="text-button" :disabled="sending"
+                    @click="selectOrder(row.id, $event.currentTarget as HTMLButtonElement)">查看采购单</button>
+                </div>
+              </div>
+            </li>
+          </ul>
         <p v-if="loading || !list?.items.length" role="status" class="empty">{{ loading ? '正在读取采购单…' : '没有符合条件的采购单。' }}</p>
         <div v-if="list?.next_cursor || cursor.length > 1" class="table-footer">
           <span>当前页 {{ cursor.length }}</span><div class="actions">
@@ -712,269 +746,245 @@ onUnmounted(() => {
             <button type="button" :disabled="!list?.next_cursor" @click="movePage(true)">下一页采购单</button>
           </div>
         </div>
-      </div>
+        </div>
+      </template>
     </template>
 
-    <dialog ref="detailDialog" class="purchase-dialog" aria-labelledby="purchase-detail-title" @cancel.prevent="cancelDetail">
-    <header class="purchase-dialog-header">
-      <h2 id="purchase-detail-title" ref="detailHeading" tabindex="-1">
-        <template v-if="order">采购单 <span class="code">{{ order.doc_no }}</span></template>
-        <template v-else-if="creatingPurchase">新建采购单</template>
-        <template v-else-if="createdPurchase">采购单 <span class="code">{{ createdPurchase.doc_no }}</span></template>
-        <template v-else-if="receipt">{{ isReturn ? '采购退供详情' : '收货详情' }}</template>
-        <template v-else>采购收货详情</template>
-      </h2>
-      <button type="button" class="quiet" aria-label="关闭采购详情" :disabled="sending" @click="closeDetail">关闭</button>
-    </header>
-    <div class="purchase-detail-layout" :class="{ 'with-assistant': assistantOpen }">
-    <div ref="detailScroll" class="purchase-detail-main">
-    <OrderDraft v-if="creatingPurchase && canCreatePurchase" kind="purchase" :read="read" :warehouses="enabledWarehouses"
-      :locked="locked" @close="closeDetail" @save="body => makeCommand('purchase', 'purchase-orders', body)" />
-    <p v-if="firstLine && !operation" class="subline">录入暂存在当前页面。进销存授权到期后，未保存的内容需要重新录入。</p>
-    <p v-if="loadingDetail" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取单据及商品规则…</p>
-    <p v-if="detailError" role="alert" class="notice notice-danger">{{ detailError }}
-      <button v-if="createdPurchase && !order && !sending" type="button" @click="selectOrder(createdPurchase.id)">重读采购单</button>
-    </p>
-    <p v-if="receiptError" role="alert" class="notice notice-danger">{{ receiptError }}</p>
-    <div v-if="order" class="operation-panel purchase-order-sheet">
-      <div class="title-row">
-        <div>
-          <p v-if="organizationName" class="print-only purchase-print-company">{{ organizationName }}</p>
-          <h2 class="print-only">采购单 <span class="code">{{ order.doc_no }}</span></h2>
-          <p class="subline">{{ order.partner_name }} · <span class="pill" :data-state="order.status">{{ statusText[order.status] }}</span> · 交货日 {{ order.due_on }}</p>
-          <p v-if="order.coverage === 'partial'" class="subline">仅显示当前有权读取的采购行。</p>
+    <template v-else>
+      <div class="subpage-bar">
+        <div class="subpage-leading">
+          <button type="button" class="subpage-back" :disabled="sending" @click="inSubView ? closeSubView() : closeDetail()">
+            ← {{ inSubView && order ? `返回采购单 ${order.doc_no}` : '返回采购单列表' }}
+          </button>
+          <div class="subpage-title">
+            <h1 id="purchase-detail-title" ref="detailHeading" tabindex="-1">
+              <template v-if="creatingPurchase">新建采购单</template>
+              <template v-else-if="firstLine">登记收货</template>
+              <template v-else-if="receipt">{{ isReturn ? '退供单' : '收货单' }} <span class="code">{{ receipt.doc_no }}</span></template>
+              <template v-else-if="order">采购单 <span class="code">{{ order.doc_no }}</span></template>
+              <template v-else-if="createdPurchase">采购单 <span class="code">{{ createdPurchase.doc_no }}</span></template>
+              <template v-else>采购收货详情</template>
+            </h1>
+            <p v-if="!inSubView && order" class="subline">
+              {{ order.partner_name }} · <span class="pill" :data-state="order.status">{{ statusText[order.status] }}</span> · 交货日 {{ order.due_on }}
+              <template v-if="order.coverage === 'partial'"> · 仅显示有权读取的采购行</template>
+            </p>
+            <p v-else-if="receipt" class="subline">
+              仓储 <span class="pill" :data-state="receipt.status">{{ statusText[receipt.status] }}</span>
+              <template v-if="receipt.finance_status"> · 财务 {{ financeText[receipt.finance_status] || receipt.finance_status }}</template>
+              <template v-if="receipt.business_date"> · 业务日期 <time :datetime="receipt.business_date">{{ receipt.business_date }}</time></template>
+            </p>
+          </div>
         </div>
         <div class="actions">
-          <button v-if="agentEnabled" type="button" @click="emit('ask', {
+          <button v-if="!inSubView && order && agentEnabled" type="button" @click="emit('ask', {
             context: { reference: { kind: 'purchase_order', id: order.id } }, label: '采购单 ' + order.doc_no,
           }, $event.currentTarget as HTMLButtonElement)">问这张单</button>
-          <button v-if="order.allowed_actions.includes('purchase.confirm')" type="button" class="primary" :disabled="locked"
-          @click="makeCommand('confirm', 'purchase-orders/' + order.id + '/confirm', { expected_version: order.version })">确认采购单</button>
+          <button v-if="!inSubView && order?.allowed_actions.includes('purchase.confirm')" type="button" class="primary" :disabled="locked"
+            @click="makeCommand('confirm', 'purchase-orders/' + order.id + '/confirm', { expected_version: order.version })">确认采购单</button>
+          <button v-if="receipt" type="button" :disabled="sending" @click="refreshReceipt">{{ isReturn ? '刷新退供状态' : '刷新收货状态' }}</button>
         </div>
       </div>
-      <OrderActions :order="order" :disabled="locked || loadingDetail || !!firstLine"
-        @apply="(endpoint, body) => makeCommand('change', 'purchase-orders/' + order!.id + '/' + endpoint, body)" />
-      <div class="table-scroll action-grid" role="region" tabindex="0" aria-label="采购明细，可横向滚动">
-        <table>
-          <thead><tr><th scope="col">商品</th><th scope="col">收货仓库</th><th scope="col" class="number">订购</th><th scope="col" class="number">累计收货</th><th scope="col" class="number">已退供</th><th scope="col" class="number">净入库</th><th scope="col" class="number">待收</th><th scope="col" class="number"><span class="visually-hidden">操作</span></th></tr></thead>
-          <tbody>
-            <tr v-for="line in order.lines" :key="line.line_id">
-              <th scope="row">{{ line.sku_description }}</th><td>{{ warehouses.get(line.warehouse_id)?.name || '仓库' }}</td>
-              <td class="number">
-                {{ quantityWithUnit(line.ordered, line.base_unit) }}
-                <small v-if="line.unit_qty && line.base_unit && line.unit_code !== line.base_unit" class="package-quantity">包装 {{ quantityWithUnit(line.unit_qty, line.unit_code) }}</small>
-              </td>
-              <td class="number">{{ quantityWithUnit(line.received, line.base_unit) }}</td>
-              <td class="number">{{ line.returned === undefined ? '—' : quantityWithUnit(line.returned, line.base_unit) }}</td>
-              <td class="number">{{ line.returned === undefined ? '—'
-                : quantityWithUnit(unscaled((scaled(line.received) ?? 0n) - (scaled(line.returned) ?? 0n)), line.base_unit) }}</td>
-              <td class="number" :class="{ available: remaining(line) > 0n }">{{ quantityWithUnit(unscaled(remaining(line)), line.base_unit) }}</td>
-              <td class="row-actions"><button v-if="canCreate && remaining(line) > 0n && warehouses.get(line.warehouse_id)?.enabled"
-                type="button" class="text-button" :disabled="locked || loadingDetail || !!firstLine" @click="startDraft(line.line_id)">登记收货</button></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <DocumentProcessingHistory v-if="order.processing_history?.length"
-        :key="order.id" :events="order.processing_history" />
-      <section v-if="sourceDocuments.length" class="source-documents" aria-label="关联收货和退供">
-        <div class="title-row">
-          <h3>关联收货和退供</h3>
-          <p class="subline" role="status">{{ filteredSources.length }} 张单据</p>
-        </div>
-        <div v-if="sourceDocuments.length > 1" class="filters">
-          <label>关联单据仓库
-            <select v-model="sourceWarehouse">
-              <option value="">全部可见仓库</option>
-              <option v-for="id in sourceWarehouses" :key="id" :value="id">{{ warehouses.get(id)?.name || '仓库' }}</option>
-            </select>
-          </label>
-          <label>关联单据业务日<input v-model="sourceDate" type="date"></label>
-          <button v-if="sourceWarehouse || sourceDate" type="button" class="quiet" @click="sourceWarehouse = ''; sourceDate = ''">清空关联筛选</button>
-        </div>
-        <div v-if="filteredSources.length" class="table-scroll linked-documents" role="region" tabindex="0" aria-label="可滚动的关联单据列表">
-          <table>
-            <thead><tr><th scope="col">单据</th><th scope="col">业务日</th><th scope="col">状态</th><th scope="col">本采购单的数量</th></tr></thead>
-            <tbody>
-              <tr v-for="item in filteredSources" :key="item.id" :class="{ 'selected-row': receipt?.id === item.id }">
-                <th scope="row"><button type="button" class="text-button source-document" :aria-current="receipt?.id === item.id ? 'true' : undefined"
-                  :disabled="sending" @click="showReceipt(item.id, item.kind)">
-                  <span class="source-action-label">{{ item.kind === 'purchase_return' ? '查看退供单' : item.posting_id ? '查看已过账收货' : '打开收货单' }}</span>
-                  <span class="print-only">{{ item.kind === 'purchase_return' ? '采购退供单' : '收货单' }}</span>
-                  <span class="code">{{ item.doc_no || item.id }}</span>
-                </button></th>
-                <td><time v-if="item.business_date" :datetime="item.business_date">{{ item.business_date }}</time><span v-else>—</span></td>
-                <td>{{ statusText[item.status || ''] || (item.posting_id ? '已过账' : '待确认') }}</td>
-                <td>
-                  <ul v-if="item.quantities?.length" class="source-quantities">
-                    <li v-for="(line, index) in item.quantities" :key="index">{{ warehouses.get(line.warehouse_id)?.name || '仓库' }} ·
-                      {{ line.sku_description }} {{ quantityWithUnit(line.quantity, line.base_unit) }}</li>
-                  </ul>
-                  <span v-else>—</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <p v-else class="subline">没有符合筛选条件的关联单据。</p>
-      </section>
-    </div>
-    <div v-if="firstLine && order" ref="draftSection" class="purchase-draft" role="group" aria-label="收货录入" tabindex="-1">
-      <ReceiptDraft :first="firstLine" :lines="order.lines" :products="products" :warehouses="warehouses" :read="read"
-        :locked="locked" @close="canLeave() && (firstLine = '')" @save="body => makeCommand('draft', 'receipts', body)" />
-    </div>
-    <div v-if="receipt" class="operation-panel">
-      <div class="title-row">
-        <div><h2 ref="receiptHeading" tabindex="-1">{{ isReturn ? '退供单' : '收货单' }} <span class="code">{{ receipt.doc_no }}</span></h2>
-          <p class="subline">仓储 <span class="pill" :data-state="receipt.status">{{ statusText[receipt.status] }}</span><template v-if="receipt.finance_status"> · 财务 {{ financeText[receipt.finance_status] || receipt.finance_status }}</template></p>
-          <p v-if="receipt.business_date" class="subline">业务日期 <time :datetime="receipt.business_date">{{ receipt.business_date }}</time> · 适用于本单全部行</p>
-          <p v-if="receipt.coverage === 'partial'" class="subline">仅显示当前有权读取的单据行。</p>
-        </div>
-        <button type="button" :disabled="sending" @click="refreshReceipt">{{ isReturn ? '刷新退供状态' : '刷新收货状态' }}</button>
-      </div>
-      <p v-if="receipt.posting_id" class="subline">过账号 <span class="code">{{ receipt.posting_id }}</span></p>
-      <div v-if="receipt.lines.length" class="table-scroll" role="region" tabindex="0" :aria-label="isReturn ? '退供单明细，可横向滚动' : '收货单明细，可横向滚动'">
-        <table>
-          <thead><tr><th scope="col">商品</th><th scope="col">仓库</th><th v-if="hasSourceOrders" scope="col">来源采购单</th><th scope="col">批次／序列号</th><th scope="col" class="number">{{ isReturn ? '退供数量' : '实收数量' }}</th><th scope="col">{{ isReturn ? '退供质态' : '入库质态' }}</th></tr></thead>
-          <tbody><tr v-for="line in receipt.lines" :key="line.line_id">
-            <th scope="row">{{ line.sku_description }}</th>
-            <td>{{ warehouses.get(line.warehouse_id)?.name || '仓库' }}
-              <small v-if="receipt.status === 'draft' && frozenLineIds.includes(line.line_id)" class="package-quantity">
-                <span class="pill" data-state="draft">盘点冻结</span>
-              </small>
-            </td>
-            <td v-if="hasSourceOrders">
-              <button v-if="line.purchase_order_id && line.purchase_order_no" type="button" class="text-button source-document"
-                :disabled="sending" @click="selectOrder(line.purchase_order_id, $event.currentTarget as HTMLButtonElement)">
-                <span class="visually-hidden">查看来源采购单</span><span class="code">{{ line.purchase_order_no }}</span>
-              </button>
-              <span v-else>—</span>
-            </td>
-            <td>
-              <span class="code">{{ line.internal_no || line.serial_no || '–' }}</span>
-              <details v-if="line.supplier_lot_no || line.label_produced_on || line.label_expires_on" class="receipt-labels">
-                <summary>原批次标签</summary>
-                <dl>
-                  <template v-if="line.supplier_lot_no"><dt>供应商批号</dt><dd>{{ line.supplier_lot_no }}</dd></template>
-                  <template v-if="line.label_produced_on"><dt>标签生产日</dt><dd>{{ line.label_produced_on }}</dd></template>
-                  <template v-if="line.label_expires_on"><dt>标签到期日</dt><dd>{{ line.label_expires_on }}</dd></template>
-                  <template v-if="line.label_produced_on || line.label_expires_on"><dt>当前日期核验</dt><dd>{{ line.verified_at ? '已核验' : '待核验' }}</dd></template>
+      <div class="purchase-detail-layout" :class="{ 'with-assistant': assistantOpen }">
+        <div ref="detailScroll" class="purchase-detail-main">
+          <OrderDraft v-if="creatingPurchase && canCreatePurchase" kind="purchase" :read="read" :warehouses="enabledWarehouses"
+            :locked="locked" @close="closeDetail" @save="body => makeCommand('purchase', 'purchase-orders', body)" />
+          <p v-if="firstLine && !operation" class="subline">录入暂存在当前页面。进销存授权到期后，未保存的内容需要重新录入。</p>
+          <p v-if="loadingDetail" role="status" class="loading-bar"><span class="spinner" aria-hidden="true" />正在读取单据及商品规则…</p>
+          <p v-if="detailError" role="alert" class="notice notice-danger">{{ detailError }}
+            <button v-if="createdPurchase && !order && !sending" type="button" @click="selectOrder(createdPurchase.id)">重读采购单</button>
+          </p>
+          <p v-if="receiptError" role="alert" class="notice notice-danger">{{ receiptError }}</p>
+          <div v-if="!inSubView && order" class="purchase-order-sheet">
+            <p v-if="organizationName" class="print-only purchase-print-company">{{ organizationName }}</p>
+            <h2 class="print-only">采购单 <span class="code">{{ order.doc_no }}</span></h2>
+            <OrderActions :order="order" :disabled="locked || loadingDetail || !!firstLine"
+              @apply="(endpoint, body) => makeCommand('change', 'purchase-orders/' + order!.id + '/' + endpoint, body)" />
+            <div class="card-grid" role="region" aria-label="采购明细">
+              <article v-for="line in order.lines" :key="line.line_id" class="data-card">
+                <div class="card-head">
+                  <div class="card-title-group">
+                    <h3 class="card-title">{{ line.sku_description }}</h3>
+                    <span class="card-subtitle">{{ warehouses.get(line.warehouse_id)?.name || '仓库' }}</span>
+                  </div>
+                  <button v-if="canCreate && remaining(line) > 0n && warehouses.get(line.warehouse_id)?.enabled"
+                    type="button" class="primary compact-action" :disabled="locked || loadingDetail || !!firstLine" @click="startDraft(line.line_id)">登记收货</button>
+                </div>
+                <dl class="card-metrics">
+                  <div class="card-metric">
+                    <dt>订购</dt>
+                    <dd>{{ quantityWithUnit(line.ordered, line.base_unit) }}<small v-if="line.unit_qty && line.base_unit && line.unit_code !== line.base_unit" class="package-quantity">包装 {{ quantityWithUnit(line.unit_qty, line.unit_code) }}</small></dd>
+                  </div>
+                  <div class="card-metric"><dt>累计收货</dt><dd>{{ quantityWithUnit(line.received, line.base_unit) }}</dd></div>
+                  <div class="card-metric"><dt>已退供</dt><dd>{{ line.returned === undefined ? '—' : quantityWithUnit(line.returned, line.base_unit) }}</dd></div>
+                  <div class="card-metric"><dt>净入库</dt><dd>{{ line.returned === undefined ? '—' : quantityWithUnit(unscaled((scaled(line.received) ?? 0n) - (scaled(line.returned) ?? 0n)), line.base_unit) }}</dd></div>
+                  <div class="card-metric"><dt>待收</dt><dd :class="{ available: remaining(line) > 0n }">{{ quantityWithUnit(unscaled(remaining(line)), line.base_unit) }}</dd></div>
                 </dl>
-              </details>
-            </td><td class="number">
-              {{ quantityWithUnit(line.base_qty, line.base_unit) }}
-              <small v-if="line.base_unit && line.unit_code !== line.base_unit" class="package-quantity">包装 {{ quantityWithUnit(line.unit_qty, line.unit_code) }}</small>
-            </td>
-            <td><span v-if="line.target_quality || line.quality" class="pill" :data-state="line.target_quality || line.quality">{{ qualityText[line.target_quality || line.quality || ''] }}</span><template v-else>–</template><template v-if="line.quality_reason && reasons[line.quality_reason]"> · {{ reasons[line.quality_reason] }}</template></td>
-          </tr></tbody>
-        </table>
+              </article>
+            </div>
+            <DocumentProcessingHistory v-if="order.processing_history?.length"
+              :key="order.id" :events="order.processing_history" />
+            <section v-if="sourceDocuments.length" class="source-documents" aria-label="关联收货和退供">
+              <div class="title-row">
+                <h2>关联收货和退供</h2>
+                <p class="subline" role="status">{{ filteredSources.length }} 张单据</p>
+              </div>
+              <div v-if="sourceDocuments.length > 1" class="filters">
+                <label>关联单据仓库
+                  <select v-model="sourceWarehouse">
+                    <option value="">全部可见仓库</option>
+                    <option v-for="id in sourceWarehouses" :key="id" :value="id">{{ warehouses.get(id)?.name || '仓库' }}</option>
+                  </select>
+                </label>
+                <label>关联单据业务日<input v-model="sourceDate" type="date"></label>
+                <button v-if="sourceWarehouse || sourceDate" type="button" class="quiet" @click="sourceWarehouse = ''; sourceDate = ''">清空关联筛选</button>
+              </div>
+              <ul v-if="filteredSources.length" class="compact-list linked-documents" role="region" aria-label="关联单据列表">
+                <li v-for="item in filteredSources" :key="item.id" class="compact-row">
+                  <div class="row-line">
+                    <div class="row-primary">
+                      <span class="row-title code">{{ item.doc_no || item.id }}</span>
+                      <span class="pill" :data-state="item.status || (item.posting_id ? 'posted' : 'draft')">
+                        {{ statusText[item.status || ''] || (item.posting_id ? '已过账' : '待确认') }}
+                      </span>
+                      <span class="row-inline-meta">{{ item.kind === 'purchase_return' ? '采购退供单' : '收货单' }} · {{ item.business_date || '—' }}</span>
+                    </div>
+                    <div class="row-trailing">
+                      <button v-if="item.quantities?.length" type="button" class="text-button row-expand-toggle"
+                        :aria-expanded="expandedSources.has(item.id)" @click="toggleSource(item.id)">
+                        {{ expandedSources.has(item.id) ? '收起明细' : `明细 (${item.quantities.length})` }}
+                      </button>
+                      <button type="button" class="text-button source-document" :disabled="sending" @click="showReceipt(item.id, item.kind)">
+                        {{ item.kind === 'purchase_return' ? '查看退供单' : item.posting_id ? '查看已过账收货' : '打开收货单' }}
+                      </button>
+                    </div>
+                  </div>
+                  <div v-if="expandedSources.has(item.id) && item.quantities?.length" class="row-drawer">
+                    <ul class="source-quantities">
+                      <li v-for="(line, index) in item.quantities" :key="index">
+                        {{ warehouses.get(line.warehouse_id)?.name || '仓库' }} · {{ line.sku_description }} {{ quantityWithUnit(line.quantity, line.base_unit) }}
+                      </li>
+                    </ul>
+                  </div>
+                </li>
+              </ul>
+              <p v-else class="subline">没有符合筛选条件的关联单据。</p>
+            </section>
+          </div>
+          <div v-if="firstLine && order" ref="draftSection" class="purchase-draft" role="group" aria-label="收货录入" tabindex="-1">
+            <ReceiptDraft :first="firstLine" :lines="order.lines" :products="products" :warehouses="warehouses" :read="read"
+              :locked="locked" @close="closeSubView" @save="body => makeCommand('draft', 'receipts', body)" />
+          </div>
+          <div v-if="receipt" ref="receiptHeading" tabindex="-1" class="receipt-detail">
+            <div v-if="receipt.posting_id || receipt.coverage === 'partial'" class="detail-grid receipt-meta">
+              <div v-if="receipt.posting_id"><dt>过账号</dt><dd class="code">{{ receipt.posting_id }}</dd></div>
+              <div v-if="receipt.coverage === 'partial'"><dt>可见范围</dt><dd>仅显示当前有权读取的单据行</dd></div>
+            </div>
+            <div v-if="receipt.lines.length" class="card-grid" role="region" :aria-label="isReturn ? '退供单明细' : '收货单明细'">
+              <article v-for="line in receipt.lines" :key="line.line_id" class="data-card">
+                <div class="card-head">
+                  <div class="card-title-group">
+                    <h2 class="card-title">{{ line.sku_description }}</h2>
+                    <span class="card-subtitle">{{ warehouses.get(line.warehouse_id)?.name || '仓库' }}</span>
+                  </div>
+                  <div class="card-head-trailing">
+                    <span v-if="receipt.status === 'draft' && frozenLineIds.includes(line.line_id)" class="pill" data-state="draft">盘点冻结</span>
+                    <span v-if="line.target_quality || line.quality" class="pill" :data-state="line.target_quality || line.quality">
+                      {{ qualityText[line.target_quality || line.quality || ''] }}
+                    </span>
+                    <button v-if="hasSourceOrders && line.purchase_order_id && line.purchase_order_no" type="button" class="text-button source-document"
+                      :disabled="sending" @click="selectOrder(line.purchase_order_id, $event.currentTarget as HTMLButtonElement)">
+                      来源采购单 <span class="code">{{ line.purchase_order_no }}</span>
+                    </button>
+                    <button v-if="hasSourceReceipts && canLookupReceipt && line.original_doc_id && line.original_doc_no" type="button"
+                      class="text-button source-document" :disabled="locked" @click="openOriginalReceipt(line.original_doc_id)">
+                      原收货单 <span class="code">{{ line.original_doc_no }}</span>
+                    </button>
+                    <span v-else-if="hasSourceReceipts && line.original_doc_no" class="card-subtitle code">原收货单 {{ line.original_doc_no }}</span>
+                  </div>
+                </div>
+                <div v-if="line.quality_reason && reasons[line.quality_reason]" class="card-meta">
+                  <span>原因：{{ reasons[line.quality_reason] }}</span>
+                </div>
+                <dl class="card-metrics">
+                  <div class="card-metric">
+                    <dt>{{ isReturn ? '退供数量' : '实收数量' }}</dt>
+                    <dd>{{ quantityWithUnit(line.base_qty, line.base_unit) }}<small v-if="line.base_unit && line.unit_code !== line.base_unit" class="package-quantity">包装 {{ quantityWithUnit(line.unit_qty, line.unit_code) }}</small></dd>
+                  </div>
+                  <div v-if="showReturnQuantity" class="card-metric">
+                    <dt>剩余可退量</dt>
+                    <dd>{{ line.remaining_return_qty === undefined ? '—' : quantityWithUnit(line.remaining_return_qty, line.base_unit) }}</dd>
+                  </div>
+                  <div v-if="line.internal_no || line.serial_no" class="card-metric">
+                    <dt>批次／序列号</dt>
+                    <dd class="code">{{ line.internal_no || line.serial_no }}</dd>
+                  </div>
+                </dl>
+                <details v-if="line.supplier_lot_no || line.label_produced_on || line.label_expires_on" class="receipt-labels">
+                  <summary>原批次标签</summary>
+                  <dl>
+                    <template v-if="line.supplier_lot_no"><dt>供应商批号</dt><dd>{{ line.supplier_lot_no }}</dd></template>
+                    <template v-if="line.label_produced_on"><dt>标签生产日</dt><dd>{{ line.label_produced_on }}</dd></template>
+                    <template v-if="line.label_expires_on"><dt>标签到期日</dt><dd>{{ line.label_expires_on }}</dd></template>
+                    <template v-if="line.label_produced_on || line.label_expires_on"><dt>当前日期核验</dt><dd>{{ line.verified_at ? '已核验' : '待核验' }}</dd></template>
+                  </dl>
+                </details>
+              </article>
+            </div>
+            <DocumentProcessingHistory v-if="receipt.processing_history?.length"
+              :key="receipt.id" :events="receipt.processing_history" />
+            <div class="operation-actions">
+              <button v-if="!isReturn && receipt.status === 'posted' && returnableReceiptLines.length && access?.capabilities.includes('purchase_return.create') && !returning"
+                type="button" :disabled="locked" @click="returning = true">登记退供</button>
+              <button v-if="isReturn && receipt.allowed_actions.includes('purchase_return.post')" type="button" class="primary" :disabled="locked"
+                @click="makeCommand('return-post', 'purchase-returns/' + receipt.id + '/post', { expected_version: receipt.version })">退供过账</button>
+              <button v-if="receipt.allowed_actions.includes('receipt.post')" type="button" class="primary" :disabled="locked"
+                @click="makeCommand('post', 'receipts/' + receipt.id + '/post', { expected_version: receipt.version })">收货过账</button>
+            </div>
+            <ReturnDraft v-if="returning && showReturnQuantity && returnableReceiptLines.length && access?.capabilities.includes('purchase_return.create')"
+              kind="purchase" :read="read" :warehouses="warehouses" :lines="returnableReceiptLines" :disabled="locked"
+              @close="returning = false" @save="body => makeCommand('return-draft', 'purchase-returns', body)" />
+          </div>
+          <div v-if="sending || information || submissionError" class="outcome" :class="{ 'outcome-error': !!submissionError, 'outcome-ok': !sending && !submissionError && !!information }" role="status">
+            <p>{{ sending ? '正在提交单据…' : submissionError || information }}</p>
+            <button v-if="operation && !sending" type="button" :disabled="offline" @click="send(true)">重试原提交</button>
+          </div>
+        </div>
+        <div v-if="assistantOpen" class="purchase-conversation"><slot name="assistant" /></div>
       </div>
-      <DocumentProcessingHistory v-if="receipt.processing_history?.length"
-        :key="receipt.id" :events="receipt.processing_history" />
-      <button v-if="!isReturn && receipt.status === 'posted' && receipt.lines.length && access?.capabilities.includes('purchase_return.create') && !returning"
-        type="button" :disabled="locked" @click="returning = true">登记退供</button>
-      <ReturnDraft v-if="returning && !isReturn && access?.capabilities.includes('purchase_return.create')"
-        kind="purchase" :read="read" :warehouses="warehouses" :lines="receipt.lines" :disabled="locked"
-        @close="returning = false" @save="body => makeCommand('return-draft', 'purchase-returns', body)" />
-      <div v-if="isReturn && receipt.allowed_actions.includes('purchase_return.post')" class="operation-actions">
-        <button type="button" class="primary" :disabled="locked"
-          @click="makeCommand('return-post', 'purchase-returns/' + receipt.id + '/post', { expected_version: receipt.version })">退供过账</button>
-      </div>
-      <div v-if="receipt.allowed_actions.includes('receipt.post')" class="operation-actions">
-        <button type="button" class="primary" :disabled="locked" @click="makeCommand('post', 'receipts/' + receipt.id + '/post', { expected_version: receipt.version })">收货过账</button>
-      </div>
-    </div>
-    <div v-if="sending || information || submissionError" class="outcome" :class="{ 'outcome-error': !!submissionError, 'outcome-ok': !sending && !submissionError && !!information }" role="status">
-      <p>{{ sending ? '正在提交单据…' : submissionError || information }}</p>
-      <button v-if="operation && !sending" type="button" :disabled="offline" @click="send(true)">重试原提交</button>
-    </div>
-    </div>
-    <div v-if="assistantOpen" class="purchase-conversation"><slot name="assistant" /></div>
-    </div>
-    </dialog>
+    </template>
   </section>
 </template>
 
 <style scoped>
 .print-only { display: none; }
-.purchase-dialog {
-  position: fixed;
-  inset: 0;
-  width: 100%;
-  height: 100dvh;
-  max-width: none;
-  max-height: none;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: var(--surface);
-  color: var(--ink);
-  overflow: hidden;
-  overflow: clip;
-}
-.purchase-dialog[open] { display: flex; flex-direction: column; }
-.purchase-dialog-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 12px clamp(12px, 3vw, 40px);
-  border-bottom: 1px solid var(--rule);
-  background: var(--surface);
-}
+.cards-frame .table-footer { margin-top: 16px; border: 1px solid var(--rule); border-radius: var(--radius-control); }
+.compact-action { min-block-size: 34px; padding: 0 12px; font-size: 13px; flex-shrink: 0; }
 .purchase-detail-layout {
   display: grid;
-  flex: 1;
   min-height: 0;
-  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
 }
-.purchase-detail-layout.with-assistant { grid-template-columns: minmax(0, 1fr) clamp(340px, 34vw, 560px); }
-.purchase-detail-main, .purchase-conversation { min-width: 0; overflow: auto; overscroll-behavior: contain; }
-.purchase-detail-main { padding: 0 clamp(12px, 3vw, 40px) 24px; }
-.purchase-detail-main > * { max-width: 1440px; margin-inline: auto; }
-.purchase-conversation { border-inline-start: 1px solid var(--rule); scroll-padding-top: 90px; }
-.purchase-conversation :deep(.agent-panel) {
-  position: static;
-  min-height: 100%;
-  max-height: none;
-  border: 0;
-  border-radius: 0;
-  box-shadow: none;
-  overflow: visible;
-}
-.purchase-conversation :deep(.agent-header) {
-  position: sticky;
-  top: 0;
-  z-index: var(--z-sticky);
-  margin-inline: -20px;
-  padding: 10px 20px;
-  background: var(--surface);
-}
-.purchase-dialog-header h2 { margin: 0; font-size: clamp(16px, 2vw, 20px); overflow-wrap: anywhere; }
-.purchase-dialog-header button { flex: none; }
-.purchase-dialog .operation-panel { margin-top: 16px; }
-.purchase-draft, .purchase-dialog h2 { scroll-margin-top: 16px; }
-.purchase-dialog .outcome { position: sticky; bottom: 0; z-index: var(--z-sticky); }
+.purchase-detail-layout.with-assistant { grid-template-columns: minmax(0, 1fr) clamp(340px, 34vw, 560px); gap: 20px; }
+.purchase-detail-main, .purchase-conversation { min-width: 0; }
+.purchase-detail-main { display: grid; gap: 16px; }
+.purchase-order-sheet, .receipt-detail { display: grid; gap: 16px; }
+.purchase-conversation { border-inline-start: 1px solid var(--rule); padding-inline-start: 16px; }
+.purchase-draft { scroll-margin-top: 16px; }
 @media (max-width: 640px) {
   .purchase-detail-layout.with-assistant { grid-template-columns: minmax(0, 1fr); }
-  .with-assistant .purchase-detail-main, .purchase-conversation { grid-area: 1 / 1; }
-  .purchase-conversation { justify-self: end; width: min(400px, 100%); z-index: 1; background: var(--surface); }
 }
-.source-documents { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--rule); }
-.source-documents h3 { margin: 0; }
-.linked-documents { max-block-size: 24rem; margin-top: 12px; }
-.linked-documents thead { position: sticky; top: 0; z-index: 1; }
-.source-document { display: grid; justify-items: start; text-align: left; white-space: normal; overflow-wrap: anywhere; }
-.linked-documents .selected-row > th { box-shadow: inset 3px 0 var(--accent); }
-.linked-documents .selected-row .source-document:hover:not(:disabled) { background: transparent; }
-.source-quantities { margin: 0; padding-inline-start: 1.125em; }
-.package-quantity { display: block; color: var(--quiet); font-size: 12px; }
+.source-documents { margin-top: 6px; padding-top: 16px; border-top: 1px solid var(--rule); }
+.source-documents h2 { margin: 0; font-size: 16px; }
+.linked-documents { margin-top: 12px; }
+.source-quantities { margin: 0; padding-inline-start: 1.125em; font-size: 13px; color: var(--ink-soft); }
+.package-quantity { display: block; color: var(--quiet); font-size: 11px; font-weight: 400; }
 .receipt-lookup { margin: 0 0 14px; }
-.receipt-lookup > summary { width: fit-content; color: var(--accent); }
+.receipt-lookup > summary { width: fit-content; color: var(--accent); cursor: pointer; }
 .receipt-lookup > .filters { margin-top: 10px; }
 .receipt-lookup label { width: min(100%, 24rem); }
 .receipt-lookup input { width: 100%; min-width: 0; }
-.receipt-labels { margin-top: 4px; color: var(--quiet); }
+.receipt-labels { margin-top: 4px; color: var(--quiet); font-size: 13px; }
 .receipt-labels summary { cursor: pointer; }
 @media print {
   .purchasing:has(.purchase-order-sheet) > :not(.purchase-dialog),

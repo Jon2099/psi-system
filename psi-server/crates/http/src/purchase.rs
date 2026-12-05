@@ -30,6 +30,7 @@ impl From<purchase::Error> for Error {
             purchase::Error::Frozen => Self::Frozen,
             purchase::Error::ReceiptFrozen(lines) => Self::ReceiptFrozen(lines),
             purchase::Error::InspectionQtyExceeded => Self::InspectionQtyExceeded,
+            purchase::Error::InspectionTimeInFuture => Self::InspectionTimeInFuture,
             purchase::Error::SerialConflict => Self::SerialConflict,
             purchase::Error::Invalid => Self::Semantic,
             purchase::Error::Denied => Self::Denied,
@@ -41,6 +42,10 @@ impl From<purchase::Error> for Error {
             purchase::Error::Conflict => Self::Conflict,
             purchase::Error::Version => Self::Version,
             purchase::Error::State => Self::State,
+            purchase::Error::CatalogCodeDuplicate => Self::CatalogCodeDuplicate,
+            purchase::Error::CatalogStructureLocked => Self::CatalogStructureLocked,
+            purchase::Error::WarehouseInUse => Self::WarehouseInUse,
+            purchase::Error::WarehouseTimezoneInvalid => Self::WarehouseTimezoneInvalid,
             purchase::Error::Database(err) => err.into(),
         }
     }

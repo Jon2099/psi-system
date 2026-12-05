@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { ScopedRead } from './api'
 import type { Bucket } from './types'
-import { computed, onUnmounted, ref, shallowRef } from 'vue'
+import { computed, onUnmounted, ref, shallowRef, useId } from 'vue'
 import { allPages, message } from './api'
 import { quantityWithUnit } from './format'
 import { localDay, scaled } from './receiving'
@@ -11,7 +11,7 @@ interface SourceLine {
   sku_id: string
   warehouse_id: string
   sku_description: string
-  base_qty: string
+  remaining_return_qty?: string
   base_unit?: string
   lot_id?: string
   internal_no?: string
@@ -25,7 +25,10 @@ const props = defineProps<{
   disabled: boolean
 }>()
 const emit = defineEmits<{ save: [body: object], close: [] }>()
-const source = ref<SourceLine>()
+const amountId = useId()
+const remainingId = useId()
+const sourceId = ref('')
+const source = computed(() => props.lines.find(line => line.line_id === sourceId.value))
 const amount = ref('')
 const businessDate = ref('')
 const reason = ref('')
@@ -40,7 +43,7 @@ async function choose(id: string): Promise<void> {
   lookup.abort()
   lookup = new AbortController()
   const signal = lookup.signal
-  source.value = props.lines.find(line => line.line_id === id)
+  sourceId.value = id
   const line = source.value
   amount.value = line?.serial_no ? '1' : ''
   bucketId.value = ''
@@ -74,8 +77,12 @@ function save(): void {
   const line = source.value
   if (props.disabled || loading.value || !line || !businessDate.value || !reason.value.trim()) return
   const qty = scaled(amount.value.trim())
-  if (!qty || qty > (scaled(line.base_qty) ?? 0n)) {
-    error.value = '请输入大于零且不超过原单数量的基本量。'
+  if (qty === undefined || qty <= 0n) {
+    error.value = '请输入大于零的基本量。'
+    return
+  }
+  if (qty > (scaled(line.remaining_return_qty ?? '') ?? 0n)) {
+    error.value = `数量超过剩余可退量（${quantityWithUnit(line.remaining_return_qty ?? '0', line.base_unit)}）。`
     return
   }
   const bucket = buckets.value.find(row => row.bucket_id === bucketId.value)
@@ -103,7 +110,8 @@ onUnmounted(() => lookup.abort())
             <option value="">请选择原单商品</option>
             <option v-for="line in lines" :key="line.line_id" :value="line.line_id">
               {{ line.sku_description }} · {{ warehouses.get(line.warehouse_id)?.name || '仓库' }}
-              · {{ line.serial_no || line.internal_no || quantityWithUnit(line.base_qty, line.base_unit) }}
+              <template v-if="line.serial_no || line.internal_no"> · {{ line.serial_no || line.internal_no }}</template>
+              · 可退 {{ quantityWithUnit(line.remaining_return_qty ?? '0', line.base_unit) }}
             </option>
           </select>
         </label>
@@ -116,7 +124,12 @@ onUnmounted(() => lookup.abort())
           </select>
         </label>
         <label class="form-label">业务日期<input v-model="businessDate" type="date" required></label>
-        <label class="form-label">{{ label }}基本量<input v-model="amount" inputmode="decimal" :readonly="!!source?.serial_no" required></label>
+        <div class="form-label">
+          <label :for="amountId">{{ label }}基本量</label>
+          <input :id="amountId" v-model="amount" inputmode="decimal" :readonly="!!source?.serial_no" required
+            :aria-describedby="source ? remainingId : undefined" @input="error = ''">
+          <small v-if="source" :id="remainingId">剩余可退 {{ quantityWithUnit(source.remaining_return_qty ?? '0', source.base_unit) }}</small>
+        </div>
         <label class="form-label form-span">{{ label }}原因<input v-model="reason" maxlength="500" required></label>
       </div>
       <p v-if="error" role="alert" class="notice notice-danger">{{ error }}</p>

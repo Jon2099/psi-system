@@ -53,4 +53,6 @@ npm run build
 
 静态容器通过构建参数 `VITE_ACCOUNT_ISSUER` 选择独立账号签发方。若它与工作台跨域，运行时将 `WORKBENCH_ACCOUNT_ORIGIN` 设置为该 HTTPS 来源（含协议、主机与非默认端口，不含路径），使 CSP 允许 discovery 和换票。默认同源部署无需配置此项。
 
+本机 HTTPS 工作台连接另一台机器上的账号服务时，将本机确切的 HTTPS origin 通过 `PSI_ACCOUNT_ALLOWED_ORIGINS` 和 `PSI_ACCOUNT_RESUME_ORIGINS` 加入账号服务配置，并为工作台客户端登记该 origin 下的 `/auth/callback`。前者用于浏览器读取发现文档、换票和提交激活，后者用于恢复已授权会话。本机使用 `https://localhost:5173` 时，来源值也包含 `:5173`。
+
 业务域在账号服务公布 `offline_access` 时请求续期授权。请为工作台客户端登记刷新权限。如登记禁止续期，构建时设置 `VITE_BUSINESS_REFRESH=false`。访问令牌与轮换刷新票保存在当前页面内存。工作台优先在 `localStorage` 保存主体、会话和授权编号，无法写入时退回当前标签页的 `sessionStorage`。重新打开工作台后，只有账号中心的会话和授权仍有效才能恢复。共用设备使用完毕后请退出账号。经营对话按企业恢复。独立账号入口需要将 `ACCOUNT_WORKBENCH_ORIGIN` 设为工作台来源，且浏览器须允许向账号入口发送现有会话 Cookie。

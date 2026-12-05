@@ -183,6 +183,8 @@ DATABASE_URL="$PSI_MIGRATION_DATABASE_URL" cargo run --locked -p psi-migrate -- 
 
 写入使用 `Idempotency-Key` 和 `reason`。修改已有成员还需传详情里的 `expected_version`，版本冲突时 `details.current_version` 返回当前值。仓库集合不完整时，详情返回 `warehouse_ids_complete=false`。管理员仅能替换自己可完整管理的仓库集合。停用成员后保留原授权记录。[成员写入契约](docs/接口设计.md#成员写入)
 
+已有企业新增仓库后，运维可通过 `psi-migrate bootstrap-warehouse-grant ./warehouse-grant.json`，把当前没有授权记录的启用实物仓或隔离仓授给该企业的一名启用管理员。配置包含 `org_id`、`warehouse_id`、`member_id`、`expected_version`、`operator`、`reason` 和 `request_id`。命令同步更新成员版本并记录审计，同一请求可安全重试。首授成功后，管理员在成员管理页面按仓库范围转授。系统在途仓及已有授权记录的仓库不接受首授。
+
 ### 档案维护权限
 
 档案维护使用独立的 `catalog.manage` 权限。运维可通过 `psi-migrate set-capabilities ./grant.json` 替换一个成员的专项权限。配置文件包含 `org_id`、`member_id`、`expected_version`、`operator`、`reason`、`request_id` 和 `capabilities`（例如 `["catalog.manage"]`）。实际变更会递增成员版本。相同请求可安全重放，授权变更会出现在成员的 `GET /me/access` 结果中。

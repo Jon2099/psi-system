@@ -1866,6 +1866,13 @@ pub fn is_receipt_posting_request(text: &str) -> bool {
 }
 
 impl Answer {
+    pub(crate) fn has_verified_time_scope(&self) -> bool {
+        self.evidence.iter().any(|item| {
+            item.get("window").is_some_and(Value::is_object)
+                || item.get("cutoff").is_some_and(Value::is_object)
+        })
+    }
+
     pub fn clarification(text: String) -> Self {
         Self {
             text,

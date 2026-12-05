@@ -9,13 +9,14 @@
 .admin-heading, .admin-list-heading, .admin-detail-heading, .admin-page {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
 }
-.admin-heading { margin-bottom: 22px; }
+.admin-heading { margin-bottom: 18px; }
 .admin-heading > div { min-width: 0; overflow-wrap: anywhere; }
 .admin-heading .subline { margin-top: 4px; }
-.admin-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; align-items: start; }
-.admin-detail-open .admin-body:has(> .admin-list) { grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); }
+.admin-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-items: start; }
+.admin-detail-open .admin-body:has(> .admin-list) { grid-template-columns: minmax(0, 1fr); }
+.admin-detail-open .admin-list { display: none; }
 .admin-list { min-width: 0; }
-.admin-list-heading { padding: 0 0 10px; }
+.admin-list-heading { padding: 0 0 10px; justify-content: flex-end; }
 .admin-list-heading button, .admin-page button { min-height: 36px; }
 .admin-filters {
   display: flex; flex-wrap: wrap; align-items: end; gap: 10px;
@@ -40,12 +41,28 @@
 .admin-state { padding: 18px 12px; margin-top: 10px; color: var(--quiet); border-block: 1px solid var(--rule); }
 .admin-state.notice-danger { color: var(--danger-ink); }
 .admin-detail {
-  min-width: 0; padding: 16px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface-subtle);
-  overflow-wrap: anywhere;
+  min-width: 0; padding: 22px; border: 1px solid var(--rule); border-radius: var(--radius-card); background: var(--surface);
+  box-shadow: var(--shadow-card); overflow-wrap: anywhere;
 }
-.admin-detail-heading { margin-bottom: 12px; }
+.admin-detail-heading {
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--rule);
+  justify-content: flex-start;
+  gap: 12px;
+}
+.admin-detail-heading h2 { margin-right: auto; font-size: 18px; }
 .admin-detail-heading button { min-block-size: 36px; }
-.admin-detail-details { display: grid; gap: 10px; margin: 0 0 14px; }
+.admin-detail-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 12px 18px;
+  margin: 0 0 18px;
+  padding: 16px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+}
 .admin-detail-details dt { color: var(--quiet); font-size: 13px; }
 .admin-detail-details dd { margin: 2px 0 0; }
 .admin-detail-actions { display: flex; flex-wrap: wrap; gap: 8px; }

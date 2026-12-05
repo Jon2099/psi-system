@@ -122,20 +122,26 @@ onUnmounted(() => {
             <p v-if="reading" role="status" class="subline">正在读取调拨明细…</p>
             <p v-else-if="detailError" role="alert" class="notice notice-danger">{{ detailError }}</p>
             <p v-else-if="!visibleLines.length" role="status" class="subline">当前权限范围没有未到货的调拨行。</p>
-            <ul v-else class="transit-lines">
-              <li v-for="line in visibleLines" :key="line.line_id">
-                <strong>{{ line.sku_description }}</strong>
-                <span v-if="line.internal_no || line.serial_no" class="code">{{ line.internal_no || line.serial_no }}</span>
-                <p class="subline">
+            <div v-else class="card-grid transit-lines" role="region" aria-label="在途调拨明细">
+              <article v-for="line in visibleLines" :key="line.line_id" class="data-card">
+                <header class="card-head">
+                  <div>
+                    <strong>{{ line.sku_description }}</strong>
+                    <p v-if="line.internal_no || line.serial_no" class="card-meta code">{{ line.internal_no || line.serial_no }}</p>
+                  </div>
+                </header>
+                <p class="card-meta">
                   <span v-if="line.source_warehouse_id">发出仓 {{ warehouses.get(line.source_warehouse_id) || '仓库' }}</span>
-                  <span v-if="line.destination_warehouse_id">{{ line.source_warehouse_id ? ' · ' : '' }}签收仓 {{ warehouses.get(line.destination_warehouse_id) || '仓库' }}</span>
+                  <span v-if="line.destination_warehouse_id">{{ line.source_warehouse_id ? ' → ' : '' }}签收仓 {{ warehouses.get(line.destination_warehouse_id) || '仓库' }}</span>
                 </p>
-                <p class="subline">已发 {{ quantityWithUnit(line.dispatched_qty, line.base_unit) }} · 已签收 {{ quantityWithUnit(line.received_qty, line.base_unit) }}
-                  · <strong>剩余在途 {{ quantityWithUnit(line.remaining_qty, line.base_unit) }}</strong>
-                  <span v-if="line.in_transit_value_minor !== undefined"> · 在途货值 {{ yuan(line.in_transit_value_minor) }}</span>
-                </p>
-              </li>
-            </ul>
+                <dl class="card-metrics">
+                  <div><dt>已发</dt><dd class="number">{{ quantityWithUnit(line.dispatched_qty, line.base_unit) }}</dd></div>
+                  <div><dt>已签收</dt><dd class="number">{{ quantityWithUnit(line.received_qty, line.base_unit) }}</dd></div>
+                  <div><dt>剩余在途</dt><dd class="number">{{ quantityWithUnit(line.remaining_qty, line.base_unit) }}</dd></div>
+                  <div v-if="line.in_transit_value_minor !== undefined"><dt>在途货值</dt><dd class="number">{{ yuan(line.in_transit_value_minor) }}</dd></div>
+                </dl>
+              </article>
+            </div>
           </template>
         </li>
       </ul>
@@ -150,9 +156,8 @@ onUnmounted(() => {
 <style scoped>
 .transit-browser { margin-bottom: 14px; }
 .transit-browser > summary { width: fit-content; color: var(--accent); }
-.transit-orders, .transit-lines { list-style: none; padding: 0; margin: 0; }
-.transit-orders > li { border-top: 1px solid var(--rule); padding: 8px 0; }
-.transit-orders time, .transit-lines .code { margin-inline-start: 10px; }
-.transit-lines > li { padding: 12px; border-radius: 8px; margin-block: 6px; background: var(--surface-subtle); overflow-wrap: anywhere; }
-.transit-lines p { margin-bottom: 0; }
+.transit-orders { list-style: none; padding: 0; margin: 0; }
+.transit-orders > li { border-top: 1px solid var(--rule); padding: 10px 0; }
+.transit-orders time { margin-inline-start: 10px; }
+.transit-lines { margin-top: 10px; }
 </style>

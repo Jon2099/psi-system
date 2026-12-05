@@ -53,6 +53,7 @@ struct State {
     resources: BTreeMap<String, String>,
     consent_organizations: BTreeMap<uuid::Uuid, String>,
     workbench_origin: String,
+    resume_origins: Vec<String>,
     runtime: Arc<runtime::Runtime>,
     proxy_token: String,
     session_seconds: i64,
@@ -270,6 +271,12 @@ async fn main() -> Result<()> {
         "" => issuer.clone(),
         origin => https_origin(origin.into(), "ACCOUNT_WORKBENCH_ORIGIN")?,
     };
+    let mut resume_origins = vec![issuer.clone(), workbench_origin.clone()];
+    for origin in env_default("ACCOUNT_RESUME_ORIGINS", "").split_ascii_whitespace() {
+        resume_origins.push(https_origin(origin.into(), "ACCOUNT_RESUME_ORIGINS")?);
+    }
+    resume_origins.sort_unstable();
+    resume_origins.dedup();
     let resources = resources(&issuer)?;
     let configured_names = env_default("ACCOUNT_CONSENT_ORGANIZATIONS_JSON", "{}");
     let consent_organizations: BTreeMap<uuid::Uuid, String> =
@@ -310,6 +317,7 @@ async fn main() -> Result<()> {
         resources,
         consent_organizations,
         workbench_origin,
+        resume_origins,
         db,
         login_db: pool(&url, 4).await?,
         ticket_read_slots: Semaphore::new(4),
@@ -360,7 +368,13 @@ async fn main() -> Result<()> {
     let internal_state = state.clone();
     let delivery_state = state.clone();
     let resume_cors = CorsLayer::new()
-        .allow_origin(HeaderValue::from_str(&state.workbench_origin)?)
+        .allow_origin(AllowOrigin::list(
+            state
+                .resume_origins
+                .iter()
+                .map(|origin| HeaderValue::from_str(origin))
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+        ))
         .allow_credentials(true)
         .allow_methods([axum::http::Method::POST])
         .allow_headers([header::CONTENT_TYPE]);
@@ -370,10 +384,6 @@ async fn main() -> Result<()> {
         .route("/.well-known/openid-configuration", get(discovery))
         .route("/jwks", get(jwks))
         .route("/oauth/authorize", get(browser::authorize))
-        .route(
-            "/oauth/authorize/resume",
-            post(browser::resume_authorization).layer(resume_cors),
-        )
         .route("/oauth/token", post(token::token))
         .route("/oauth/revoke", post(token::revoke))
         .route(
@@ -386,6 +396,14 @@ async fn main() -> Result<()> {
         .merge(admin::routes())
         .merge(client::routes())
         .layer(cors)
+        .merge(
+            Router::new()
+                .route(
+                    "/oauth/authorize/resume",
+                    post(browser::resume_authorization),
+                )
+                .layer(resume_cors),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             trace_account_request,

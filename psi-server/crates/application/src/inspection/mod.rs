@@ -11,7 +11,7 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 pub struct Create {
     pub source_stock_line_id: Uuid,
-    pub inspected_at: DateTime<Utc>,
+    pub inspected_at: Option<DateTime<Utc>>,
     pub result: String,
     pub qualified_qty: String,
     pub quarantined_qty: String,
@@ -21,13 +21,15 @@ pub struct Create {
 }
 impl Create {
     fn validate(&self, scale: i16) -> Result<()> {
+        if self.inspected_at.is_some_and(|time| time > Utc::now()) {
+            return Err(Error::InspectionTimeInFuture);
+        }
         let positive =
             |qty: &str| psi_domain::positive_or_zero(qty, scale as u32).map_err(|_| Error::Invalid);
         let a = positive(&self.qualified_qty)?;
         let b = positive(&self.quarantined_qty)?;
         if !(a || b)
             || self.result.trim().is_empty()
-            || self.inspected_at > Utc::now()
             || self
                 .evidence_ref
                 .as_ref()
@@ -90,7 +92,7 @@ pub async fn create(pool: &PgPool, cmd: Command<'_>, input: Create) -> Result<Va
     input.validate(s.qty_scale)?;
     sqlx::query("INSERT INTO inspection(org_id,id,source_stock_line_id,sku_id,lot_id,inspector_id,inspected_at,result,
         qualified_qty,quarantined_qty,measured_temp,temperature_unit,evidence_ref)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::text::qty,$10::text::qty,$11::text::numeric,$12,$13)")
+        VALUES($1,$2,$3,$4,$5,$6,coalesce($7,clock_timestamp()),$8,$9::text::qty,$10::text::qty,$11::text::numeric,$12,$13)")
         .bind(cmd.org).bind(id).bind(input.source_stock_line_id).bind(s.sku_id).bind(s.lot_id).bind(member)
         .bind(input.inspected_at).bind(input.result).bind(input.qualified_qty).bind(input.quarantined_qty)
         .bind(input.measured_temp).bind(input.temperature_unit).bind(input.evidence_ref).execute(&mut *tx).await?;
@@ -243,7 +245,7 @@ pub async fn edit(pool: &PgPool, cmd: Command<'_>, id: Uuid, input: Edit) -> Res
         return Err(Error::Invalid);
     }
     data.validate(s.qty_scale)?;
-    sqlx::query("UPDATE inspection SET inspected_at=$3,result=$4,qualified_qty=$5::text::qty,quarantined_qty=$6::text::qty,
+    sqlx::query("UPDATE inspection SET inspected_at=coalesce($3,inspected_at),result=$4,qualified_qty=$5::text::qty,quarantined_qty=$6::text::qty,
         measured_temp=$7::text::numeric,temperature_unit=$8,evidence_ref=$9,version=version+1,reviewed_by=NULL,
         reviewed_version=NULL,reviewed_at=NULL,reviewed_dates_at=NULL WHERE org_id=$1 AND id=$2")
         .bind(cmd.org).bind(id).bind(data.inspected_at).bind(data.result).bind(data.qualified_qty).bind(data.quarantined_qty)
