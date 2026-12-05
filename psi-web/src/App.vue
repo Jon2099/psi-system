@@ -9,7 +9,7 @@ import { AgentApi, agentError } from './agent-api'
 import { AgentKeyUnavailable } from './agent-keys'
 import { businessReceiptStorage, claimBusinessReceipt, clearBusinessReceipts } from './business-receipts'
 import { businessRenewalLead } from './business-refresh'
-import { AuthorizationResumeRejected, AuthorizationWindowError, authorizeAdditional, authorizeAgent, beginLogout, forgetAuthorization, forgetPageSession, forgetRememberedAuthorizations, handleCallback, handleLogoutCallback, hasPendingLogout, logoutGeneration, logoutGenerationKey, recordLogout, rememberedAuthorizations, rememberedDomain, rememberAuthorization, rememberSession, resumeBusiness, signIn, signOut } from './auth'
+import { AuthorizationResumeRejected, AuthorizationWindowError, authorizeAdditional, authorizeAgent, beginLogout, forgetAuthorization, forgetPageSession, forgetRememberedAuthorizations, handleCallback, handleLogoutCallback, hasPendingLogout, isAuthorizationDenied, logoutGeneration, logoutGenerationKey, recordLogout, rememberedAuthorizations, rememberedDomain, rememberAuthorization, rememberSession, resumeBusiness, signIn, signOut } from './auth'
 import { uuid } from './authorization-memory'
 import { agentPath, agentPreferencesPath, issuers, serviceNames, servicePaths } from './config'
 import { resumeByNavigation } from './auth'
@@ -118,6 +118,8 @@ function canLeave(): boolean {
   return (purchasePage.value?.canLeave() ?? true) && (financePage.value?.canLeave() ?? true) && (salesPage.value?.canLeave() ?? true) && (memberPage.value?.canLeave() ?? true) && (accountPage.value?.canLeave() ?? true) && (organizationPage.value?.canLeave() ?? true) && (operationsPage.value?.canLeave() ?? true)
 }
 const notice = ref('')
+const adminAuthorizationDenied = ref(false)
+const adminAuthorizationDeniedMessage = '管理员授权未通过。你可以返回工作台。'
 const pending = ref(false)
 const logoutState = ref<'redirecting' | 'retry'>()
 const initialized = ref(false)
@@ -664,6 +666,7 @@ async function refreshDirectories(): Promise<void> {
 
 async function login(source: Domain): Promise<void> {
   pending.value = true
+  adminAuthorizationDenied.value = false
   notice.value = ''
   const active = session.signal
   try {
@@ -684,9 +687,11 @@ async function login(source: Domain): Promise<void> {
     }
   }
   catch (error) {
-    if (!active.aborted) notice.value = error instanceof AuthorizationWindowError
-      ? error.message
-      : '账号授权未完成，请重试。'
+    if (!active.aborted) {
+      adminAuthorizationDenied.value = source === 'account' && isAuthorizationDenied(error)
+      notice.value = adminAuthorizationDenied.value ? adminAuthorizationDeniedMessage
+        : error instanceof AuthorizationWindowError ? error.message : '账号授权未完成，请重试。'
+    }
   }
   finally {
     pending.value = false
@@ -823,6 +828,12 @@ onMounted(async () => {
     organizationAdminPage.value = location.pathname === organizationAdminPath
     if (missingPage.value) return
     if (result) {
+      if ('accountDenied' in result) {
+        if (isAccountAdminPath(location.pathname)) domain.value = 'account'
+        adminAuthorizationDenied.value = true
+        notice.value = adminAuthorizationDeniedMessage
+        return
+      }
       rememberSession(result.domain)
       rememberAuthorization(result.domain, result.credential)
       credentials.value = { [result.domain]: result.credential }
@@ -1070,8 +1081,10 @@ const writeOrganizations = scopedWriter('account', 'psi')
           <button type="button" class="primary welcome-cta welcome-cta-wide" @click="logout">重试统一退出</button>
         </div>
         <div v-else-if="initialized && !logoutState" class="actions welcome-actions">
+          <a v-if="inAccess && availableDomains.length" href="/" class="welcome-cta"
+            :class="{ primary: adminAuthorizationDenied }">返回工作台</a>
           <button v-for="(item, index) in visibleLoginDomains" :key="item" type="button" :disabled="pending"
-            class="welcome-cta" :class="{ primary: index === 0 }" @click="login(item)">
+            class="welcome-cta" :class="{ primary: index === 0 && !adminAuthorizationDenied }" @click="login(item)">
             <svg v-if="item === 'psi'" class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5M12 22V12" /></svg>
             <svg v-else class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M2 10h20" /></svg>
             <span>{{ item === 'account' ? (locationIsAccountDirectory ? '登录账号运维后台' : '登录超级管理员后台') : '登录' + serviceNames[item] }}</span>
@@ -1110,6 +1123,7 @@ const writeOrganizations = scopedWriter('account', 'psi')
               ? (organizationAdminPage ? '请授权访问企业管理。' : '请授权访问账号运维。') : '当前工作台尚未启用管理员服务。') }}</p>
             <button v-if="credentials.account && !accountAccessPending" type="button" @click="accountAccessRefresh++">重新核对权限</button>
             <button v-else-if="!credentials.account && servicePaths.account" type="button" :disabled="pending" @click="login('account')">{{ organizationAdminPage ? '授权企业管理' : '授权账号运维' }}</button>
+            <a v-if="adminAuthorizationDenied && availableDomains.length" href="/">返回工作台</a>
             </template>
           </div>
         </template>

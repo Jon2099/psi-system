@@ -12,6 +12,10 @@ import { authorizationMemory, uuid } from './authorization-memory'
 export class AuthorizationWindowError extends Error {}
 export class AuthorizationResumeRejected extends Error {}
 
+export function isAuthorizationDenied(error: unknown): boolean {
+  return error instanceof oauth.AuthorizationResponseError && error.error === 'access_denied'
+}
+
 type Identity = Pick<Credential, 'subject' | 'sessionId' | 'loginName'>
 
 interface Authorization {
@@ -206,7 +210,7 @@ async function exchange(flow: Authorization, url: URL): Promise<Credential> {
   })
 }
 
-export async function handleCallback(): Promise<{ domain: Domain, credential: Credential } | null> {
+export async function handleCallback(): Promise<{ domain: Domain, credential: Credential } | { accountDenied: true } | null> {
   const url = new URL(location.href)
   if (url.pathname !== callbackPath) return null
   history.replaceState(null, '', '/')
@@ -225,13 +229,18 @@ export async function handleCallback(): Promise<{ domain: Domain, credential: Cr
   if (destination.origin === location.origin && isWorkbenchPath(destination.pathname)) {
     history.replaceState(null, '', destination)
   }
-  const credential = await exchange(flow, url).catch((error: unknown) => {
+  let credential: Credential
+  try {
+    credential = await exchange(flow, url)
+  }
+  catch (error) {
     if (flow.resume && error instanceof oauth.AuthorizationResponseError
       && ['access_denied', 'consent_required', 'login_required'].includes(error.error)) {
       grants.forget(domain, flow.resume.grantId)
     }
+    if (domain === 'account' && isAuthorizationDenied(error)) return { accountDenied: true }
     throw error
-  })
+  }
   if (flow.resume && (credential.subject !== flow.resume.subject || credential.sessionId !== flow.resume.sessionId)) {
     grants.forget(domain, flow.resume.grantId)
     throw new AuthorizationResumeRejected()
