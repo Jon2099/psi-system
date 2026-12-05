@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn inherited_inventory_scope_is_not_parsed_as_a_new_warehouse_name() {
+    let warehouse = Uuid::new_v4();
+    let product = Uuid::new_v4();
+    let input: Input = serde_json::from_value(json!({
+        "text": "同一仓库和商品，只看昨天的净报损。"
+    }))
+    .unwrap();
+    let mut plan = Plan::empty(
+        Some(Intent::Loss),
+        Filters {
+            warehouse_ids: vec![warehouse],
+            sku_ids: vec![product],
+            ..Filters::default()
+        },
+    );
+    plan.uses_previous = true;
+    plan.bind_inventory(&input, false);
+    assert!(plan.clarification.is_none());
+    assert_eq!(plan.filters.warehouse_ids, [warehouse]);
+    assert_eq!(plan.filters.sku_ids, [product]);
+}
+
+#[test]
 fn tool_schemas_publish_the_runtime_enum_and_uuid_constraints() {
     for tool in Tool::ALL {
         assert_eq!(Tool::by_name(tool.name()), Some(tool));

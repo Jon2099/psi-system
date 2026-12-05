@@ -228,7 +228,7 @@ export function runError(code?: string): string {
     case 'HISTORY_CHANGED': return '查询期间会话历史发生变化，请重新提问。'
     case 'HISTORY_REFERENCE_UNAVAILABLE': return '这条历史查询已不可用，请重新选择。'
     case 'CLARIFICATION_CHANGED': return '查询条件已更新，请刷新后重新选择。'
-    case 'CONTENT_BLOCKED': return '请调整提问内容后重试。'
+    case 'CONTENT_BLOCKED': return '本次查询结果无法显示。你可以换个问法或调整查询条件后重试。'
     case 'CONTENT_POLICY_UNAVAILABLE': return '内容检查暂不可用，请稍后重试。'
     case 'AUTHORIZATION_REQUIRED': return '本轮授权已失效，请重新授权后再次提问。'
     case 'RUN_DEADLINE': return '本轮查询已超时，请重新提问。'

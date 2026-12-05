@@ -208,6 +208,18 @@ impl IntentOutput {
 
     /// Resolve both continuation responses against the same business plan.
     pub(crate) fn resolve_followup(mut self, input: &Input, prior: Option<&Plan>) -> Self {
+        let inventory_scope_topic = (input.context.reference.is_none()
+            && prior.is_some_and(|plan| plan.intent.is_some_and(Intent::inventory)))
+        .then(|| business::same_inventory_scope_query(&input.text))
+        .flatten()
+        .and_then(business::classify)
+        .filter(|intent| intent.inventory())
+        .filter(|_| {
+            matches!(
+                self.intent,
+                None | Some(IntentDecision::Assistant(AssistantIntent::ContinueQuery))
+            ) || matches!(self.intent, Some(IntentDecision::Business(intent)) if intent.inventory())
+        });
         let inherits_batch = matches!(
             self.intent,
             Some(IntentDecision::Business(Intent::Lot | Intent::RecallReason))
@@ -223,7 +235,7 @@ impl IntentOutput {
                         .is_some_and(|reference| reference.kind == ReferenceKind::Lot)
             });
         if input.start_new_task
-            || self.followup == Some(false) && !inherits_batch
+            || self.followup == Some(false) && !inherits_batch && inventory_scope_topic.is_none()
             || input.context.payment_statement.is_some()
             || matches!(self.intent, Some(IntentDecision::Assistant(intent))
                 if intent != AssistantIntent::ContinueQuery)
@@ -243,7 +255,7 @@ impl IntentOutput {
             }
             return self;
         };
-        if !self.is_continuation() && !inherits_batch {
+        if !self.is_continuation() && !inherits_batch && inventory_scope_topic.is_none() {
             return self;
         }
         let compatible =
@@ -283,7 +295,9 @@ impl IntentOutput {
             }
             _ => topic.filter(|candidate| intent.inventory() && candidate.inventory()),
         };
-        self.intent = Some(IntentDecision::Business(inventory_intent.unwrap_or(intent)));
+        self.intent = Some(IntentDecision::Business(
+            inventory_scope_topic.or(inventory_intent).unwrap_or(intent),
+        ));
         self.followup = Some(true);
         self
     }
@@ -1556,6 +1570,26 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn explicit_same_warehouse_and_product_keeps_the_prior_inventory_scope() {
+        let prior = Plan::empty(Some(Intent::InventoryAndLoss), business::Filters::default());
+        let result = |text, new_task| {
+            let input =
+                serde_json::from_value(json!({"text":text,"start_new_task":new_task})).unwrap();
+            let output: IntentOutput =
+                serde_json::from_value(json!({"intent":"loss","followup":false})).unwrap();
+            output.resolve_followup(&input, Some(&prior))
+        };
+        let followup = result("同一仓库和商品，只看昨天的报损。", false);
+        assert!(followup.is_continuation());
+        assert_eq!(
+            followup.intent,
+            Some(IntentDecision::Business(Intent::Loss))
+        );
+        assert!(!result("同一仓库和商品，只看昨天的报损。", true).is_continuation());
+        assert!(!result("查昨天的报损。", false).is_continuation());
+    }
 
     #[test]
     fn followup_resolution_preserves_the_model_action_and_scope_boundaries() {

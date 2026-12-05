@@ -959,8 +959,15 @@ impl Plan {
 
     fn bind_inventory(&mut self, input: &Input, choosing: bool) {
         let input_text = input.text.trim();
-        let explicit_warehouse = input.context.warehouse_scope().is_some();
-        let explicit_sku = input.context.product_scope().is_some();
+        let repeated_scope = self
+            .uses_previous
+            .then(|| same_inventory_scope_query(input_text))
+            .flatten();
+        let input_text = repeated_scope.unwrap_or(input_text);
+        let explicit_warehouse = input.context.warehouse_scope().is_some()
+            || repeated_scope.is_some() && self.filters.warehouse_scope().is_some();
+        let explicit_sku = input.context.product_scope().is_some()
+            || repeated_scope.is_some() && self.filters.product_scope().is_some();
         let question = NAMED_FILTER.replace_all(input_text, " ");
         let ids = input_ids(&question);
         let raw_id = (ids.len() == 1).then(|| *ids.first().unwrap());
@@ -1446,6 +1453,18 @@ pub fn classify(text: &str) -> Option<Intent> {
     } else {
         return None;
     })
+}
+
+pub(crate) fn same_inventory_scope_query(text: &str) -> Option<&str> {
+    ["同一仓库和商品", "同一个仓库和商品", "同一仓库、同一商品"]
+        .iter()
+        .find_map(|prefix| {
+            text.trim()
+                .strip_prefix(prefix)?
+                .trim_start()
+                .strip_prefix(['，', ','])
+                .map(str::trim_start)
+        })
 }
 
 pub fn is_followup(text: &str) -> bool {

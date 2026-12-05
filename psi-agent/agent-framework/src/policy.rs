@@ -90,7 +90,14 @@ pub struct Review<'a, Org> {
 fn normalized(text: &str) -> String {
     text.nfkc()
         .filter(|c| {
-            !c.is_whitespace() && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')
+            !c.is_whitespace()
+                && !matches!(
+                    *c,
+                    '\u{ad}' | '\u{61c}' | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                )
         })
         .map(|c| c.to_ascii_lowercase())
         .collect()
@@ -305,6 +312,18 @@ impl<Org: Ord> Review<'_, Org> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_invisible_formatting_in_policy_matching() {
+        let rules = Rules::<String>::compile(br#"{"version":1,"terms":["test marker"]}"#).unwrap();
+        let check = rules.review("test".into());
+        let on_match = |_: &str, _: Action| {};
+        for formatting in ['\u{ad}', '\u{61c}', '\u{180e}', '\u{202d}', '\u{2067}'] {
+            let decorated = format!("test{formatting}marker");
+            assert_eq!(check.check(&decorated, &on_match), Err(Error::Blocked));
+        }
+        assert_eq!(check.check("test maker", &on_match), Ok(()));
+    }
 
     #[test]
     fn rules_for_an_opaque_organization_stay_scoped() {
