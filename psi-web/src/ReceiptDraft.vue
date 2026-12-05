@@ -223,9 +223,8 @@ function submit(): void {
     if (product.tracking_mode === 'lot') {
       const batch = row.lot.trim()
       if (row.prior) {
-        if (row.existingLot) line.lot_id = row.existingLot.id
-        else if (/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(batch)) line.lot_id = batch
-        else { fail('请选择已有批次，或输入完整批次 ID。'); return }
+        if (!row.existingLot) { fail('请选择已有批次。'); return }
+        line.lot_id = row.existingLot.id
       }
       else {
         if (!batch) { fail('请输入内部批号。'); return }
@@ -310,12 +309,8 @@ function submit(): void {
             <label class="form-toggle"><input v-model="row.prior" type="checkbox" @change="switchBatchMode(row)">沿用已有批次</label>
             <template v-if="row.prior">
               <CatalogueSelect :key="row.source" :model-value="row.existingLot" label="已有批次" resource="lots"
-                :sku-id="sourceMap.get(row.source)?.sku_id" :read="read" :locked="locked" :optional="!!row.lot.trim()"
+                :sku-id="sourceMap.get(row.source)?.sku_id" :read="read" :locked="locked"
                 class="form-span" @update:model-value="selected => chooseBatch(row, selected)" />
-              <details class="form-span">
-                <summary>使用批次 ID</summary>
-                <label class="form-label">已有批次 ID<input v-model="row.lot" autocomplete="off" @input="row.existingLot = undefined"></label>
-              </details>
             </template>
             <template v-else>
               <label class="form-label">内部批号<input v-model="row.lot" autocomplete="off" required></label>

@@ -8,7 +8,7 @@ import { newIdempotencyKey } from './idempotency'
 import AdminDirectory from './AdminDirectory.vue'
 
 interface AccountRow { sub: string, login_name: string, status: 'active' | 'disabled', created_at: string }
-interface Account extends AccountRow { issuer: string, activated_at: string | null, version: number }
+interface Account extends AccountRow { activated_at: string | null, version: number }
 interface Ticket { ticket?: string, delivery_ref?: string, expires_at: string }
 type Action = 'create' | 'activate' | 'reset' | 'rename' | 'disable' | 'enable'
 interface Command { action: Action, id: string, path: string, method: 'POST' | 'PUT', key: string, body: string }
@@ -222,6 +222,18 @@ async function copyTicket() {
   catch { showError('无法复制，请选中票据正文手动复制。') }
 }
 
+async function copyBindingNumber() {
+  const current = account.value
+  if (!current) return
+  try {
+    await navigator.clipboard.writeText(current.sub)
+    if (account.value === current) feedback.value = '已复制成员绑定编号。'
+  }
+  catch {
+    if (account.value === current) showError('未能复制成员绑定编号，请重试。')
+  }
+}
+
 defineExpose({ canLeave })
 onMounted(() => { if (canRead.value) void load() })
 onUnmounted(() => { life.abort(); closeDetail() })
@@ -249,9 +261,9 @@ onUnmounted(() => { life.abort(); closeDetail() })
     </template>
     <div class="table-scroll admin-table" role="region" aria-label="账号目录" tabindex="0">
       <table>
-        <thead><tr><th scope="col">登录名 / 主体标识</th><th scope="col">状态</th><th scope="col" class="admin-secondary-column">创建时间</th><th scope="col"><span class="visually-hidden">操作</span></th></tr></thead>
+        <thead><tr><th scope="col">登录名</th><th scope="col">状态</th><th scope="col" class="admin-secondary-column">创建时间</th><th scope="col"><span class="visually-hidden">操作</span></th></tr></thead>
         <tbody><tr v-for="row in page?.items" :key="row.sub" :class="{ 'selected-row': id === row.sub }">
-          <th scope="row"><bdi>{{ row.login_name }}</bdi><div class="admin-id">{{ row.sub }}</div></th>
+          <th scope="row"><bdi>{{ row.login_name }}</bdi></th>
           <td><span class="admin-status" :data-status="row.status">{{ row.status === 'active' ? '启用' : '停用' }}</span></td>
           <td class="admin-secondary-column"><time :datetime="row.created_at">{{ displayLocalTime(row.created_at) }}</time></td>
           <td class="admin-row-action"><button type="button" class="text-button" :aria-label="`查看账号 ${row.login_name}`" :disabled="locked" @click="open(row.sub)">查看</button></td>
@@ -279,14 +291,12 @@ onUnmounted(() => { life.abort(); closeDetail() })
         <dl class="admin-detail-details">
           <div><dt>登录名</dt><dd><bdi>{{ account.login_name }}</bdi></dd></div>
           <div><dt>状态</dt><dd><span class="admin-status" :data-status="account.status === 'disabled' ? 'disabled' : account.activated_at ? 'active' : 'pending'">{{ account.status === 'disabled' ? '已停用' : account.activated_at ? '已激活' : '待激活' }}</span></dd></div>
-          <div><dt>主体标识</dt><dd class="admin-id">{{ account.sub }}</dd></div>
-          <div><dt>签发方</dt><dd>{{ account.issuer }}</dd></div>
           <div><dt>创建时间</dt><dd><time :datetime="account.created_at">{{ displayLocalTime(account.created_at) }}</time></dd></div>
           <div><dt>激活时间</dt><dd><time v-if="account.activated_at" :datetime="account.activated_at">{{ displayLocalTime(account.activated_at) }}</time><span v-else>—</span></dd></div>
-          <div><dt>版本</dt><dd>{{ account.version }}</dd></div>
         </dl>
         <div v-if="!loadingDetail" class="admin-detail-actions">
           <button v-for="item in availableActions" :key="item" type="button" @click="start(item)">{{ titles[item] }}</button>
+          <button type="button" class="quiet" @click="copyBindingNumber">复制成员绑定编号</button>
         </div>
       </template>
       <div v-if="ticket" class="admin-ticket">

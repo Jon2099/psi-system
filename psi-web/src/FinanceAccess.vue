@@ -3,17 +3,15 @@ import type { Context } from './agent-api'
 import type { ScopedRead, Write } from './api'
 import type { Access } from './types'
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { ApiError, message } from './api'
+import { message } from './api'
 import { yuan } from './format'
 import PurchasePayment from './PurchasePayment.vue'
-import FinanceRequestAudit from './FinanceRequestAudit.vue'
 import { navigate } from './navigation'
 
 const props = defineProps<{ read: ScopedRead, write: Write, readOrder?: ScopedRead, payoutOrder?: string, agentEnabled?: boolean }>()
 const emit = defineEmits<{ ask: [value: { context: Context, label: string }, trigger: HTMLButtonElement], openSource: [href: string] }>()
 interface Instruction {
   instruction_id: string
-  request_id?: string
   kind: string
   status: string
   currency: string
@@ -38,8 +36,6 @@ const instructionId = ref(new URLSearchParams(location.search).get('instruction'
 const normalizedInstructionId = computed(() => instructionId.value.trim().toLowerCase())
 const instruction = shallowRef<Instruction>()
 const instructionError = ref('')
-const instructionRequestId = ref('')
-const copyStatus = ref('')
 const readingInstruction = ref(false)
 let instructionRequest = new AbortController()
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
@@ -68,8 +64,6 @@ function clearInstruction(): void {
   instructionRequest.abort()
   instruction.value = undefined
   instructionError.value = ''
-  instructionRequestId.value = ''
-  copyStatus.value = ''
   readingInstruction.value = false
 }
 
@@ -90,7 +84,7 @@ async function loadInstruction(): Promise<void> {
   const signal = instructionRequest.signal
   const id = normalizedInstructionId.value
   if (!uuid.test(id)) {
-    instructionError.value = '请输入有效的资金指令 ID。'
+    instructionError.value = '请输入有效的资金指令编号。'
     return
   }
   readingInstruction.value = true
@@ -98,7 +92,6 @@ async function loadInstruction(): Promise<void> {
     const item = await props.read<Instruction>(`fund-instructions/${id}`, signal, { include_channel: 'true' })
     signal.throwIfAborted()
     instruction.value = item
-    instructionRequestId.value = item.request_id ?? ''
     const url = new URL(location.href)
     url.searchParams.set('instruction', id)
     navigate(url)
@@ -106,7 +99,6 @@ async function loadInstruction(): Promise<void> {
   catch (error) {
     if (!signal.aborted) {
       instructionError.value = message(error)
-      if (error instanceof ApiError) instructionRequestId.value = error.requestId ?? ''
     }
   }
   finally { if (!signal.aborted) readingInstruction.value = false }
@@ -115,18 +107,6 @@ async function loadInstruction(): Promise<void> {
 async function openOriginal(id: string): Promise<void> {
   instructionId.value = id
   await loadInstruction()
-}
-
-async function copyRequestId(): Promise<void> {
-  const id = instructionRequestId.value
-  if (!id) return
-  try {
-    await navigator.clipboard.writeText(id)
-    if (instructionRequestId.value === id) copyStatus.value = '已复制报障编号。'
-  }
-  catch {
-    if (instructionRequestId.value === id) copyStatus.value = '请选择编号文字后复制。'
-  }
 }
 
 function instructionAmount(amount: string, currency: string): string {
@@ -226,7 +206,7 @@ watch(() => props.payoutOrder, (order) => {
     <template v-else-if="instruction">
       <header class="subpage-bar">
         <div class="subpage-leading">
-          <button type="button" class="subpage-back" @click="instruction = undefined; instructionRequestId = ''; copyStatus = ''">← 返回财务权限</button>
+          <button type="button" class="subpage-back" @click="clearInstruction">← 返回财务权限</button>
           <div class="subpage-title">
             <h1>资金指令 <span class="code">{{ instruction.instruction_id }}</span></h1>
           </div>
@@ -236,11 +216,6 @@ watch(() => props.payoutOrder, (order) => {
           label: (instructionKinds[instruction.kind] || '资金') + '指令 ' + instruction.instruction_id,
         }, $event.currentTarget as HTMLButtonElement)">问这张单</button>
       </header>
-      <div v-if="instructionRequestId" class="instruction-request-reference">
-        <span>报障编号 <code>{{ instructionRequestId }}</code></span>
-        <button type="button" class="quiet" @click="copyRequestId">复制报障编号</button>
-        <span v-if="copyStatus" role="status">{{ copyStatus }}</span>
-      </div>
       <dl class="detail-grid">
         <div><dt>已读取指令号</dt><dd class="code">{{ instruction.instruction_id }}</dd></div>
         <div><dt>类型</dt><dd>{{ instructionKinds[instruction.kind] || instruction.kind }}</dd></div>
@@ -293,24 +268,16 @@ watch(() => props.payoutOrder, (order) => {
       <section v-if="agentEnabled || instructionId || canReadInstructions" class="operation-panel">
         <h2>资金指令</h2>
         <form class="filters" @submit.prevent="loadInstruction">
-          <label>指令 ID <input v-model="instructionId" class="code" size="38" placeholder="输入 36 位资金指令 UUID" autocomplete="off"
+          <label>资金指令编号 <input v-model="instructionId" class="code" size="38" autocomplete="off"
             :disabled="!canReadInstructions" :aria-describedby="!canReadInstructions ? 'finance-instruction-access' : undefined" required></label>
           <button type="submit" :disabled="loading || !canReadInstructions || readingInstruction">读取当前原单</button>
         </form>
         <p v-if="!canReadInstructions" id="finance-instruction-access" class="subline">当前岗位没有查看资金指令的权限。</p>
         <p v-if="instructionError" role="alert" class="notice notice-danger">{{ instructionError }}</p>
-        <div v-if="instructionRequestId" class="instruction-request-reference">
-          <span>报障编号 <code>{{ instructionRequestId }}</code></span>
-          <button type="button" class="quiet" @click="copyRequestId">复制报障编号</button>
-          <span v-if="copyStatus" role="status">{{ copyStatus }}</span>
-        </div>
       </section>
-      <FinanceRequestAudit v-if="data?.roles.includes('admin')" :read="read" />
     </template>
   </section>
 </template>
 
 <style scoped>
-.instruction-request-reference { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 8px; font-size: 13px; }
-.instruction-request-reference code { margin-inline-start: 4px; overflow-wrap: anywhere; }
 </style>

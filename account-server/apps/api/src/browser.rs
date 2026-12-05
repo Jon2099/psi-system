@@ -159,11 +159,8 @@ button:active,.btn:active{transform:scale(.985)}\
 .alert{padding:10px 12px;border-radius:8px;background:var(--danger-bg);border:1px solid var(--danger-border);color:var(--danger-ink);font-size:13px}\
 .summary{display:grid;gap:10px;padding:14px;border-radius:10px;background:var(--surface-subtle);border:1px solid var(--rule);font-size:13px}\
 .summary p{color:var(--ink-soft);overflow-wrap:anywhere}\
-.code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--ink)}\
 .scopes{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}\
 .scope{display:inline-block;padding:2px 8px;border-radius:5px;background:var(--surface);border:1px solid var(--rule);color:var(--ink)}\
-.access-details summary{cursor:pointer;color:var(--ink-soft)}\
-.access-details .code{margin-top:6px;overflow-wrap:anywhere}\
 @media (max-width:460px){main{padding:22px 18px 24px}.btn-group{grid-template-columns:1fr}}\
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}";
 
@@ -582,7 +579,9 @@ fn consent_content(
     organization: Option<&str>,
 ) -> String {
     let application = match (request.client_id.as_str(), client_name) {
-        (id @ ("psi-web" | "psi-mac-dev-web"), name) if id == name => "PSI 进销存工作台",
+        (id @ ("psi-web" | "psi-mac-dev-web" | "psi-pi-web"), name) if id == name => {
+            "PSI 进销存工作台"
+        }
         (_, name) => name,
     };
     let resource = match request.audience.as_str() {
@@ -596,12 +595,8 @@ fn consent_content(
         .org_id
         .map(|_| match organization {
             Some(name) => format!("<p>授权企业 <strong>{}</strong></p>", escaped(name)),
-            None => "<p>为应用所选企业授权。请在技术详情核对企业标识。</p>".into(),
+            None => "<p>为应用当前选择的企业授权。如需核对企业名称，请返回应用查看。</p>".into(),
         })
-        .unwrap_or_default();
-    let org_id = request
-        .org_id
-        .map(|id| format!("<p>企业标识 {id}</p>"))
         .unwrap_or_default();
     let renewal = if request.scopes.iter().any(|s| s == "offline_access") {
         "<p>应用可在账号会话有效期内自动续期。退出账号中心或撤销授权后需重新授权。</p>"
@@ -615,40 +610,44 @@ fn consent_content(
         .collect::<String>();
     format!(
         "<p class=\"desc\">允许 <strong>{}</strong> 使用 <strong>{resource}</strong>。</p>\
-        <div class=\"summary\">{org}<div><span>权限范围</span><div class=\"scopes\">{scopes}</div></div>{renewal}\
-        <details class=\"access-details\"><summary>技术详情</summary><div class=\"code\">\
-        <p>应用标识 {}</p><p>服务标识 {}</p>{org_id}<p>权限标识 {}</p></div></details></div>\
+        <div class=\"summary\">{org}<div><span>权限范围</span><div class=\"scopes\">{scopes}</div></div>{renewal}</div>\
         <div class=\"btn-group\"><button type=\"submit\" name=\"decision\" value=\"allow\" class=\"primary\">同意</button>\
         <button type=\"submit\" name=\"decision\" value=\"deny\">拒绝</button></div>",
         escaped(application),
-        escaped(&request.client_id),
-        escaped(&request.audience),
-        escaped(&request.scopes.join("、")),
     )
 }
 
 #[test]
-fn consent_renders_business_labels_before_technical_details() {
+fn consent_renders_only_business_labels() {
     let request: Authorization = serde_json::from_value(json!({
         "audience": crate::delegation::ROOT,
-        "client_id": "psi-mac-dev-web",
+        "client_id": "psi-pi-web",
         "redirect_uri": "https://workbench.example/auth/callback",
         "state": "state", "nonce": "nonce", "challenge": "challenge",
         "scopes": ["openid", "offline_access", "psi.order.read", "finance.items.read"],
         "org_id": "ec55c332-1c5c-4a64-a47f-ad5dad23fd0d"
     }))
     .unwrap();
-    let html = consent_content(&request, "psi-mac-dev-web", Some("甲企业 <测试>"));
-    let (visible, details) = html.split_once("<details").unwrap();
-    assert!(visible.contains("PSI 进销存工作台"));
-    assert!(visible.contains("甲企业 &lt;测试&gt;"));
-    assert!(visible.contains("查看采购和销售订单"));
-    assert!(visible.contains("查看应收应付"));
-    assert!(visible.contains("在账号会话有效期内自动续期"));
-    assert!(!visible.contains("psi.order.read"));
-    assert!(details.contains("psi.order.read"));
-    assert!(details.contains("ec55c332-1c5c-4a64-a47f-ad5dad23fd0d"));
-    assert!(consent_content(&request, "工作台", None).contains("请在技术详情核对企业标识"));
+    let html = consent_content(&request, "psi-pi-web", Some("甲企业 <测试>"));
+    for label in [
+        "PSI 进销存工作台",
+        "甲企业 &lt;测试&gt;",
+        "查看采购和销售订单",
+        "查看应收应付",
+        "在账号会话有效期内自动续期",
+    ] {
+        assert!(html.contains(label), "{label}");
+    }
+    for internal in [
+        "<details",
+        "psi-pi-web",
+        crate::delegation::ROOT,
+        "psi.order.read",
+        "ec55c332-1c5c-4a64-a47f-ad5dad23fd0d",
+    ] {
+        assert!(!html.contains(internal), "{internal}");
+    }
+    assert!(consent_content(&request, "工作台", None).contains("请返回应用查看"));
 }
 
 #[test]

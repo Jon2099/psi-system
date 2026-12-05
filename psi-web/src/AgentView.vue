@@ -205,20 +205,16 @@ const conditionNames: Record<QueryCondition, string> = {
   product: '商品', grouping: '分组方式', ranking: '排行方式', reference: '查询对象', payment_statement: '渠道账单',
 }
 const conditionSourceNames: Record<ConditionSource, string> = {
-  message: '本轮指定', inherited: '沿用历史查询', preference: '个人偏好', default: '系统默认', model: '模型识别',
+  message: '本轮指定', inherited: '沿用历史查询', preference: '个人偏好', default: '系统默认', model: '自动识别',
 }
 const statusText = { queued: '正在排队', running: '正在核对', completed: '已完成', clarification: '需要确认', failed: '查询失败', cancelled: '已停止' }
 const detailLabels: Record<string, string> = {
   doc_no: '单据编号', doc_kind: '单据类型', posted_at: '过账时间', warehouse_id: '仓库',
   base_unit: '单位', delta_qty: '数量变化', delta_value_minor: '货值变化（元）',
   internal_no: '批次编号', loss_reason_code: '报损原因', quality: '库存状态',
-  doc_line_id: '单据行引用', original_line_id: '原单行引用',
-  item_id: '往来行', posting_id: '过账凭证', line_id: '源单行', allocation_id: '核销记录',
-  partner_name: '往来单位', partner_id: '往来单位编号', original_item_id: '原往来行',
-  settlement_id: '付款凭证', reverses_allocation_id: '原核销记录', entry_type: '凭证类型',
+  partner_name: '往来单位', entry_type: '凭证类型',
   original_minor: '原额（元）', applied_minor: '已核销（元）', unapplied_minor: '未核销（元）',
   amount_minor: '金额（元）', item_count: '往来笔数', source: '资金来源', direction: '方向', status: '状态',
-  debit: '借方依据', credit: '贷方依据',
 }
 const financeValues: Record<string, string> = {
   bank: '银行', cash: '现金', payment: '渠道', reversal: '冲销',
@@ -249,7 +245,7 @@ function evidenceBySource(entries: Evidence[]): Map<string, Evidence[]> {
 
 function evidenceLabel(item: Evidence, entries: Evidence[]): string {
   if (item.display_label) return item.display_label
-  const label = evidenceNames[item.tool || ''] || sourceNames[item.source] || item.source
+  const label = evidenceNames[item.tool || ''] || sourceNames[item.source] || '业务快照'
   if (item.source !== 'finance-server' || !item.views.includes('detail')) return label
   const related = entries.filter(entry => entry.source === item.source && entry.tool === item.tool && entry.views.includes('detail'))
   return related.length > 1 ? `${label} ${related.findIndex(entry => entry.evidence_id === item.evidence_id) + 1}` : label
@@ -261,9 +257,6 @@ function factLabel(label: string, id: string, entries: Evidence[]): string {
 }
 
 const evidenceMetrics = ['delta_qty', 'delta_value_minor', 'original_minor', 'applied_minor', 'unapplied_minor', 'amount_minor']
-const evidenceReferences = new Set(['doc_line_id', 'original_line_id', 'item_id', 'posting_id', 'line_id', 'allocation_id',
-  'partner_id', 'original_item_id',
-  'settlement_id', 'reverses_allocation_id', 'debit', 'credit'])
 const evidenceCards = computed(() => (evidence.value?.page?.items ?? []).flatMap((row, index) => {
   const available = Object.keys(detailLabels).filter(key => row[key] !== undefined && row[key] !== null && row[key] !== '')
   const href = rowRecord(row)
@@ -281,8 +274,7 @@ const evidenceCards = computed(() => (evidence.value?.page?.items ?? []).flatMap
   })
   return [{
     index, title, href, metrics,
-    fields: fields.filter(key => !evidenceMetrics.includes(key) && !evidenceReferences.has(key)).map(format),
-    references: fields.filter(key => evidenceReferences.has(key)).map(format),
+    fields: fields.filter(key => !evidenceMetrics.includes(key)).map(format),
   }]
 }))
 const evidenceTitle = computed(() => {
@@ -295,7 +287,7 @@ const evidenceTitle = computed(() => {
     const entries = turns.value.find(turn => turn.run_id === run)?.answer?.evidence ?? []
     return `${evidenceLabel(item, entries)} · 明细`
   }
-  return `${sourceNames[item.source] ?? item.source}${item.source === 'finance-server' ? '证据明细' : '快照明细'}`
+  return `${sourceNames[item.source] ?? '业务'}${item.source === 'finance-server' ? '证据明细' : '快照明细'}`
 })
 function longResult(answer: NonNullable<Turn['answer']>): boolean {
   const maxInlineItems = 6
@@ -310,7 +302,7 @@ const resultOpen = computed(() => !!visibleResult.value || !!evidence.value)
 const warehouseNames = computed(() => new Map(warehouses.value.map(item => [item.id, item.name])))
 function evidenceWarehouseScope(item: Evidence): string {
   const names = item.warehouse_ids?.map(id =>
-    item.warehouse_labels?.find(label => label.id === id)?.name || warehouseNames.value.get(id) || id) || []
+    item.warehouse_labels?.find(label => label.id === id)?.name || warehouseNames.value.get(id) || '仓库') || []
   const prefix = item.group_by === 'warehouse' ? '仓库分项'
     : item.warehouse_scope === 'enterprise' ? '企业全仓'
       : names.length === 1 ? '仓库' : '可见仓合计'
@@ -328,13 +320,9 @@ function cutoffLabel(cutoff: NonNullable<Evidence['cutoff']>): string {
 }
 
 function cell(key: string, value: unknown): string {
-  if ((key === 'debit' || key === 'credit') && value && typeof value === 'object') {
-    const side = value as { kind?: string, id?: string }
-    if (side.id) return `${side.kind === 'settlement' ? '资金凭证' : '往来行'} ${side.id}`
-  }
   if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return '—'
   if (key === 'posted_at' && typeof value === 'string') return displayLocalTime(value, true)
-  if (key === 'warehouse_id' && typeof value === 'string') return warehouseNames.value.get(value) || value
+  if (key === 'warehouse_id' && typeof value === 'string') return warehouseNames.value.get(value) || '仓库'
   if (moneyFields.has(key)) {
     return yuan(typeof value === 'string' || typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : undefined)
   }
@@ -1566,7 +1554,7 @@ onUnmounted(() => {
                       <section v-if="turn.answer.evidence.length" class="agent-sources">
                         <h4>数据来源</h4>
                         <section v-for="[source, items] in evidenceBySource(turn.answer.evidence)" :key="source" class="agent-source-group">
-                          <h5>{{ sourceNames[source] ?? source }}</h5>
+                          <h5>{{ sourceNames[source] ?? '业务数据' }}</h5>
                           <ul class="agent-source-items">
                             <li v-for="item in items" :key="item.evidence_id">
                               <div class="agent-source-meta">
@@ -1577,7 +1565,6 @@ onUnmounted(() => {
                                   <p v-if="item.window">{{ item.period_role === 'primary' ? '本期 · ' : item.period_role === 'comparison' ? '对照期 · ' : '' }}{{ interval(item.window) }}</p>
                                   <p v-if="item.cutoff">历史截止 {{ cutoffLabel(item.cutoff) }}</p>
                                   <p v-if="item.warehouse_ids?.length">{{ evidenceWarehouseScope(item) }}</p>
-                                  <p v-if="item.source_watermark">数据水位 {{ item.source_watermark }}</p>
                                 </details>
                               </div>
                               <div v-if="item.views.length" class="agent-actions">
@@ -1648,12 +1635,6 @@ onUnmounted(() => {
                     <dl v-if="card.fields.length" class="evidence-card-fields">
                       <div v-for="field in card.fields" :key="field.key"><dt>{{ field.label }}</dt><dd>{{ field.value }}</dd></div>
                     </dl>
-                    <details v-if="card.references.length" class="agent-source-read">
-                      <summary>单据引用</summary>
-                      <dl class="evidence-card-fields">
-                        <div v-for="field in card.references" :key="field.key"><dt>{{ field.label }}</dt><dd class="code">{{ field.value }}</dd></div>
-                      </dl>
-                    </details>
                     <button v-if="card.href" type="button" class="text-button evidence-card-link"
                       @click="openResultRecord(card.href)">打开当前收货单</button>
                   </li>

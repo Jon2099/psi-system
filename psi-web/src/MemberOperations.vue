@@ -109,8 +109,13 @@ function change(before: string[], after: string[]) {
   return { added: after.filter(value => !before.includes(value)), removed: before.filter(value => !after.includes(value)) }
 }
 
-function roleNames(values: string[]) { return values.map(role => labels.value[role] ?? role).join('、') || '—' }
-function warehouseList(values: string[]) { return values.map(value => warehouseNames.value.get(value) ?? value).join('、') || '—' }
+function roleNames(values: string[]) { return values.map(role => labels.value[role] ?? '其他岗位').join('、') || '—' }
+function warehouseList(values: string[]) {
+  const names = values.flatMap(id => warehouseNames.value.get(id) ?? [])
+  const unnamed = values.length - names.length
+  if (unnamed) names.push(`${names.length ? '另有 ' : ''}${unnamed} 个仓库`)
+  return names.join('、') || '—'
+}
 
 function title(action: Editing) {
   if (action === 'create') return '添加成员'
@@ -305,7 +310,7 @@ function submit() {
       return
     }
     if (!uuidPattern.test(identity)) {
-      showError('请输入完整的账号主体标识（UUID）。', 'subject')
+      showError('请输入从账号目录复制的成员绑定编号。', 'subject')
       return
     }
   }
@@ -411,13 +416,13 @@ onUnmounted(() => { life.abort(); closeDetail() })
     </template>
     <div class="table-scroll admin-table" role="region" aria-label="成员目录" tabindex="0">
       <table>
-        <thead><tr><th scope="col">成员 ID / 主体标识</th><th scope="col" class="admin-secondary-column">岗位</th><th scope="col">状态</th><th v-if="!finance" scope="col" class="admin-secondary-column">已授权仓</th><th scope="col"><span class="visually-hidden">操作</span></th></tr></thead>
+        <thead><tr><th scope="col">成员绑定编号</th><th scope="col" class="admin-secondary-column">岗位</th><th scope="col">状态</th><th v-if="!finance" scope="col" class="admin-secondary-column">已授权仓</th><th scope="col"><span class="visually-hidden">操作</span></th></tr></thead>
         <tbody><tr v-for="row in page?.items" :key="row.member_id" :class="{ 'selected-row': id === row.member_id }">
-          <th scope="row" class="admin-id"><div>{{ row.member_id }}</div><div>{{ row.subject }}</div></th>
+          <th scope="row" class="admin-id">{{ row.subject }}</th>
           <td class="admin-secondary-column">{{ roleNames(row.roles) }}</td>
           <td><span class="admin-status" :data-status="row.enabled ? 'active' : 'disabled'">{{ row.enabled ? '启用' : '停用' }}</span></td>
           <td v-if="!finance" class="admin-secondary-column">{{ row.warehouse_ids?.length ?? '—' }}<template v-if="row.warehouse_ids_complete === false">（部分可见）</template></td>
-          <td class="admin-row-action"><button type="button" class="text-button" :aria-label="`查看成员 ${row.member_id}`" :disabled="locked" @click="open(row.member_id)">查看</button></td>
+          <td class="admin-row-action"><button type="button" class="text-button" :aria-label="`查看成员 ${row.subject}`" :disabled="locked" @click="open(row.member_id)">查看</button></td>
         </tr></tbody>
       </table>
     </div>
@@ -438,14 +443,11 @@ onUnmounted(() => { life.abort(); closeDetail() })
       <button v-else-if="!loadingDetail && (mode && !editingReady || id && !member)" type="button" @click="error = ''; readDetail(id, mode, true)">重新载入资料</button>
       <template v-if="member && !mode && !historyOpen">
         <dl class="admin-detail-details">
-          <div><dt>成员 ID</dt><dd class="admin-id">{{ member.member_id }}</dd></div>
-          <div><dt>主体标识</dt><dd class="admin-id">{{ member.subject }}</dd></div>
-          <div><dt>签发方</dt><dd>{{ member.issuer }}</dd></div>
+          <div><dt>成员绑定编号</dt><dd class="admin-id">{{ member.subject }}</dd></div>
           <div><dt>成员状态</dt><dd><span class="admin-status" :data-status="member.enabled ? 'active' : 'disabled'">{{ member.enabled ? '已启用' : '已停用' }}</span></dd></div>
           <div><dt>岗位</dt><dd>{{ roleNames(member.roles) }}</dd></div>
           <div v-if="!finance"><dt>成本权限</dt><dd>{{ member.field_access?.cost === undefined ? '—' : member.field_access.cost ? '可查看成本' : '未授予' }}</dd></div>
           <div v-if="!finance"><dt>仓库权限</dt><dd>{{ warehouseList(member.warehouse_ids ?? []) }}<p v-if="member.warehouse_ids_complete !== true" class="subline">当前仅可查看部分授权仓库。</p></dd></div>
-          <div><dt>版本</dt><dd>{{ member.version ?? '—' }}</dd></div>
         </dl>
         <div v-if="!loadingDetail" class="admin-detail-actions">
           <button v-for="item in (['roles', 'status', 'warehouse-grants', 'cost-access'] as const).filter(allowed)" :key="item" type="button" @click="start(item)">{{ title(item) }}</button>
@@ -459,7 +461,7 @@ onUnmounted(() => { life.abort(); closeDetail() })
           </p>
           <template v-if="mode === 'create'">
             <label class="form-label">账号签发方<input id="member-issuer" v-model="issuer" type="url" required :aria-invalid="errorField === 'issuer' || undefined"><span v-if="errorField === 'issuer'" class="notice-danger">{{ error }}</span></label>
-            <label class="form-label">主体标识<input id="member-subject" v-model="subject" placeholder="账号目录中的主体标识" required :aria-invalid="errorField === 'subject' || undefined"><span v-if="errorField === 'subject'" class="notice-danger">{{ error }}</span></label>
+            <label class="form-label">成员绑定编号<input id="member-subject" v-model="subject" placeholder="从账号目录复制" required :aria-invalid="errorField === 'subject' || undefined"><span v-if="errorField === 'subject'" class="notice-danger">{{ error }}</span></label>
           </template>
           <div v-if="mode === 'create' || mode === 'roles'" id="member-roles" tabindex="-1" role="group" aria-label="岗位选项">
             <strong>岗位</strong>
@@ -500,9 +502,9 @@ onUnmounted(() => { life.abort(); closeDetail() })
         <p v-else-if="!history?.items.length">暂无可读的变更记录。</p>
         <ol v-else>
           <li v-for="event in history.items" :key="event.audit_id">
-            <strong>{{ auditLabels[event.action] ?? event.action }}</strong>
+            <strong>{{ auditLabels[event.action] ?? '成员变更' }}</strong>
             <p><time :datetime="event.occurred_at">{{ displayLocalTime(event.occurred_at) }}</time></p>
-            <p>操作人 <span class="admin-id">{{ event.actor_member_id ?? '—' }}</span></p><p v-if="event.reason">原因 {{ event.reason }}</p>
+            <p v-if="event.reason">原因 {{ event.reason }}</p>
             <p v-if="event.before && event.after">变更前 {{ roleNames(event.before.roles) }} · {{ event.before.enabled ? '启用' : '停用' }}</p>
             <p v-if="event.after">变更后 {{ roleNames(event.after.roles) }} · {{ event.after.enabled ? '启用' : '停用' }}</p>
           </li>

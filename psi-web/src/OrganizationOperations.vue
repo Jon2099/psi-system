@@ -219,16 +219,16 @@ onUnmounted(() => { life.abort(); close() })
     </template>
     <template #filters>
       <form class="admin-filters" @submit.prevent="filter">
-        <label class="form-label admin-search">企业名称或 ID<input v-model="q" type="search" :disabled="locked"></label>
+        <label class="form-label admin-search">企业名称<input v-model="q" type="search" :disabled="locked"></label>
         <button :disabled="locked">查询</button>
         <button v-if="q || filtered" type="button" class="quiet" :disabled="locked" @click="q = ''; filter()">清除</button>
       </form>
     </template>
     <div class="table-scroll admin-table" role="region" aria-label="企业目录" tabindex="0">
       <table>
-        <thead><tr><th scope="col">企业 / ID</th><th scope="col">启用 / 全部绑定</th><th scope="col" class="admin-secondary-column">企业时区</th><th scope="col"><span class="visually-hidden">操作</span></th></tr></thead>
+        <thead><tr><th scope="col">企业名称</th><th scope="col">启用 / 全部绑定</th><th scope="col" class="admin-secondary-column">企业时区</th><th scope="col"><span class="visually-hidden">操作</span></th></tr></thead>
         <tbody><tr v-for="row in page?.items" :key="row.org_id" :class="{ 'selected-row': org?.org_id === row.org_id }">
-          <th scope="row"><bdi>{{ row.name }}</bdi><div class="admin-id">{{ row.org_id }}</div></th>
+          <th scope="row"><bdi>{{ row.name }}</bdi></th>
           <td>{{ row.enabled_bindings }} / {{ row.admin_bindings }}</td>
           <td class="admin-secondary-column">{{ row.timezone }}</td>
           <td class="admin-row-action"><button type="button" class="text-button" :disabled="locked" :aria-label="`查看企业 ${row.name}`" @click="feedback = ''; readDetail(row)">查看</button></td>
@@ -256,7 +256,6 @@ onUnmounted(() => { life.abort(); close() })
       </form>
       <dl v-if="org && !editing" class="admin-detail-details">
         <div><dt>企业名称</dt><dd><bdi>{{ org.name }}</bdi></dd></div>
-        <div><dt>企业 ID</dt><dd class="admin-id">{{ org.org_id }}</dd></div>
         <div><dt>管理员状态</dt><dd>{{ detail ? detail.allowed_mode === 'first' ? '尚未绑定管理员' : detail.allowed_mode === 'recovery' ? '暂无有效管理员' : '已有管理员' : '—' }}</dd></div>
       </dl>
       <button v-if="pending && !saving" type="button" @click="send">重试原提交</button>

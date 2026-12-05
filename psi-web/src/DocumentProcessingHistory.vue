@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import type { ProcessingEvent } from './receiving'
-import { shallowRef } from 'vue'
 import { displayLocalTime } from './format'
 
 defineProps<{ events: ProcessingEvent[] }>()
@@ -11,17 +10,6 @@ const actions = {
   'receipt.post': { title: '收货过账', role: '仓管员' },
 } as const
 
-const copyFeedback = shallowRef<{ id: string, text: string }>()
-
-async function copyRequest(event: ProcessingEvent): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(event.request_id)
-    copyFeedback.value = { id: event.id, text: '已复制请求编号。' }
-  }
-  catch {
-    copyFeedback.value = { id: event.id, text: '复制未完成，可选中编号手动复制。' }
-  }
-}
 </script>
 
 <template>
@@ -37,13 +25,6 @@ async function copyRequest(event: ProcessingEvent): Promise<void> {
           <dt>处理人</dt>
           <dd>
             {{ actions[event.action].role }}<template v-if="event.actor_is_self">（我）</template>
-            <span class="member-number">成员编号 <span class="code">{{ event.actor_member_id }}</span></span>
-          </dd>
-          <dt>请求编号</dt>
-          <dd>
-            <span class="code">{{ event.request_id }}</span>
-            <button type="button" class="quiet" @click="copyRequest(event)">复制请求编号</button>
-            <p v-if="copyFeedback?.id === event.id" role="status" class="subline">{{ copyFeedback.text }}</p>
           </dd>
         </dl>
       </li>
@@ -57,10 +38,8 @@ async function copyRequest(event: ProcessingEvent): Promise<void> {
 ol { list-style: none; padding: 0; margin: 0; }
 li { border-top: 1px solid var(--rule); padding: 12px 0; }
 .processing-action { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
-time, dt, .member-number { color: var(--quiet); font-size: 13px; }
+time, dt { color: var(--quiet); font-size: 13px; }
 dl { margin: 8px 0 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; }
 dt { align-self: baseline; }
 dd { margin: 0; align-self: baseline; overflow-wrap: anywhere; }
-.member-number { margin-inline-start: 8px; }
-button.quiet { margin-inline-start: 8px; }
 </style>

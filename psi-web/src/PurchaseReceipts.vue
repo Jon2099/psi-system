@@ -843,7 +843,7 @@ onUnmounted(() => {
                 <li v-for="item in filteredSources" :key="item.id" class="compact-row">
                   <div class="row-line">
                     <div class="row-primary">
-                      <span class="row-title code">{{ item.doc_no || item.id }}</span>
+                      <span class="row-title code">{{ item.doc_no || '单号未登记' }}</span>
                       <span class="pill" :data-state="item.status || (item.posting_id ? 'posted' : 'draft')">
                         {{ statusText[item.status || ''] || (item.posting_id ? '已过账' : '待确认') }}
                       </span>

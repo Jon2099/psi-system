@@ -129,7 +129,7 @@ const signedIn = computed(() => Object.keys(credentials.value).length > 0 || !!a
 const accountLabel = computed(() => {
   const issued = Object.values(credentials.value)
   return issued.find(credential => credential?.loginName)?.loginName
-    ?? agentCredential.value?.loginName ?? issued[0]?.subject ?? agentCredential.value?.subject
+    ?? agentCredential.value?.loginName ?? (signedIn.value ? '已登录' : undefined)
 })
 let broadcast: BroadcastChannel | undefined
 let seenLogout = logoutGeneration()
@@ -962,7 +962,7 @@ const writeOrganizations = scopedWriter('account', 'psi')
           <select id="organization" aria-label="当前企业" :value="orgId" @change="selectOrg(($event.target as HTMLSelectElement).value)">
             <option value="" disabled>请选择企业</option>
             <option v-for="org in organizations" :key="org.id" :value="org.id">
-              {{ org.name === org.id ? `未登记名称的企业 ${org.id}` : org.name }}（{{ org.domains.map(source => serviceNames[source]).join('、') || '经营对话' }}）
+              {{ org.name === org.id ? '未登记名称的企业' : org.name }}（{{ org.domains.map(source => serviceNames[source]).join('、') || '经营对话' }}）
             </option>
           </select>
         </div>
