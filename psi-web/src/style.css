@@ -337,6 +337,45 @@ h2 { font-size: 16px; font-weight: 600; line-height: 1.4; }
 }
 .signed-out .welcome { margin: 0 auto; }
 
+.signed-out.admin-sign-in {
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+}
+.admin-sign-in .sheet {
+  width: min(416px, calc(100% - 32px));
+  padding: clamp(22px, 6vw, 32px);
+}
+.admin-sign-in .welcome h1 {
+  font-size: clamp(24px, 5vw, 28px);
+  line-height: 1.25;
+}
+.admin-sign-in .welcome-actions {
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 24px;
+}
+.admin-sign-in .welcome-cta {
+  min-block-size: 48px;
+  padding-block: 8px;
+}
+.admin-sign-in .welcome-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  column-gap: 12px;
+  margin-top: 18px;
+  padding-top: 8px;
+}
+.admin-sign-in .welcome-foot a {
+  gap: 6px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+}
+.admin-sign-in .welcome-foot a:hover {
+  text-decoration: underline;
+}
+
 .notice {
   color: var(--warn-ink);
   background: var(--warn-bg);

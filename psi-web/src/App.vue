@@ -120,6 +120,8 @@ function canLeave(): boolean {
 const notice = ref('')
 const adminAuthorizationDenied = ref(false)
 const adminAuthorizationDeniedMessage = '管理员授权未通过。你可以返回工作台。'
+const canReturnToWorkbench = computed(() => inAccess.value && availableDomains.length > 0)
+const returnToWorkbenchPrimary = computed(() => canReturnToWorkbench.value && adminAuthorizationDenied.value)
 const pending = ref(false)
 const logoutState = ref<'redirecting' | 'retry'>()
 const initialized = ref(false)
@@ -960,7 +962,7 @@ const writeOrganizations = scopedWriter('account', 'psi')
   <AccountPassword v-if="passwordSetup" :reset="resetPassword" />
   <template v-else>
   <a href="#main" class="skip">跳到内容</a>
-  <div class="shell"  :class="{ 'signed-out': !signedIn, 'admin-shell': inAccess && signedIn }">
+  <div class="shell" :class="{ 'signed-out': !signedIn, 'admin-shell': inAccess && signedIn, 'admin-sign-in': inAccess && !signedIn }">
     <header class="topbar">
       <a :href="platformOnly ? organizationAdminPath : '/'" class="brand" aria-label="PSI 进销存工作台"><span class="mark" aria-hidden="true" /> PSI 进销存</a>
       <div v-if="signedIn" class="context">
@@ -1081,17 +1083,22 @@ const writeOrganizations = scopedWriter('account', 'psi')
           <button type="button" class="primary welcome-cta welcome-cta-wide" @click="logout">重试统一退出</button>
         </div>
         <div v-else-if="initialized && !logoutState" class="actions welcome-actions">
-          <a v-if="inAccess && availableDomains.length" href="/" class="welcome-cta"
-            :class="{ primary: adminAuthorizationDenied }">返回工作台</a>
+          <a v-if="returnToWorkbenchPrimary" href="/" class="primary welcome-cta">返回工作台</a>
           <button v-for="(item, index) in visibleLoginDomains" :key="item" type="button" :disabled="pending"
-            class="welcome-cta" :class="{ primary: index === 0 && !adminAuthorizationDenied }" @click="login(item)">
+            class="welcome-cta" :class="{ primary: index === 0 && !returnToWorkbenchPrimary }" @click="login(item)">
             <svg v-if="item === 'psi'" class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5M12 22V12" /></svg>
             <svg v-else class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M2 10h20" /></svg>
             <span>{{ item === 'account' ? (locationIsAccountDirectory ? '登录账号运维后台' : '登录超级管理员后台') : '登录' + serviceNames[item] }}</span>
           </button>
         </div>
         <p v-else-if="!initialized && !logoutState" class="loading-bar"><span class="spinner" aria-hidden="true" />请稍候</p>
-        <p class="welcome-foot">经由统一账号中心认证 <a v-if="!inAccess && initialized && !logoutState && servicePaths.account" :href="accountAdminPath" @click.prevent="enterAdminAccess">管理员后台</a></p>
+        <p class="welcome-foot">
+          <span>经由统一账号中心认证</span>
+          <a v-if="canReturnToWorkbench && initialized && !logoutState && !returnToWorkbenchPrimary" href="/">
+            <span aria-hidden="true">←</span> 返回工作台
+          </a>
+          <a v-if="!inAccess && initialized && !logoutState && servicePaths.account" :href="accountAdminPath" @click.prevent="enterAdminAccess">管理员后台</a>
+        </p>
       </div>
       <template v-else-if="inAccess">
         <div v-if="accessLanding" class="welcome">
