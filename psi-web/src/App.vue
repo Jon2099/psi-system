@@ -119,7 +119,7 @@ function canLeave(): boolean {
 }
 const notice = ref('')
 const adminAuthorizationDenied = ref(false)
-const adminAuthorizationDeniedMessage = '管理员授权未通过。你可以返回工作台。'
+const adminAuthorizationDeniedMessage = '当前账号的管理员授权未通过。请切换到有权限的账号，或返回工作台。'
 const canReturnToWorkbench = computed(() => inAccess.value && availableDomains.length > 0)
 const returnToWorkbenchPrimary = computed(() => canReturnToWorkbench.value && adminAuthorizationDenied.value)
 const pending = ref(false)
@@ -325,16 +325,6 @@ function chooseDomain(value: Domain, module: PsiModule = 'inventory', order = ''
 
 function openAccountAdmin(path: string) {
   if (location.pathname !== path) chooseDomain('account', 'members', '', new URL(path, location.origin))
-}
-
-function enterAdminAccess(): void {
-  if (pending.value) return
-  if (servicePaths.account) {
-    openAccountAdmin(accountAdminPath)
-    void login('account')
-    return
-  }
-  chooseDomain(availableDomains[0] ?? 'psi')
 }
 
 function openEnterpriseAdmin() {
@@ -666,13 +656,14 @@ async function refreshDirectories(): Promise<void> {
   await Promise.all(availableDomains.filter(source => credentials.value[source]).map(loadDirectory))
 }
 
-async function login(source: Domain): Promise<void> {
+async function login(source: Domain, prompt: 'consent' | 'login' = 'consent'): Promise<void> {
+  if (prompt === 'login' && !canLeave()) return
   pending.value = true
   adminAuthorizationDenied.value = false
   notice.value = ''
   const active = session.signal
   try {
-    if (!signedIn.value) await signIn(source, false, active)
+    if (!signedIn.value || prompt === 'login') await signIn(source, prompt, active)
     else {
       const identity = Object.values(credentials.value).find(Boolean) || agentCredential.value
       const credential = await authorizeAdditional(source, active)
@@ -864,7 +855,7 @@ onMounted(async () => {
       else if (remembered) {
         const requested = location.pathname === '/' || accessLanding.value || agentPage.value ? remembered : domain.value
         const source = servicePaths[requested] ? requested : availableDomains[0]
-        if (source) await signIn(source, true, active)
+        if (source) await signIn(source, 'none', active)
       }
     }
   }
@@ -1074,7 +1065,8 @@ const writeOrganizations = scopedWriter('account', 'psi')
         <p v-else-if="logoutState === 'retry'" role="status" class="notice welcome-notice">
           工作台已退出。账号中心退出仍需确认。
         </p>
-        <p v-else>{{ initialized ? (inAccess ? '登录后核对当前账号的管理权限。' : '登录后访问所属企业的库存、采购与财务业务。') : '正在检查登录会话…' }}</p>
+        <p v-else>{{ !initialized ? '正在检查登录会话…' : accessLanding ? '选择管理入口。企业成员管理请先登录对应的业务。'
+          : inAccess ? '登录后核对当前账号的管理权限。' : '登录后访问所属企业的库存、采购与财务业务。' }}</p>
         <p v-if="notice && !logoutState" role="status" class="notice welcome-notice">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 8v5M12 16h.01" /></svg>
           <span>{{ notice }}</span>
@@ -1084,11 +1076,17 @@ const writeOrganizations = scopedWriter('account', 'psi')
         </div>
         <div v-else-if="initialized && !logoutState" class="actions welcome-actions">
           <a v-if="returnToWorkbenchPrimary" href="/" class="primary welcome-cta">返回工作台</a>
+          <template v-if="accessLanding && servicePaths.account">
+            <a :href="accountAdminPath" class="welcome-cta admin-entry-link">账号运维后台</a>
+            <a :href="organizationAdminPath" class="welcome-cta admin-entry-link">超级管理员后台</a>
+          </template>
           <button v-for="(item, index) in visibleLoginDomains" :key="item" type="button" :disabled="pending"
-            class="welcome-cta" :class="{ primary: index === 0 && !returnToWorkbenchPrimary }" @click="login(item)">
+            class="welcome-cta" :class="{ primary: index === 0 && !returnToWorkbenchPrimary && !accessLanding }"
+            @click="login(item, item === 'account' && adminAuthorizationDenied ? 'login' : 'consent')">
             <svg v-if="item === 'psi'" class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5M12 22V12" /></svg>
             <svg v-else class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M2 10h20" /></svg>
-            <span>{{ item === 'account' ? (locationIsAccountDirectory ? '登录账号运维后台' : '登录超级管理员后台') : '登录' + serviceNames[item] }}</span>
+            <span>{{ item !== 'account' ? '登录' + serviceNames[item] : adminAuthorizationDenied ? '切换账号登录'
+              : locationIsAccountDirectory ? '登录账号运维后台' : '登录超级管理员后台' }}</span>
           </button>
         </div>
         <p v-else-if="!initialized && !logoutState" class="loading-bar"><span class="spinner" aria-hidden="true" />请稍候</p>
@@ -1097,7 +1095,8 @@ const writeOrganizations = scopedWriter('account', 'psi')
           <a v-if="canReturnToWorkbench && initialized && !logoutState && !returnToWorkbenchPrimary" href="/">
             <span aria-hidden="true">←</span> 返回工作台
           </a>
-          <a v-if="!inAccess && initialized && !logoutState && servicePaths.account" :href="accountAdminPath" @click.prevent="enterAdminAccess">管理员后台</a>
+          <a v-if="!inAccess && initialized && !logoutState && servicePaths.account" :href="accessPath">管理员后台</a>
+          <a v-else-if="returnToWorkbenchPrimary && initialized && !logoutState" :href="accessPath">选择管理入口</a>
         </p>
       </div>
       <template v-else-if="inAccess">
@@ -1106,6 +1105,7 @@ const writeOrganizations = scopedWriter('account', 'psi')
           <p v-if="accessPending" role="status">正在核对管理权限…</p>
           <p v-else>{{ accountAccessError || psiAccessError || financeAccessError || '当前账号没有可用的管理权限。' }}</p>
           <div v-if="!accessPending" class="actions admin-entry-actions">
+            <a v-if="servicePaths.account && !credentials.account" :href="accountAdminPath" @click.prevent="openAccountAdmin(accountAdminPath)">进入账号运维后台</a>
             <a v-if="servicePaths.account && !credentials.account" :href="organizationAdminPath" @click.prevent="openAccountAdmin(organizationAdminPath)">进入超级管理员后台</a>
             <button v-if="credentials.account" type="button" @click="accountAccessRefresh++">刷新账号权限</button>
             <button v-if="workspace && (credentials.psi || credentials.finance)" type="button" @click="psiAccessRefresh++; financeAccessRefresh++">刷新企业权限</button>
@@ -1129,7 +1129,8 @@ const writeOrganizations = scopedWriter('account', 'psi')
             <p v-else role="status">{{ accountAccessError || (servicePaths.account
               ? (organizationAdminPage ? '请授权访问企业管理。' : '请授权访问账号运维。') : '当前工作台尚未启用管理员服务。') }}</p>
             <button v-if="credentials.account && !accountAccessPending" type="button" @click="accountAccessRefresh++">重新核对权限</button>
-            <button v-else-if="!credentials.account && servicePaths.account" type="button" :disabled="pending" @click="login('account')">{{ organizationAdminPage ? '授权企业管理' : '授权账号运维' }}</button>
+            <button v-else-if="!credentials.account && servicePaths.account" type="button" :disabled="pending"
+              @click="login('account', adminAuthorizationDenied ? 'login' : 'consent')">{{ adminAuthorizationDenied ? '切换账号登录' : organizationAdminPage ? '授权企业管理' : '授权账号运维' }}</button>
             <a v-if="adminAuthorizationDenied && availableDomains.length" href="/">返回工作台</a>
             </template>
           </div>

@@ -356,6 +356,13 @@ h2 { font-size: 16px; font-weight: 600; line-height: 1.4; }
   min-block-size: 48px;
   padding-block: 8px;
 }
+.admin-entry-link {
+  border: 1px solid var(--control);
+  background: var(--surface-subtle);
+  font-weight: 500;
+  text-decoration: none;
+}
+.admin-entry-link:hover { background: var(--surface-hover); }
 .admin-sign-in .welcome-foot {
   display: flex;
   align-items: center;

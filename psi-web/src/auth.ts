@@ -99,7 +99,9 @@ function platformAuthorization(flow: Authorization): boolean {
   return new URL(flow.returnPath, location.origin).pathname !== '/access/accounts'
 }
 
-async function authorizationUrl(flow: Authorization, silent: boolean, organizationAdmin = platformAuthorization(flow)): Promise<URL> {
+type SignInPrompt = 'none' | 'consent' | 'login'
+
+async function authorizationUrl(flow: Authorization, prompt: SignInPrompt, organizationAdmin = platformAuthorization(flow)): Promise<URL> {
   const server = await discovery()
   const url = new URL(server.authorization_endpoint!)
   const scopes = ['openid']
@@ -122,7 +124,7 @@ async function authorizationUrl(flow: Authorization, silent: boolean, organizati
     nonce: flow.nonce,
     code_challenge: await oauth.calculatePKCECodeChallenge(flow.verifier),
     code_challenge_method: 'S256',
-    prompt: silent ? 'none' : 'consent',
+    prompt,
   }).toString()
   if (flow.domain === 'agent' && flow.org && flow.dpopJkt) {
     url.searchParams.set('org_id', flow.org)
@@ -131,13 +133,13 @@ async function authorizationUrl(flow: Authorization, silent: boolean, organizati
   return url
 }
 
-export async function signIn(domain: Domain, silent = false, signal?: AbortSignal): Promise<void> {
+export async function signIn(domain: Domain, prompt: SignInPrompt, signal?: AbortSignal): Promise<void> {
   const flow = transaction(domain)
-  const url = await authorizationUrl(flow, silent)
+  const url = await authorizationUrl(flow, prompt)
   signal?.throwIfAborted()
   checkLoginGeneration(flow)
   sessionStorage.setItem(transactionKey, JSON.stringify(flow))
-  if (silent) location.replace(url)
+  if (prompt === 'none') location.replace(url)
   else location.assign(url)
 }
 
@@ -147,7 +149,7 @@ export async function resumeByNavigation(
   const flow = transaction(domain)
   if (!uuid.test(grantId) || saved.generation !== flow.logoutGeneration) throw new AuthorizationResumeRejected()
   flow.resume = { grantId, subject: saved.subject, sessionId: saved.sessionId }
-  const url = await authorizationUrl(flow, true)
+  const url = await authorizationUrl(flow, 'none')
   url.searchParams.set('resume_grant_id', grantId)
   signal.throwIfAborted()
   checkLoginGeneration(flow)
@@ -289,7 +291,7 @@ async function popupAuthorization<T>(
   const controller = new AbortController()
   try {
     await prepare?.()
-    const url = await authorizationUrl(flow, false)
+    const url = await authorizationUrl(flow, 'consent')
     signal.throwIfAborted()
     const callback = new Promise<URL>((resolve, reject) => {
       const expire = window.setInterval(() => {
@@ -321,7 +323,7 @@ export function authorizeAdditional(domain: Domain, signal: AbortSignal): Promis
 
 async function resumeCallback(flow: Authorization, grantId: string, signal: AbortSignal, organizationAdmin = platformAuthorization(flow)): Promise<URL> {
   if (!uuid.test(grantId)) throw new AuthorizationResumeRejected()
-  const authorize = await authorizationUrl(flow, true, organizationAdmin)
+  const authorize = await authorizationUrl(flow, 'none', organizationAdmin)
   const body = authorize.searchParams
   body.set('grant_id', grantId)
   const endpoint = new URL(authorize)
