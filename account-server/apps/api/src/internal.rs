@@ -7,7 +7,6 @@ use tonic::{
     transport::{Certificate, ClientTlsConfig, Identity, Server, ServerTlsConfig},
 };
 use uuid::Uuid;
-use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 pub mod rpc {
     tonic::include_proto!("account.v1");
@@ -57,20 +56,9 @@ impl Config {
 }
 
 pub fn peer_name(der: &[u8], prefix: &str) -> Option<&'static str> {
-    let (_, certificate) = parse_x509_certificate(der).ok()?;
-    let san = certificate.subject_alternative_name().ok()??;
-    let mut uris = san
-        .value
-        .general_names
-        .iter()
-        .filter_map(|name| match name {
-            GeneralName::URI(uri) => Some(*uri),
-            _ => None,
-        });
-    let identity = uris.next()?.strip_prefix(prefix)?;
-    if uris.next().is_some() {
-        return None;
-    }
+    let identity = psi_mcp_transport::workload_uri(der)
+        .ok()??
+        .strip_prefix(prefix)?;
     [
         "psi-server",
         "finance-server",

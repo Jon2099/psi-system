@@ -77,25 +77,16 @@ class McpReadScopeContract(unittest.TestCase):
 
 
 class AccountWireContract(unittest.TestCase):
-    def test_finance_uses_a_wire_compatible_subset(self):
+    def test_finance_compiles_account_contracts_from_the_provider(self):
+        build = source("finance-server/build.rs")
+        release = source("本地部署/release.Dockerfile").split("AS finance-build", 1)[1]
+        release = release.split("FROM ", 1)[0]
+        self.assertIn("COPY account-server/proto /build/account-server/proto", release)
         for filename in ("account.proto", "directory.proto"):
             with self.subTest(filename=filename):
-                provider = source(f"account-server/proto/{filename}")
-                consumer = source(f"finance-server/proto/{filename}")
-                package = r"package\s+([\w.]+);"
-                self.assertEqual(re.search(package, consumer)[1], re.search(package, provider)[1])
-                for kind, entry in [
-                    ("message", r"((?:repeated\s+|optional\s+)?\w+)\s+(\w+)\s*=\s*(\d+)\s*;"),
-                    ("service", r"rpc\s+(\w+)\s*\((\w+)\)\s*returns\s*\((\w+)\)\s*;"),
-                ]:
-                    declaration = rf"{kind}\s+(\w+)\s*\{{([^}}]*)\}}"
-                    provided = dict(re.findall(declaration, provider))
-                    for name, body in re.findall(declaration, consumer):
-                        with self.subTest(name=name):
-                            self.assertIn(name, provided)
-                            fields = set(re.findall(entry, body))
-                            self.assertTrue(fields)
-                            self.assertLessEqual(fields, set(re.findall(entry, provided[name])))
+                self.assertIn(f'"../account-server/proto/{filename}"', build)
+                self.assertTrue((WORKSPACE / "account-server/proto" / filename).is_file())
+                self.assertFalse((WORKSPACE / "finance-server/proto" / filename).exists())
 
 
 class AgentStorageContract(unittest.TestCase):

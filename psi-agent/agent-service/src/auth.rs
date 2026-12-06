@@ -1,5 +1,5 @@
 use crate::{
-    api::Error,
+    error::Error,
     rpc::{IntrospectRequest, IntrospectResponse, token_service_client::TokenServiceClient},
     setting,
     transport::https,

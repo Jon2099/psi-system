@@ -70,7 +70,6 @@ export interface ProcessingEvent {
   actor_member_id: string
   actor_is_self: boolean
   occurred_at: string
-  request_id: string
 }
 
 export interface OrderInput {

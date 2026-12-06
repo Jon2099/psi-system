@@ -58,6 +58,7 @@ finance-server/target/debug/finance-server serve
 - `archive-events` 把超过 90 天的已处理收件和已送达发件正文归入财务库的 `finance_archive`，保留原事件键、摘要和消费序号。
 - `prune-command-receipts` 清理超过 180 天的命令回执，每次最多 10,000 条。
 - `replay-inbox ORG_ID EVENT_ID REASON` 将技术死信按原事件 ID 重新入队，记录重放原因。
+- 发往 PSI 的事件在尝试至少 16 次且仍未收到匹配回执时转为死信，日志记录企业 ID、事件 ID 和失败类型。同一业务对象的后续版本等待该事件投递成功，其他对象继续投递。排除失败原因后，运行 `replay-outbox ORG_ID EVENT_ID REASON` 按原事件 ID 恢复投递，重放原因写入审计。
 
 ## 进销存交易对账
 

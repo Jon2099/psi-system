@@ -1,4 +1,4 @@
-use super::{App, Error, RequestIds, purchase::command};
+use super::{App, Error, RequestIds, access::command};
 use axum::{
     Extension, Json,
     extract::{Path, State, rejection::JsonRejection},
@@ -17,7 +17,7 @@ pub(super) async fn detail(
 ) -> Result<Json<Value>, Error> {
     let org = super::selected_org(&headers, &user)?;
     let posting = Uuid::parse_str(&raw).map_err(|_| Error::Invalid)?;
-    let (mut tx, member) = super::purchase::reader(
+    let (mut tx, member) = super::access::reader(
         &app,
         &user,
         org,

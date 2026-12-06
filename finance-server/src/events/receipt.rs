@@ -1,4 +1,4 @@
-use super::{Rpc, require_peer, rpc_id};
+use super::grpc::{Rpc, require_peer, rpc_id};
 use crate::reversal::{
     TradeReceiptEnvelope, TradeReceiptEvidence, TradeReceiptLine, TradeReceiptRequest,
     trade_reconciliation_service_server::TradeReconciliationService,

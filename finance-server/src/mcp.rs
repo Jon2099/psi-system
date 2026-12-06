@@ -5,7 +5,6 @@ use crate::{
     membership,
     read::{self, Params, Resource},
 };
-use anyhow::Context;
 use axum::{
     Router,
     extract::{Request, State},
@@ -13,11 +12,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
-    server::conn::auto::Builder,
-    service::TowerToHyperService,
-};
+use psi_mcp_transport::{GATEWAY_IDENTITY, streamable_http};
 use rmcp::{
     ErrorData as McpError, ServerHandler,
     model::{
@@ -25,13 +20,9 @@ use rmcp::{
         PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
     },
     service::{RequestContext, RoleServer},
-    transport::streamable_http_server::{
-        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
-    },
 };
 use serde_json::{Value, json};
-use std::{io::Cursor, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::Semaphore};
+use std::{future::Future, net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
 const AUDIENCE: &str = "finance-mcp";
@@ -440,67 +431,22 @@ pub async fn run_mcp(
     ca: Vec<u8>,
     certificate: Vec<u8>,
     key: Vec<u8>,
+    shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    let mut roots = rustls::RootCertStore::empty();
-    for ca in rustls_pemfile::certs(&mut Cursor::new(ca)) {
-        roots.add(ca?)?;
-    }
-    let chain =
-        rustls_pemfile::certs(&mut Cursor::new(certificate)).collect::<Result<Vec<_>, _>>()?;
-    let key =
-        rustls_pemfile::private_key(&mut Cursor::new(key))?.context("missing MCP private key")?;
-    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
-    let mut tls = rustls::ServerConfig::builder()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(chain, key)?;
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-    let mut hosts = vec![
-        "finance".to_owned(),
-        "localhost".to_owned(),
-        "127.0.0.1".to_owned(),
-    ];
-    if let Ok(list) = std::env::var("FINANCE_MCP_ALLOWED_HOSTS") {
-        hosts.extend(list.split_whitespace().map(str::to_owned));
-    }
-    let config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true)
-        .enforce_origin_validation()
-        .with_allowed_hosts(hosts)
-        .with_max_request_body_bytes(16 * 1024);
+    let hosts = std::env::var("FINANCE_MCP_ALLOWED_HOSTS").unwrap_or_default();
+    let hosts = hosts.split_whitespace().map(str::to_owned).collect();
     let state = Mcp(app);
-    let handler = state.clone();
-    let service = StreamableHttpService::new(
-        move || Ok(handler.clone()),
-        Arc::new(LocalSessionManager::default()),
-        config,
-    );
+    let service = streamable_http(state.clone(), "finance", hosts);
     let routes = Router::new()
         .route_service("/mcp", service)
         .layer(middleware::from_fn_with_state(state, require_ticket));
-    let listener = TcpListener::bind(address).await?;
-    let capacity = Arc::new(Semaphore::new(128));
-    let mut tasks = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            result = listener.accept() => {
-                let (stream,_)=result?;
-                let Ok(permit)=capacity.clone().try_acquire_owned() else {continue};
-                let acceptor=acceptor.clone();
-                let service=TowerToHyperService::new(routes.clone());
-                tasks.spawn(async move {
-                    let _permit=permit;
-                    let Ok(Ok(stream))=tokio::time::timeout(Duration::from_secs(5),acceptor.accept(stream)).await else {return};
-                    let is_gateway=stream.get_ref().1.peer_certificates().and_then(|chain|chain.first())
-                        .and_then(|cert| crate::events::workload_identity(cert.as_ref()).ok())
-                        == Some("agent-gateway");
-                    if is_gateway {
-                        let _=Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream),service).await;
-                    }
-                });
-            }
-        }
+    psi_mcp_transport::Listener {
+        address,
+        ca: &ca,
+        certificate: &certificate,
+        key: &key,
+        expected_peer: GATEWAY_IDENTITY,
     }
+    .serve(routes, shutdown)
+    .await
 }

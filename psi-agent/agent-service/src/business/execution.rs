@@ -1,5 +1,5 @@
 use super::{self as business, Call, Evidence, Fact, Intent, Plan, Tool};
-use crate::{api::Error, policy::Review};
+use crate::{error::Error, policy::Review};
 use serde_json::{Value, json};
 use uuid::Uuid;
 

@@ -1,4 +1,4 @@
-use super::{App, Error, RequestIds, purchase::command, receipt::Version};
+use super::{App, Error, RequestIds, access::command, receipt::Version};
 use axum::{
     Extension, Json,
     extract::{Path, State, rejection::JsonRejection},

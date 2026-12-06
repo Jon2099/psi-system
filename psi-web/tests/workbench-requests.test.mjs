@@ -29,7 +29,6 @@ function setup(filename, props, path = '/warehouse/inventory', emit = () => {}) 
     './idempotency': { newIdempotencyKey: () => crypto.randomUUID() },
     './navigation': { navigate() {} },
     './PurchasePayment.vue': {},
-    './FinanceRequestAudit.vue': {},
     './DocumentProcessingHistory.vue': {},
     './TransitTransfers.vue': {},
     './ReceiptDraft.vue': {},

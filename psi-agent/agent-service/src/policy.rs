@@ -1,6 +1,6 @@
 use crate::{
-    api::Error,
     business::{Answer, Evidence, Fact},
+    error::Error,
 };
 use psi_agent_framework::policy::{Action, Error as RuleError, MAX_POLICY_BYTES};
 use serde::Serialize;

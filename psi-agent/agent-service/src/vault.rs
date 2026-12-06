@@ -1,6 +1,6 @@
 use crate::{
-    api::Error,
     auth::{Credential, digest},
+    error::Error,
 };
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,

@@ -1,25 +1,25 @@
+mod grpc;
+pub use grpc::run_grpc;
 mod receipt;
 mod replacement;
 use crate::{
     App, audit,
     auth::{Actor, advisory, digest},
-    clearing, directory,
+    clearing,
     error::{Error, Result, minor, nonempty, parse},
-    integration, missing, psi, reversal,
+    integration, missing, psi,
 };
-use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use std::{
     collections::{BTreeSet, HashSet},
-    net::SocketAddr,
+    future::Future,
     time::Duration,
 };
-use tonic::{Request, Response, Status, transport::ServerTlsConfig};
+use tonic::Request;
 use uuid::Uuid;
-use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Envelope {
@@ -519,8 +519,9 @@ async fn work_outbox(app: &App) -> Result<bool> {
     let lease = Uuid::now_v7();
     let row: Option<Outgoing> = sqlx::query_as("WITH next AS (
         SELECT o.org_id,o.event_id FROM finance_outbox o
-        WHERE o.destination='psi' AND o.delivered_at IS NULL AND o.next_attempt_at<=now()
+        WHERE o.destination='psi' AND o.delivered_at IS NULL AND o.dead_at IS NULL AND o.next_attempt_at<=now()
           AND (o.lease_until IS NULL OR o.lease_until<=now())
+          -- Dead predecessors still block later versions until replay.
           AND NOT EXISTS(SELECT 1 FROM finance_outbox p WHERE p.org_id=o.org_id AND p.destination='psi'
             AND p.aggregate_id=o.aggregate_id AND p.aggregate_version<o.aggregate_version AND p.delivered_at IS NULL)
         ORDER BY o.next_attempt_at,o.event_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
@@ -545,41 +546,71 @@ async fn work_outbox(app: &App) -> Result<bool> {
         payload_json: serde_json::to_vec(&row.payload).expect("JSON value"),
     });
     request.set_timeout(Duration::from_secs(5));
-    let confirmed = integration::event_inbox_client::EventInboxClient::new(channel.clone())
+    let event_id = row.event_id.to_string();
+    let failure = match integration::event_inbox_client::EventInboxClient::new(channel.clone())
         .deliver(request)
         .await
-        .is_ok_and(|response| response.into_inner().event_id == row.event_id.to_string());
-    sqlx::query(
+    {
+        Ok(response) if response.get_ref().event_id == event_id => None,
+        Ok(_) => Some("RECEIPT_MISMATCH".to_owned()),
+        Err(status) => Some(format!("{:?}", status.code())),
+    };
+    let exhausted = failure.is_some() && row.attempts >= 16;
+    let updated = sqlx::query(
         "UPDATE finance_outbox SET lease_id=NULL,lease_until=NULL,
-        delivered_at=CASE WHEN $4 THEN now() END,next_attempt_at=now()+make_interval(secs=>$5)
+        delivered_at=CASE WHEN $4::text IS NULL THEN now() END,
+        last_error=$4,next_attempt_at=now()+make_interval(secs=>$5),
+        dead_at=CASE WHEN $6 THEN now() END,
+        dead_reason=CASE WHEN $6 THEN 'DELIVERY_ATTEMPTS_EXHAUSTED' END
         WHERE org_id=$1 AND event_id=$2 AND lease_id=$3",
     )
     .bind(row.org_id)
     .bind(row.event_id)
     .bind(lease)
-    .bind(confirmed)
+    .bind(&failure)
     .bind(f64::from(1 << row.attempts.min(8)))
+    .bind(exhausted)
     .execute(&app.db)
     .await?;
+    if exhausted && updated.rows_affected() == 1 {
+        tracing::warn!(org=%row.org_id,event=%row.event_id,attempts=row.attempts,
+            code=failure.as_deref(),"finance PSI outbox event moved to dead letter");
+    }
     Ok(true)
 }
 
-pub async fn run_worker(app: App) {
+pub async fn run_worker(app: App, shutdown: impl Future<Output = ()>) {
+    tokio::pin!(shutdown);
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     let mut expiry = tokio::time::interval(Duration::from_secs(60));
     loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                let (incoming, funds, outgoing) = tokio::join!(work_inbox(&app.db),crate::funds::work(&app),work_outbox(&app));
-                for result in [incoming,funds,outgoing] {
-                    if let Err(err) = result { tracing::warn!(code=err.code,"finance worker operation delayed"); }
+        let process_events = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            events = async {
+                tokio::select! {
+                    _ = tick.tick() => true,
+                    _ = expiry.tick() => false,
+                }
+            } => events,
+        };
+        if process_events {
+            let (incoming, funds, outgoing) = tokio::join!(
+                work_inbox(&app.db),
+                crate::funds::work(&app),
+                work_outbox(&app)
+            );
+            for result in [incoming, funds, outgoing] {
+                if let Err(err) = result {
+                    tracing::warn!(code = err.code, "finance worker operation delayed");
                 }
             }
-            _ = expiry.tick() => {
-                if let Err(err) = trade_scan::expire(&app.db).await {
-                    tracing::warn!(%err,"trade scan expiry delayed");
-                }
-                if let Err(err) = expire_holds(&app).await { tracing::warn!(code=err.code,"finance hold expiry scan delayed"); }
+        } else {
+            if let Err(err) = trade_scan::expire(&app.db).await {
+                tracing::warn!(%err,"trade scan expiry delayed");
+            }
+            if let Err(err) = expire_holds(&app).await {
+                tracing::warn!(code = err.code, "finance hold expiry scan delayed");
             }
         }
     }
@@ -750,234 +781,6 @@ async fn expire_holds(app: &App) -> Result<()> {
                 .bind(org).bind(hold).execute(&app.db).await?;
         }
     }
-    Ok(())
-}
-
-#[derive(Clone)]
-struct Rpc {
-    app: App,
-    orgs: HashSet<Uuid>,
-}
-
-#[allow(clippy::result_large_err)]
-pub(crate) fn workload_identity(leaf: &[u8]) -> std::result::Result<&str, Status> {
-    let (_, cert) =
-        parse_x509_certificate(leaf).map_err(|_| Status::unauthenticated("INVALID_CERTIFICATE"))?;
-    let names = cert
-        .subject_alternative_name()
-        .map_err(|_| Status::unauthenticated("INVALID_CERTIFICATE"))?
-        .ok_or_else(|| Status::permission_denied("WORKLOAD_NOT_ALLOWED"))?;
-    let mut uris = names
-        .value
-        .general_names
-        .iter()
-        .filter_map(|name| match name {
-            GeneralName::URI(uri) => Some(*uri),
-            _ => None,
-        });
-    uris.next()
-        .filter(|_| uris.next().is_none())
-        .and_then(|uri| uri.strip_prefix("spiffe://psi.local/"))
-        .ok_or_else(|| Status::permission_denied("WORKLOAD_NOT_ALLOWED"))
-}
-
-pub(crate) fn require_peer<T>(
-    request: &Request<T>,
-    identities: &[&str],
-) -> std::result::Result<(), Status> {
-    let certificates = request
-        .peer_certs()
-        .ok_or_else(|| Status::unauthenticated("CERTIFICATE_REQUIRED"))?;
-    let leaf = certificates
-        .first()
-        .ok_or_else(|| Status::unauthenticated("CERTIFICATE_REQUIRED"))?;
-    let peer = workload_identity(leaf.as_ref())?;
-    if !identities.contains(&peer) {
-        return Err(Status::permission_denied("WORKLOAD_NOT_ALLOWED"));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod workload_tests {
-    use super::workload_identity;
-    use rcgen::{CertificateParams, KeyPair, SanType};
-
-    #[test]
-    fn a_workload_certificate_identifies_exactly_one_uri() {
-        let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
-        let cert = params.self_signed(&key).unwrap();
-        assert!(workload_identity(cert.der()).is_err());
-        params.subject_alt_names.push(SanType::URI(
-            "spiffe://psi.local/agent-gateway".try_into().unwrap(),
-        ));
-        let cert = params.self_signed(&key).unwrap();
-        assert_eq!(workload_identity(cert.der()).unwrap(), "agent-gateway");
-        params
-            .subject_alt_names
-            .push(SanType::URI("spiffe://psi.local/other".try_into().unwrap()));
-        let cert = params.self_signed(&key).unwrap();
-        assert!(workload_identity(cert.der()).is_err());
-    }
-}
-
-impl Rpc {
-    fn check_scope(&self, org: Uuid) -> std::result::Result<(), Status> {
-        if !self.orgs.contains(&org) {
-            return Err(Status::permission_denied("ORG_NOT_ALLOWED"));
-        }
-        Ok(())
-    }
-}
-
-#[allow(clippy::result_large_err)]
-fn rpc_id(id: &str) -> std::result::Result<Uuid, Status> {
-    Uuid::parse_str(id)
-        .ok()
-        .filter(|id| !id.is_nil())
-        .ok_or_else(|| Status::invalid_argument("INVALID_UUID"))
-}
-fn as_status(error: Error) -> Status {
-    match error.status {
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
-            Status::invalid_argument(error.code)
-        }
-        StatusCode::NOT_FOUND => Status::not_found(error.code),
-        StatusCode::FORBIDDEN => Status::permission_denied(error.code),
-        StatusCode::CONFLICT if error.code == "IDEMPOTENCY_CONFLICT" => {
-            Status::already_exists(error.code)
-        }
-        StatusCode::CONFLICT => Status::failed_precondition(error.code),
-        _ => Status::unavailable(error.code),
-    }
-}
-fn hold_response(value: Value) -> Response<reversal::HoldResponse> {
-    Response::new(reversal::HoldResponse {
-        hold_id: value["hold_id"].as_str().unwrap_or_default().into(),
-        status: value["status"].as_str().unwrap_or_default().into(),
-    })
-}
-
-#[tonic::async_trait]
-impl integration::event_inbox_server::EventInbox for Rpc {
-    async fn deliver(
-        &self,
-        request: Request<integration::EventEnvelope>,
-    ) -> std::result::Result<Response<integration::DeliveryReceipt>, Status> {
-        require_peer(&request, &["psi-server"])?;
-        let req = request.into_inner();
-        let org = rpc_id(&req.org_id)?;
-        self.check_scope(org)?;
-        if req.producer != "psi" {
-            return Err(Status::permission_denied("PRODUCER_NOT_ALLOWED"));
-        }
-        let env = Envelope {
-            event_id: rpc_id(&req.event_id)?,
-            kind: req.r#type,
-            org_id: org,
-            aggregate_id: rpc_id(&req.aggregate_id)?,
-            aggregate_version: req.aggregate_version,
-            occurred_at: req
-                .occurred_at
-                .parse()
-                .map_err(|_| Status::invalid_argument("INVALID_OCCURRED_AT"))?,
-            correlation_id: req.correlation_id,
-            payload: serde_json::from_slice(&req.payload_json)
-                .map_err(|_| Status::invalid_argument("INVALID_PAYLOAD"))?,
-        };
-        let mut tx = self.app.db.begin().await.map_err(|e| as_status(e.into()))?;
-        let accepted = deliver(&mut tx, &env).await.map_err(as_status)?;
-        tx.commit().await.map_err(|e| as_status(e.into()))?;
-        if !accepted {
-            return Err(Status::already_exists("EVENT_CONFLICT"));
-        }
-        Ok(Response::new(integration::DeliveryReceipt {
-            event_id: env.event_id.to_string(),
-        }))
-    }
-}
-#[tonic::async_trait]
-impl reversal::reversal_hold_service_server::ReversalHoldService for Rpc {
-    async fn acquire(
-        &self,
-        request: Request<reversal::AcquireRequest>,
-    ) -> std::result::Result<Response<reversal::HoldResponse>, Status> {
-        require_peer(&request, &["psi-server"])?;
-        let req = request.into_inner();
-        let org = rpc_id(&req.org_id)?;
-        self.check_scope(org)?;
-        let request = rpc_id(&req.request_id)?;
-        let mut lines = Vec::with_capacity(req.original_line_ids.len());
-        for id in req.original_line_ids {
-            lines.push(rpc_id(&id)?);
-        }
-        let mut tx = self.app.db.begin().await.map_err(|e| as_status(e.into()))?;
-        let result = acquire(&mut tx, org, request, &lines)
-            .await
-            .map_err(as_status)?;
-        tx.commit().await.map_err(|e| as_status(e.into()))?;
-        Ok(hold_response(result))
-    }
-    async fn release(
-        &self,
-        request: Request<reversal::ReleaseRequest>,
-    ) -> std::result::Result<Response<reversal::HoldResponse>, Status> {
-        require_peer(&request, &["psi-server"])?;
-        let req = request.into_inner();
-        let org = rpc_id(&req.org_id)?;
-        self.check_scope(org)?;
-        let reason = nonempty(&req.reason, 500).map_err(as_status)?;
-        release(
-            &self.app,
-            org,
-            rpc_id(&req.request_id)?,
-            rpc_id(&req.hold_id)?,
-            reason,
-            false,
-        )
-        .await
-        .map(hold_response)
-        .map_err(as_status)
-    }
-}
-#[tonic::async_trait]
-impl directory::member_scope_service_server::MemberScopeService for Rpc {
-    async fn validate_target_ref(
-        &self,
-        request: Request<directory::ValidateTargetRefRequest>,
-    ) -> std::result::Result<Response<directory::ValidateTargetRefResponse>, Status> {
-        require_peer(&request, &["account-server"])?;
-        let response = crate::membership::validate_ref(&self.app, request.into_inner())
-            .await
-            .map_err(as_status)?;
-        Ok(Response::new(response))
-    }
-}
-
-pub async fn run_grpc(
-    app: App,
-    address: SocketAddr,
-    tls: ServerTlsConfig,
-    orgs: HashSet<Uuid>,
-) -> anyhow::Result<()> {
-    let rpc = Rpc { app, orgs };
-    tonic::transport::Server::builder()
-        .tls_config(tls)?
-        .add_service(integration::event_inbox_server::EventInboxServer::new(
-            rpc.clone(),
-        ))
-        .add_service(
-            reversal::reversal_hold_service_server::ReversalHoldServiceServer::new(rpc.clone()),
-        )
-        .add_service(
-            reversal::trade_reconciliation_service_server::TradeReconciliationServiceServer::new(
-                rpc.clone(),
-            ),
-        )
-        .add_service(directory::member_scope_service_server::MemberScopeServiceServer::new(rpc))
-        .serve(address)
-        .await?;
     Ok(())
 }
 

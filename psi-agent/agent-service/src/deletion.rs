@@ -1,4 +1,4 @@
-use crate::{api::Error, auth::Principal};
+use crate::{auth::Principal, error::Error};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use sqlx::{Acquire, Either, PgConnection, PgPool, postgres::PgAdvisoryLock};

@@ -79,6 +79,7 @@ pub use events::{run_grpc, run_worker};
 pub use history::{bootstrap as bootstrap_history, consume as consume_history};
 pub use maintenance::{
     archive_events, check_balances, prepare_audit_partitions, prune_command_receipts, replay_inbox,
+    replay_outbox,
 };
 pub use mcp::run_mcp;
 pub use read::{issue_snapshot, issue_snapshot_at};

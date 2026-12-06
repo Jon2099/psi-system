@@ -1,4 +1,4 @@
-use super::{App, Error, Page, catalog_reader, page_response, page_start, selected_org};
+use super::{App, Error, Page, access::catalog_reader, page_response, page_start, selected_org};
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, RawQuery, State, rejection::QueryRejection},
@@ -205,7 +205,7 @@ pub(super) async fn create(
     headers: HeaderMap,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<(axum::http::StatusCode, Json<Value>), Error> {
-    let cmd = super::purchase::command(&headers, &user, &ids)?;
+    let cmd = super::access::command(&headers, &user, &ids)?;
     let raw = body.map_err(|_| Error::Invalid)?.0;
     let input = match resource {
         Resource::Skus => New::Sku(serde_json::from_value(raw).map_err(|_| Error::Invalid)?),
@@ -238,7 +238,7 @@ async fn edit(
     Path(id): Path<Uuid>,
     body: Result<Json<ChangeRequest<Value>>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, Error> {
-    let cmd = super::purchase::command(&headers, &user, &ids)?;
+    let cmd = super::access::command(&headers, &user, &ids)?;
     let ChangeRequest { revision, data } = body.map_err(|_| Error::Invalid)?.0;
     let input = match resource {
         Resource::Skus => Edit::Sku(serde_json::from_value(data).map_err(|_| Error::Invalid)?),
@@ -263,7 +263,7 @@ async fn status(
     Path(id): Path<Uuid>,
     body: Result<Json<ChangeRequest<bool>>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, Error> {
-    let cmd = super::purchase::command(&headers, &user, &ids)?;
+    let cmd = super::access::command(&headers, &user, &ids)?;
     let ChangeRequest { revision, data } = body.map_err(|_| Error::Invalid)?.0;
     Ok(Json(
         catalog::set_enabled(&app.db, cmd, id, resource.entity(), revision, data).await?,
@@ -278,7 +278,7 @@ async fn unit(
     Path(id): Path<Uuid>,
     body: Result<Json<ChangeRequest<UnitChange>>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, Error> {
-    let cmd = super::purchase::command(&headers, &user, &ids)?;
+    let cmd = super::access::command(&headers, &user, &ids)?;
     let ChangeRequest { revision, data } = body.map_err(|_| Error::Invalid)?.0;
     Ok(Json(catalog::unit(&app.db, cmd, id, revision, data).await?))
 }
@@ -290,7 +290,7 @@ pub(super) async fn tracking(
     Path(id): Path<String>,
     body: Result<Json<psi_application::catalog::Tracking>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, Error> {
-    let cmd = super::purchase::command(&headers, &user, &ids)?;
+    let cmd = super::access::command(&headers, &user, &ids)?;
     Ok(Json(
         psi_application::catalog::tracking(
             &app.db,

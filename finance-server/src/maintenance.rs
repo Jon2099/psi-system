@@ -152,3 +152,51 @@ pub async fn replay_inbox(db: &PgPool, org: Uuid, id: Uuid, reason: &str) -> any
     tx.commit().await?;
     Ok(json!({"event_id":id,"status":if status=="dead" {"pending"} else {&status}}))
 }
+
+pub async fn replay_outbox(
+    db: &PgPool,
+    org: Uuid,
+    id: Uuid,
+    reason: &str,
+) -> anyhow::Result<Value> {
+    let reason = reason.trim();
+    anyhow::ensure!(
+        !reason.is_empty() && reason.chars().count() <= 500,
+        "a reason of 1 to 500 characters is required"
+    );
+    let mut tx = db.begin().await?;
+    let status: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT delivered_at IS NOT NULL,dead_at IS NOT NULL FROM finance_outbox
+        WHERE org_id=$1 AND event_id=$2 AND destination='psi' FOR UPDATE",
+    )
+    .bind(org)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((delivered, dead)) = status else {
+        anyhow::bail!("PSI outbox event not found");
+    };
+    if dead {
+        sqlx::query(
+            "UPDATE finance_outbox SET attempts=0,next_attempt_at=now(),
+            dead_at=NULL,dead_reason=NULL,last_error=NULL
+            WHERE org_id=$1 AND event_id=$2",
+        )
+        .bind(org)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        audit(
+            &mut tx,
+            org,
+            None,
+            "maintenance.outbox_replay",
+            Some(id),
+            json!({"reason":reason}),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error.code))?;
+    }
+    tx.commit().await?;
+    Ok(json!({"event_id":id,"status":if delivered {"delivered"} else {"pending"}}))
+}

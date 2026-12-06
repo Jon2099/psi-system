@@ -1,6 +1,6 @@
 use super::{
     App, Error, Page, RequestIds,
-    purchase::{command, reader},
+    access::{command, reader},
     selected_org,
 };
 use axum::{

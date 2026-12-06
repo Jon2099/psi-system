@@ -99,8 +99,8 @@ pub async fn watch(feed: &Feed, db: &PgPool) {
 mod tests {
     use super::*;
     use crate::{
-        api::Error,
         db::{self, Run},
+        error::Error,
     };
     use std::time::Duration;
     use tokio::task::JoinSet;

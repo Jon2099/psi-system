@@ -1,4 +1,4 @@
-use super::{App, Error, Page, catalog_reader, page_response, page_start, selected_org};
+use super::{App, Error, Page, access::catalog_reader, page_response, page_start, selected_org};
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},

@@ -1,4 +1,4 @@
-use super::{App, Error, Page, RequestIds, page_response, page_start, purchase, selected_org};
+use super::{App, Error, Page, RequestIds, access, page_response, page_start, selected_org};
 use axum::{
     Extension, Json,
     extract::{
@@ -43,7 +43,7 @@ pub(super) async fn list(
         Some(org),
         query.map_err(|_| Error::Invalid)?.0,
     )?;
-    let (mut tx, member) = purchase::reader(&app, &user, org, alert::ROLES).await?;
+    let (mut tx, member) = access::reader(&app, &user, org, alert::ROLES).await?;
     let rows = sqlx::query_as::<_, Row>(include_str!("../sql/alerts.sql"))
         .bind(org)
         .bind(member)
@@ -64,7 +64,7 @@ pub(super) async fn change(
     headers: HeaderMap,
     body: Result<Json<alert::Change>, JsonRejection>,
 ) -> Result<Json<Value>, Error> {
-    let cmd = purchase::command(&headers, &user, &ids)?;
+    let cmd = access::command(&headers, &user, &ids)?;
     Ok(Json(
         alert::change(
             &app.db,

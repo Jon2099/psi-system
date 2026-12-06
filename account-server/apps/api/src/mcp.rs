@@ -3,7 +3,7 @@ use crate::{
     internal::{self, Config, directory},
 };
 use account_storage::now;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::{
     Router,
     extract::{Request, State},
@@ -11,11 +11,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
-    server::conn::auto::Builder,
-    service::TowerToHyperService,
-};
+use psi_mcp_transport::streamable_http;
 use rmcp::{
     ErrorData as McpError, ServerHandler,
     model::{
@@ -23,14 +19,9 @@ use rmcp::{
         PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
     },
     service::{RequestContext, RoleServer},
-    transport::streamable_http_server::{
-        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
-    },
 };
-use rustls::server::WebPkiClientVerifier;
 use serde_json::json;
-use std::{collections::BTreeMap, env, io::Cursor, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::Semaphore};
+use std::{collections::BTreeMap, env, sync::Arc, time::Duration};
 use tonic::transport::{Channel, Endpoint};
 use uuid::Uuid;
 
@@ -90,9 +81,6 @@ async fn enabled(app: &App, sub: Uuid) -> Result<bool, McpError> {
 
 async fn require_ticket(State(state): State<McpState>, mut req: Request, next: Next) -> Response {
     if req.headers().contains_key(header::ORIGIN) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    if req.extensions().get::<&'static str>() != Some(&delegation::GATEWAY) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(raw) = admin::bearer(req.headers()).map(Arc::<str>::from) else {
@@ -321,75 +309,24 @@ impl ServerHandler for McpState {
 }
 
 pub async fn serve(config: Arc<Config>, app: App) -> Result<()> {
-    let mut roots = rustls::RootCertStore::empty();
-    for ca in rustls_pemfile::certs(&mut Cursor::new(&config.ca)) {
-        roots.add(ca?)?;
-    }
-    let certs = rustls_pemfile::certs(&mut Cursor::new(&config.server_cert))
-        .collect::<Result<Vec<_>, _>>()?;
-    let key = rustls_pemfile::private_key(&mut Cursor::new(&config.server_key))?
-        .context("MCP TLS key missing")?;
-    let mut tls = rustls::ServerConfig::builder()
-        .with_client_cert_verifier(WebPkiClientVerifier::builder(Arc::new(roots)).build()?)
-        .with_single_cert(certs, key)?;
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-    let mut hosts = vec![
-        "localhost".to_owned(),
-        "127.0.0.1".to_owned(),
-        "account".to_owned(),
-    ];
-    if let Ok(extra) = env::var("ACCOUNT_MCP_ALLOWED_HOSTS") {
-        hosts.extend(extra.split_ascii_whitespace().map(str::to_owned));
-    }
-    let transport = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true)
-        .enforce_origin_validation()
-        .with_allowed_hosts(hosts)
-        .with_max_request_body_bytes(16 * 1024);
+    let hosts = env::var("ACCOUNT_MCP_ALLOWED_HOSTS").unwrap_or_default();
+    let hosts = hosts.split_ascii_whitespace().map(str::to_owned).collect();
     let state = McpState {
         app,
         config: config.clone(),
     };
-    let handlers = state.clone();
-    let service = StreamableHttpService::new(
-        move || Ok(handlers.clone()),
-        Arc::new(LocalSessionManager::default()),
-        transport,
-    );
+    let service = streamable_http(state.clone(), "account", hosts);
     let routes = Router::new()
         .route_service("/mcp", service)
         .layer(middleware::from_fn_with_state(state, require_ticket));
-    let listener = TcpListener::bind(config.mcp).await?;
-    let connection_budget = Arc::new(Semaphore::new(128));
-    let mut jobs = tokio::task::JoinSet::new();
-    let shutdown = crate::shutdown();
-    tokio::pin!(shutdown);
-    tracing::info!(address=%config.mcp,"account MCP listening");
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => break,
-            Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
-            result = listener.accept() => {
-                let (stream,_) = result?;
-                let Ok(guard) = connection_budget.clone().try_acquire_owned() else { continue; };
-                let acceptor = acceptor.clone();
-                let routes = routes.clone();
-                let prefix = config.prefix.clone();
-                jobs.spawn(async move {
-                    let _guard = guard;
-                    let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(5),acceptor.accept(stream)).await else { return; };
-                    let peer = stream.get_ref().1.peer_certificates().and_then(|chain|chain.first())
-                        .and_then(|cert|internal::peer_name(cert.as_ref(),&prefix));
-                    let Some(peer) = peer else { return; };
-                    let router = routes.layer(axum::Extension(peer));
-                    let service = TowerToHyperService::new(router);
-                    let _ = Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream),service).await;
-                });
-            }
-        }
+    let expected_peer = format!("{}{}", config.prefix, delegation::GATEWAY);
+    psi_mcp_transport::Listener {
+        address: config.mcp,
+        ca: &config.ca,
+        certificate: &config.server_cert,
+        key: &config.server_key,
+        expected_peer: &expected_peer,
     }
-    jobs.shutdown().await;
-    Ok(())
+    .serve(routes, crate::shutdown())
+    .await
 }

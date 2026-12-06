@@ -1,5 +1,5 @@
 use super::{Call, Intent, Plan, Tool, format_yuan};
-use crate::api::Error;
+use crate::error::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::LazyLock};

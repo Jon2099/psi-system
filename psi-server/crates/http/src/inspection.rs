@@ -1,4 +1,4 @@
-use super::{App, Error, RequestIds, purchase::command};
+use super::{App, Error, RequestIds, access::command};
 use axum::{
     Extension, Json,
     extract::{Path, State, rejection::JsonRejection},
@@ -137,7 +137,7 @@ pub(super) async fn list(
             cursor: filter.cursor.take(),
         },
     )?;
-    let (mut tx, member) = super::purchase::reader(&app, &user, org, READ_ROLES).await?;
+    let (mut tx, member) = super::access::reader(&app, &user, org, READ_ROLES).await?;
     let rows = filter
         .fetch(&mut tx, org, member, after, None, limit + 1)
         .await?;
@@ -156,7 +156,7 @@ pub(super) async fn detail(
     }
     let org = super::selected_org(&headers, &user)?;
     let id = Uuid::parse_str(&id).map_err(|_| Error::Invalid)?;
-    let (mut tx, member) = super::purchase::reader(&app, &user, org, READ_ROLES).await?;
+    let (mut tx, member) = super::access::reader(&app, &user, org, READ_ROLES).await?;
     let row = Filter::default()
         .fetch(&mut tx, org, member, None, Some(id), 1)
         .await?

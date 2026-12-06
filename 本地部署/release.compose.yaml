@@ -62,6 +62,7 @@ services:
   finance-api:
     image: psi-release-finance:extreme-record-20261130
     command: [serve]
+    stop_grace_period: 30s
     restart: unless-stopped
     user: "${PSI_RUN_USER}"
     environment:

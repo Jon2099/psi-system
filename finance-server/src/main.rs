@@ -5,16 +5,19 @@ use finance_server::{
 };
 use finance_server::{
     archive_events, check_balances, prepare_audit_partitions, prune_command_receipts, replay_inbox,
+    replay_outbox,
 };
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use std::{
     collections::{BTreeMap, HashSet},
     env,
+    future::Future,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
+use tokio::{sync::watch, task::JoinSet};
 use tonic::transport::{
     Certificate, Channel, ClientTlsConfig, Endpoint, Identity, ServerTlsConfig,
 };
@@ -174,11 +177,16 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", archive_events(&db).await?);
             return Ok(());
         }
-        "replay-inbox" => {
+        "replay-inbox" | "replay-outbox" => {
             let org = args.next().context("expected org_id")?.parse()?;
             let event = args.next().context("expected event_id")?.parse()?;
             let reason = args.next().context("expected replay reason")?;
-            println!("{}", replay_inbox(&db, org, event, &reason).await?);
+            ensure!(args.next().is_none(), "unexpected replay arguments");
+            let result = match action.as_str() {
+                "replay-inbox" => replay_inbox(&db, org, event, &reason).await?,
+                _ => replay_outbox(&db, org, event, &reason).await?,
+            };
+            println!("{result}");
             return Ok(());
         }
         "serve" | "api" | "worker" => (),
@@ -219,9 +227,12 @@ async fn main() -> anyhow::Result<()> {
         cursor_key,
         organization_names: Arc::new(organization_names),
     };
+    let signal = termination()?;
+    let (stop, _) = watch::channel(false);
+    let mut workers = JoinSet::new();
     if action == "worker" {
-        run_worker(app).await;
-        return Ok(());
+        spawn_worker(&mut workers, app, stop.subscribe());
+        return supervise(workers, signal, stop).await;
     }
     let address: SocketAddr = env::var("FINANCE_HTTP_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8182".into())
@@ -237,14 +248,6 @@ async fn main() -> anyhow::Result<()> {
     );
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!(addr=%listener.local_addr()?,"finance HTTP listener ready");
-    let mut workers = tokio::task::JoinSet::new();
-    if action == "serve" {
-        let app = app.clone();
-        workers.spawn(async move {
-            run_worker(app).await;
-            Ok(())
-        });
-    }
     if let Ok(address) = env::var("FINANCE_GRPC_ADDR") {
         let address = address.parse()?;
         let (ca, identity) = workload_tls()?;
@@ -254,7 +257,13 @@ async fn main() -> anyhow::Result<()> {
             .map(str::parse)
             .collect::<Result<_, _>>()?;
         let app = app.clone();
-        workers.spawn(run_grpc(app, address, tls, orgs));
+        workers.spawn(run_grpc(
+            app,
+            address,
+            tls,
+            orgs,
+            stopping(stop.subscribe()),
+        ));
     }
     if let Ok(address) = env::var("FINANCE_MCP_ADDR") {
         ensure!(
@@ -267,19 +276,80 @@ async fn main() -> anyhow::Result<()> {
             std::fs::read(required("FINANCE_WORKLOAD_CA")?)?,
             std::fs::read(required("FINANCE_WORKLOAD_CERT")?)?,
             std::fs::read(required("FINANCE_WORKLOAD_KEY")?)?,
+            stopping(stop.subscribe()),
         ));
     }
-    let server = axum::serve(listener, router(app)).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    });
-    tokio::select! {
-        result=server=>result?,
-        result=workers.join_next(), if !workers.is_empty()=>{
-            result.context("server task stopped")??.context("server task failed")?;
-            return Err(anyhow!("server task exited unexpectedly"));
-        }
+    if action == "serve" {
+        spawn_worker(&mut workers, app.clone(), stop.subscribe());
     }
-    Ok(())
+    let http_stop = stop.subscribe();
+    workers.spawn(async move {
+        axum::serve(listener, router(app))
+            .with_graceful_shutdown(stopping(http_stop))
+            .await?;
+        Ok(())
+    });
+    supervise(workers, signal, stop).await
+}
+
+async fn stopping(mut stop: watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopping| *stopping).await;
+}
+
+fn spawn_worker(tasks: &mut JoinSet<anyhow::Result<()>>, app: App, stop: watch::Receiver<bool>) {
+    tasks.spawn(async move {
+        run_worker(app, stopping(stop)).await;
+        Ok(())
+    });
+}
+
+fn termination() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        #[cfg(unix)]
+        return tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        };
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await
+    })
+}
+
+async fn supervise(
+    mut tasks: JoinSet<anyhow::Result<()>>,
+    signal: impl Future<Output = std::io::Result<()>>,
+    stop: watch::Sender<bool>,
+) -> anyhow::Result<()> {
+    let mut result = tokio::select! {
+        biased;
+        signal = signal => signal.context("waiting for shutdown signal"),
+        task = tasks.join_next() => match task {
+            Some(Ok(Ok(()))) | None => Err(anyhow!("finance task exited unexpectedly")),
+            Some(Ok(Err(error))) => Err(error),
+            Some(Err(error)) => Err(error.into()),
+        },
+    };
+    stop.send_replace(true);
+    let drain = async {
+        while let Some(task) = tasks.join_next().await {
+            let outcome = task
+                .context("finance task failed")
+                .and_then(|result| result);
+            if result.is_ok() {
+                result = outcome;
+            }
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(25), drain)
+        .await
+        .is_err()
+    {
+        tasks.shutdown().await;
+        result = result.and(Err(anyhow!("finance shutdown exceeded 25 seconds")));
+    }
+    result
 }
 
 fn is_loopback(address: IpAddr) -> bool {

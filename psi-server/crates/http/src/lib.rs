@@ -1,3 +1,5 @@
+mod access;
+use access::catalog_reader;
 mod alert;
 mod catalog;
 mod count;
@@ -35,7 +37,7 @@ use psi_grpc::{Accounts, AuthError, User};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use sqlx::{FromRow, PgPool};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -868,22 +870,6 @@ fn selected_org(headers: &HeaderMap, user: &User) -> Result<Uuid, Error> {
     }
     Ok(org)
 }
-async fn catalog_reader<'a>(
-    app: &'a App,
-    user: &User,
-    org: Uuid,
-    allow_maintainer: bool,
-) -> Result<(Transaction<'a, Postgres>, Uuid), Error> {
-    let mut tx = app.db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let member=sqlx::query_scalar("SELECT m.id FROM member m WHERE m.issuer=$1 AND m.subject=$2 AND m.org_id=$3 AND m.enabled
-        AND (EXISTS (SELECT 1 FROM member_role r WHERE r.org_id=m.org_id AND r.member_id=m.id AND r.role_code <> 'enterprise_admin') OR ($4 AND EXISTS(SELECT FROM member_capability c WHERE c.org_id=m.org_id AND c.member_id=m.id AND c.capability='catalog.manage')))")
-        .bind(&user.iss).bind(user.sub.to_string()).bind(org).bind(allow_maintainer).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
-    Ok((tx, member))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WarehouseFilter {

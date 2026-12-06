@@ -1,12 +1,12 @@
 //! Build model history from conversation-owned records and current source projections.
 use crate::{
-    api::Error,
     auth::Credential,
     business::{Answer, Evidence, Fact, Input, Plan, Tool},
     context_cache::{ContextCache, TurnIndex},
     db::{self, Run},
-    gateway::WorkerTools,
+    error::Error,
     policy::{Policy, Review as ContentReview},
+    tool_client::WorkerTools,
 };
 use account_delegation_client::AdmissionOperation;
 use psi_agent_framework::recall::Visibility;

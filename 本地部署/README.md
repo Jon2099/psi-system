@@ -90,3 +90,7 @@ Mac 对话后台读取树莓派的模型目录时，可在私有文件 `本地�
 账号与 Agent 默认使用本地配置。需要热更新时，为各服务分别配置 r-nacos 地址和专用读取凭据。账号 Compose 使用 `PSI_ACCOUNT_NACOS_ADDR`、`PSI_ACCOUNT_NACOS_USERNAME` 和 `PSI_ACCOUNT_NACOS_PASSWORD`，Agent 使用 `PSI_AGENT_NACOS_URL`、`PSI_AGENT_NACOS_USERNAME` 和 `PSI_AGENT_NACOS_PASSWORD`。管理员凭据由部署脚本用于初始化，运行时服务使用各自获准的读取身份。各命名空间下的配置文件与参数明细见 [Nacos 配置与参数说明](Nacos配置与参数说明.md)。
 
 账号网关默认发布到宿主机回环地址。部署脚本选用非回环账号主机名时，首次配置默认开放 IPv4 网卡。可通过 `PSI_ACCOUNT_BIND_IP` 显式选择服务网卡或保留回环地址。
+
+## 部署脚本测试
+
+在仓库根目录使用 Linux 或 macOS 的 Python 运行 `python3 -B -m unittest discover -s 本地部署 -p 'test_*.py'`，检查部署脚本和跨服务契约。

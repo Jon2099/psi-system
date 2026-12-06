@@ -621,7 +621,7 @@ pub async fn work(app: &App) -> Result<bool> {
          FROM finance_outbox o
          JOIN fund_instruction f ON f.org_id=o.org_id AND f.id=o.aggregate_id
          JOIN fund_instruction root ON root.org_id=f.org_id AND root.id=f.retry_root_id
-         WHERE o.destination='payment_simulator' AND o.delivered_at IS NULL AND o.next_attempt_at<=now()
+         WHERE o.destination='payment_simulator' AND o.delivered_at IS NULL AND o.dead_at IS NULL AND o.next_attempt_at<=now()
          ORDER BY o.next_attempt_at,o.event_id LIMIT 1 FOR UPDATE OF root SKIP LOCKED",
     ).fetch_optional(&mut *tx).await?;
     let Some((org, id, event_id, payload)) = next else {

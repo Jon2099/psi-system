@@ -513,21 +513,18 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hmac",
- "hyper-util",
  "payment-simulator",
  "prost",
  "protoc-bin-vendored",
+ "psi-mcp-transport",
  "rcgen",
  "reqwest",
  "rmcp",
- "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
  "tokio",
- "tokio-rustls",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -535,7 +532,6 @@ dependencies = [
  "tracing-subscriber",
  "trade-scan",
  "uuid",
- "x509-parser",
 ]
 
 [[package]]
@@ -1700,6 +1696,25 @@ name = "protoc-bin-vendored-win32"
 version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "263a3f48f01e7309e857138bd47f785585b4a005e8e56c6d2824ce91195999c3"
+
+[[package]]
+name = "psi-mcp-transport"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
+ "rmcp",
+ "rustls",
+ "rustls-pemfile",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "x509-parser",
+]
 
 [[package]]
 name = "pulldown-cmark"

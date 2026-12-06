@@ -1,5 +1,6 @@
 use finance_server::{
-    App, account, integration, migrate, router, run_grpc, run_mcp, run_worker, seed_simulation,
+    App, account, integration, migrate, replay_outbox, router, run_grpc, run_mcp, run_worker,
+    seed_simulation,
 };
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType};
 use serde_json::{Value, json};
@@ -20,6 +21,161 @@ use tonic::{
     },
 };
 use uuid::Uuid;
+
+#[derive(Clone)]
+struct PsiInbox {
+    first: Uuid,
+    rejecting: Arc<AtomicBool>,
+}
+
+#[tonic::async_trait]
+impl integration::event_inbox_server::EventInbox for PsiInbox {
+    async fn deliver(
+        &self,
+        request: Request<integration::EventEnvelope>,
+    ) -> Result<Response<integration::DeliveryReceipt>, Status> {
+        let event = request.into_inner();
+        if event.event_id == self.first.to_string() && self.rejecting.load(Ordering::Relaxed) {
+            return Err(Status::invalid_argument("fixture rejection"));
+        }
+        Ok(Response::new(integration::DeliveryReceipt {
+            event_id: event.event_id,
+        }))
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs disposable PostgreSQL via FINANCE_TEST_DATABASE_URL"]
+async fn outbox_dead_letter_and_replay_preserve_event_order() -> anyhow::Result<()> {
+    let db = PgPoolOptions::new()
+        .connect(&std::env::var("FINANCE_TEST_DATABASE_URL")?)
+        .await?;
+    migrate(&db, true).await?;
+    let seed = seed_simulation(&db).await?;
+    let org: Uuid = serde_json::from_value(seed["org_id"].clone())?;
+    let aggregate = Uuid::now_v7();
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    let independent = Uuid::now_v7();
+    for (id, aggregate, version, attempts) in [
+        (first, aggregate, 1_i64, 15_i32),
+        (second, aggregate, 2, 0),
+        (independent, Uuid::now_v7(), 1, 0),
+    ] {
+        sqlx::query(
+            "INSERT INTO finance_outbox
+             (org_id,event_id,destination,aggregate_id,aggregate_version,kind,payload,attempts)
+             VALUES ($1,$2,'psi',$3,$4,'FinanceEntryPosted.v1','{}',$5)",
+        )
+        .bind(org)
+        .bind(id)
+        .bind(aggregate)
+        .bind(version)
+        .bind(attempts)
+        .execute(&db)
+        .await?;
+    }
+
+    let rejecting = Arc::new(AtomicBool::new(true));
+    let address = port();
+    let pki = Pki::new()?;
+    let (stop_psi, psi_stopped) = tokio::sync::oneshot::channel();
+    let psi = tokio::spawn(
+        Server::builder()
+            .tls_config(pki.server(&pki.leaf("psi-server")?))?
+            .add_service(integration::event_inbox_server::EventInboxServer::new(
+                PsiInbox {
+                    first,
+                    rejecting: rejecting.clone(),
+                },
+            ))
+            .serve_with_shutdown(address, async {
+                let _ = psi_stopped.await;
+            }),
+    );
+    ready(address).await;
+    let (stop_worker, worker_stopped) = tokio::sync::oneshot::channel();
+    let worker = tokio::spawn(run_worker(
+        App {
+            db: db.clone(),
+            simulation: true,
+            account: None,
+            psi: Some(pki.channel(address, &pki.leaf("finance-server")?)?),
+            cursor_key: [0; 32],
+            organization_names: Default::default(),
+        },
+        async {
+            let _ = worker_stopped.await;
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let (dead, delivered): (bool, bool) = sqlx::query_as(
+                "SELECT
+                    EXISTS(SELECT 1 FROM finance_outbox WHERE org_id=$1 AND event_id=$2
+                           AND dead_at IS NOT NULL AND attempts=16 AND lease_id IS NULL),
+                    EXISTS(SELECT 1 FROM finance_outbox WHERE org_id=$1 AND event_id=$3
+                           AND delivered_at IS NOT NULL)",
+            )
+            .bind(org)
+            .bind(first)
+            .bind(independent)
+            .fetch_one(&db)
+            .await?;
+            if dead && delivered {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    let (second_attempts,): (i32,) =
+        sqlx::query_as("SELECT attempts FROM finance_outbox WHERE org_id=$1 AND event_id=$2")
+            .bind(org)
+            .bind(second)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(second_attempts, 0);
+
+    rejecting.store(false, Ordering::Relaxed);
+    for _ in 0..2 {
+        replay_outbox(&db, org, first, "receiver repaired").await?;
+    }
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let ordered: bool = sqlx::query_scalar(
+                "SELECT (first.delivered_at <= later.delivered_at) IS TRUE AND first.attempts=1
+                        AND first.dead_at IS NULL AND first.last_error IS NULL
+                 FROM finance_outbox first JOIN finance_outbox later USING (org_id)
+                 WHERE first.org_id=$1 AND first.event_id=$2 AND later.event_id=$3",
+            )
+            .bind(org)
+            .bind(first)
+            .bind(second)
+            .fetch_one(&db)
+            .await?;
+            if ordered {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM finance_audit WHERE org_id=$1 AND subject_id=$2
+         AND action='maintenance.outbox_replay' AND details->>'reason'='receiver repaired'",
+    )
+    .bind(org)
+    .bind(first)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(audits, 1);
+    let _ = stop_worker.send(());
+    tokio::time::timeout(Duration::from_secs(2), worker).await??;
+    let _ = stop_psi.send(());
+    tokio::time::timeout(Duration::from_secs(2), psi).await???;
+    Ok(())
+}
 
 #[derive(Clone)]
 struct Account {
@@ -52,6 +208,7 @@ impl account::token_service_server::TokenService for Account {
             subject: self.subject.clone(),
             org_id: self.org.clone(),
             audience: audience.into(),
+            token_type: "Bearer".into(),
             actor: actor.into(),
             scopes,
             ..Default::default()
@@ -159,13 +316,14 @@ async fn grpc_and_mcp_use_workload_identity_and_live_permissions() -> anyhow::Re
         cursor_key: [37; 32],
         organization_names: Default::default(),
     };
-    let worker = tokio::spawn(run_worker(app.clone()));
+    let worker = tokio::spawn(run_worker(app.clone(), std::future::pending()));
     let grpc_address = port();
     let grpc = tokio::spawn(run_grpc(
         app.clone(),
         grpc_address,
         pki.server(&finance_leaf),
         HashSet::from([org]),
+        std::future::pending(),
     ));
     ready(grpc_address).await;
     let posting = Uuid::now_v7();
@@ -310,6 +468,7 @@ async fn grpc_and_mcp_use_workload_identity_and_live_permissions() -> anyhow::Re
         pki.ca.pem().into_bytes(),
         finance_leaf.0.into_bytes(),
         finance_leaf.1.into_bytes(),
+        std::future::pending(),
     ));
     ready(mcp_address).await;
     let mcp_client = reqwest::Client::builder()

@@ -1,13 +1,12 @@
 use crate::{
-    api::Error,
-    auth::{Credential, fingerprint},
+    auth::Credential,
     business::{
         self, Answer, Call, Candidate, CatalogueConfirmation, CatalogueKind, CataloguePair,
         Evidence, Input, Intent, LossDetailRequest, LossDetails, Plan, Tool,
         execution::ToolReceipt,
     },
     db::{self, Run},
-    gateway::{AvailableTools, WorkerTools},
+    error::Error,
     history::History,
     lifecycle::{DRAIN_LIMIT, termination, unexpected},
     model::{
@@ -15,7 +14,9 @@ use crate::{
     },
     policy::{AnswerSource, Policy, Review as PolicyReview},
     recall::{self, Target as RecallTarget},
+    runtime::Review,
     setting,
+    tool_client::{AvailableTools, WorkerTools},
     tool_ledger::{self, Position, Start},
     transport::{Tls, https},
     vault::Claim,
@@ -36,7 +37,6 @@ use psi_agent_framework::{
     time::AccountingPeriod,
 };
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, types::Json as DbJson};
 use std::{future::Future, ops::ControlFlow, sync::Arc, time::Duration};
@@ -123,40 +123,6 @@ struct PlanRevision {
     history: i64,
     policy: i64,
     conflict: &'static str,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Review {
-    pub credential: Credential,
-    pub run: Uuid,
-    pub evidence_id: Uuid,
-    pub read_id: Uuid,
-    pub tool: Tool,
-    pub args: Value,
-}
-
-impl Review {
-    pub fn operation(&self) -> AdmissionOperation {
-        let membership = self.tool.reads_organization();
-        AdmissionOperation {
-            purpose: if membership {
-                "organization_read"
-            } else {
-                "evidence_read"
-            }
-            .into(),
-            run_id: self.run.to_string(),
-            evidence_id: if membership {
-                String::new()
-            } else {
-                self.evidence_id.to_string()
-            },
-            read_id: self.read_id.to_string(),
-            request_hash: fingerprint(
-                serde_json::to_vec(&(self.tool, &self.args)).expect("serializable read"),
-            ),
-        }
-    }
 }
 
 pub async fn serve() -> anyhow::Result<()> {

@@ -79,6 +79,8 @@ pub async fn authenticate(app: &App, headers: &HeaderMap, audience: &str) -> Res
             })?
             .into_inner();
         if !response.active
+            || response.token_type != "Bearer"
+            || response.cnf_jkt.is_some()
             || response.audience != audience
             || response.issuer.is_empty()
             || response.subject.is_empty()

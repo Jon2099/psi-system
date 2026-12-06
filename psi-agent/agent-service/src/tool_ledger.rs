@@ -1,8 +1,8 @@
 use crate::{
-    api::Error,
     auth::digest,
     business::{Call, Tool},
     db::{self, Result, Run},
+    error::Error,
 };
 pub use psi_agent_framework::Position;
 use serde::{Deserialize, Serialize};

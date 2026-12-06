@@ -6,7 +6,7 @@
 .admin-tabs a:hover, .admin-tabs a[aria-current] { color: var(--ink); }
 .admin-tabs a[aria-current] { border-color: var(--accent); font-weight: 600; }
 .admin-directory h1 { font-size: 24px; }
-.admin-heading, .admin-list-heading, .admin-detail-heading, .admin-page {
+.admin-heading, .admin-detail-heading, .admin-page {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
 }
 .admin-heading { margin-bottom: 18px; }
@@ -16,8 +16,7 @@
 .admin-detail-open .admin-body:has(> .admin-list) { grid-template-columns: minmax(0, 1fr); }
 .admin-detail-open .admin-list { display: none; }
 .admin-list { min-width: 0; }
-.admin-list-heading { padding: 0 0 10px; justify-content: flex-end; }
-.admin-list-heading button, .admin-page button { min-height: 36px; }
+.admin-page button { min-height: 36px; }
 .admin-filters {
   display: flex; flex-wrap: wrap; align-items: end; gap: 10px;
   padding: 12px; background: var(--surface-subtle); border: 1px solid var(--rule); border-radius: 6px;

@@ -1,6 +1,6 @@
 use super::{
-    App, Error, Page, RequestIds, catalog_reader, page_response, page_start, purchase::command,
-    selected_org,
+    App, Error, Page, RequestIds, access::catalog_reader, access::command, page_response,
+    page_start, selected_org,
 };
 use axum::{
     Extension, Json,
@@ -292,7 +292,7 @@ pub(super) async fn reviews(
         Some(org),
         page.map_err(|_| Error::Invalid)?.0,
     )?;
-    let (mut tx, member) = super::purchase::reader(&app, &user, org, QUALITY).await?;
+    let (mut tx, member) = super::access::reader(&app, &user, org, QUALITY).await?;
     if Filter::default()
         .read(&mut tx, org, member, None, Some(id), 1)
         .await?
@@ -319,7 +319,7 @@ pub(super) async fn review(
     Path((id, review)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>, Error> {
     let org = selected_org(&headers, &user)?;
-    let (mut tx, member) = super::purchase::reader(&app, &user, org, QUALITY).await?;
+    let (mut tx, member) = super::access::reader(&app, &user, org, QUALITY).await?;
     let row: Row = sqlx::query_as(include_str!("../sql/recall_reviews.sql"))
         .bind(org)
         .bind(member)

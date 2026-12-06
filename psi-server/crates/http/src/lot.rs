@@ -1,4 +1,4 @@
-use super::{App, Error, RequestIds, purchase::command};
+use super::{App, Error, RequestIds, access::command};
 use axum::{
     Extension, Json,
     extract::{Path, State, rejection::JsonRejection},
@@ -52,8 +52,7 @@ pub(super) async fn list(
             cursor: filter.cursor,
         },
     )?;
-    let (mut tx, member) =
-        super::purchase::reader(&app, &user, org, &["warehouse_operator"]).await?;
+    let (mut tx, member) = super::access::reader(&app, &user, org, &["warehouse_operator"]).await?;
     let batches = sqlx::query_as::<_, Batch>(
         "SELECT l.id, l.internal_no AS code, s.name
         FROM lot l JOIN sku s ON (s.org_id,s.id)=(l.org_id,l.sku_id)
@@ -158,7 +157,7 @@ pub(super) async fn read_trace(
     let binding = serde_json::json!([operation, id, warehouse_filter]).to_string();
     let (limit, after, scope) =
         super::page_start_at::<(Uuid, String)>(app, user, &binding, Some(org), page)?;
-    let (mut tx, member) = super::catalog_reader(app, user, org, false).await?;
+    let (mut tx, member) = super::access::catalog_reader(app, user, org, false).await?;
     let lot: Value = sqlx::query_scalar(LOT_SQL)
         .bind(org)
         .bind(member)

@@ -470,8 +470,6 @@ tbody tr:hover { background: var(--surface-subtle); }
 .selected-row, .selected-row:hover { background: var(--accent-soft); }
 .number { text-align: right; }
 .available { color: var(--accent); font-weight: 600; }
-.row-actions { text-align: right; }
-.row-actions > * + * { margin-left: 4px; }
 
 .pill {
   display: inline-flex;
@@ -738,16 +736,6 @@ tbody tr:hover { background: var(--surface-subtle); }
 }
 .card-metric dd.available, .card-metrics dd.available { color: var(--accent); }
 .card-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--quiet); overflow-wrap: anywhere; }
-.card-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--rule);
-}
-.card-foot .actions { margin-inline-start: auto; }
 
 .compact-list {
   list-style: none;
@@ -841,7 +829,6 @@ tbody tr:hover { background: var(--surface-subtle); }
   .purchasing .table-scroll tr th:first-child { position: static; background: transparent; }
   .purchasing .action-grid tr > :last-child { position: sticky; right: 0; background: var(--surface); }
   .purchasing .action-grid thead tr > :last-child { background: var(--surface-subtle); }
-  .purchasing .doc-key { display: block; inline-size: 124px; white-space: normal; overflow-wrap: anywhere; }
 }
 @media (max-width: 520px) {
   .form-grid { grid-template-columns: minmax(0, 1fr); }

@@ -1,4 +1,4 @@
-use super::{App, Error, RequestIds, purchase::command};
+use super::{App, Error, RequestIds, access::command};
 use axum::{
     Extension, Json,
     extract::{Path, State, rejection::JsonRejection},
@@ -79,7 +79,7 @@ pub(super) async fn custody_detail(
 ) -> Result<Json<Value>, Error> {
     let id = Uuid::parse_str(&id).map_err(|_| Error::Invalid)?;
     let org = super::selected_org(&headers, &user)?;
-    let (mut tx, member) = super::purchase::reader(
+    let (mut tx, member) = super::access::reader(
         &app,
         &user,
         org,

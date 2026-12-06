@@ -217,7 +217,7 @@ impl Definition {
                     .filter(|limit| (1..=20).contains(limit))
                     .ok_or(Error::Invalid)?;
                 let (mut tx, member) =
-                    super::super::purchase::reader(app, user, org, report::ROLES).await?;
+                    super::super::access::reader(app, user, org, report::ROLES).await?;
                 let result =
                     report::agent_loss_ranking(&mut tx, org, member, snapshot, by_cost, limit)
                         .await?;
@@ -247,7 +247,7 @@ impl Definition {
                     _ => return Err(Error::Invalid),
                 };
                 let (mut tx, member) =
-                    super::super::purchase::reader(app, user, org, report::ROLES).await?;
+                    super::super::access::reader(app, user, org, report::ROLES).await?;
                 let mut items: Vec<Value> = sqlx::query_scalar(sql)
                     .bind(org)
                     .bind(member)
@@ -309,7 +309,7 @@ impl Definition {
                     })
                     .transpose()?;
                 let (mut tx, member) =
-                    super::super::purchase::reader(app, user, org, OrderKind::Purchase.roles())
+                    super::super::access::reader(app, user, org, OrderKind::Purchase.roles())
                         .await?;
                 let mut items: Vec<Value> =
                     sqlx::query_scalar(include_str!("../../sql/purchase_order_candidates.sql"))
@@ -354,7 +354,7 @@ impl Definition {
                     return Err(Error::Invalid);
                 }
                 let (mut tx, member) =
-                    super::super::purchase::reader(app, user, org, kind.roles()).await?;
+                    super::super::access::reader(app, user, org, kind.roles()).await?;
                 let data = sqlx::query_scalar(include_str!("../../sql/order_fulfillment.sql"))
                     .bind(org)
                     .bind(member)

@@ -2,10 +2,10 @@ mod catalog;
 mod provider;
 
 use crate::{
-    api::Error,
     business::{self, Input, Intent, Plan, ReferenceKind, analysis, explanation},
     configuration::{Feed, Topic},
     db::{self, ModelStage, Run},
+    error::Error,
     history::{History, ModelHistory},
     transport::{client_builder, https, json_body},
 };

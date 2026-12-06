@@ -1,75 +1,19 @@
-use super::{App, Error, RequestIds, selected_org};
+use super::{
+    App, Error, RequestIds,
+    access::{command, processing_history, reader},
+    selected_org,
+};
 use axum::{
     Extension, Json,
     extract::{Path, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
 };
-use psi_application::purchase::{self, Command, Create};
+use psi_application::purchase::{self, Create};
 use psi_grpc::User;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
-
-impl From<purchase::Error> for Error {
-    fn from(err: purchase::Error) -> Self {
-        match err {
-            purchase::Error::ReversalDependency(refs) => Self::ReversalDependency(refs),
-            purchase::Error::AlreadyReversed(id) => Self::AlreadyReversed(id),
-            purchase::Error::CommandReceiptExpired => Self::CommandReceiptExpired,
-            purchase::Error::ReportExpired => Self::ReportExpired,
-            purchase::Error::ReportRange => Self::ReportRange,
-            purchase::Error::RateLimited => Self::RateLimited,
-            purchase::Error::RecallIncomplete => Self::RecallIncomplete,
-            purchase::Error::RecallEvidenceChanged => Self::RecallEvidenceChanged,
-            purchase::Error::ReturnExceeded => Self::ReturnExceeded,
-            purchase::Error::Insufficient => Self::Insufficient,
-            purchase::Error::ReservationMismatch => Self::ReservationMismatch,
-            purchase::Error::LotRecalled(line, lot) => Self::LotRecalled(line, lot),
-            purchase::Error::LotExpired(line, lot) => Self::LotExpired(line, lot),
-            purchase::Error::Frozen => Self::Frozen,
-            purchase::Error::ReceiptFrozen(lines) => Self::ReceiptFrozen(lines),
-            purchase::Error::InspectionQtyExceeded => Self::InspectionQtyExceeded,
-            purchase::Error::InspectionTimeInFuture => Self::InspectionTimeInFuture,
-            purchase::Error::SerialConflict => Self::SerialConflict,
-            purchase::Error::Invalid => Self::Semantic,
-            purchase::Error::Denied => Self::Denied,
-            purchase::Error::MemberVersion(v) => Self::MemberVersion(v),
-            purchase::Error::MemberExists => Self::MemberExists,
-            purchase::Error::SubjectUnavailable => Self::Unavailable,
-            purchase::Error::Hidden => Self::Hidden,
-            purchase::Error::WarehouseScopeUnavailable => Self::WarehouseScopeUnavailable,
-            purchase::Error::Conflict => Self::Conflict,
-            purchase::Error::Version => Self::Version,
-            purchase::Error::State => Self::State,
-            purchase::Error::CatalogCodeDuplicate => Self::CatalogCodeDuplicate,
-            purchase::Error::CatalogStructureLocked => Self::CatalogStructureLocked,
-            purchase::Error::WarehouseInUse => Self::WarehouseInUse,
-            purchase::Error::WarehouseTimezoneInvalid => Self::WarehouseTimezoneInvalid,
-            purchase::Error::Database(err) => err.into(),
-        }
-    }
-}
-
-pub(super) fn command<'a>(
-    headers: &'a HeaderMap,
-    user: &'a User,
-    ids: &'a RequestIds,
-) -> Result<Command<'a>, Error> {
-    let key = headers
-        .get("idempotency-key")
-        .and_then(|s| s.to_str().ok())
-        .filter(|s| !s.trim().is_empty() && s.len() <= 256)
-        .ok_or(Error::Invalid)?;
-    Ok(Command {
-        org: selected_org(headers, user)?,
-        subject: user.sub,
-        issuer: &user.iss,
-        key,
-        request_id: &ids.id,
-        correlation_id: ids.correlation.as_deref(),
-    })
-}
 
 pub(super) async fn create(
     State(app): State<App>,
@@ -199,30 +143,6 @@ pub(super) async fn change(
         )
         .await?,
     ))
-}
-pub(super) async fn reader<'a>(
-    app: &'a App,
-    user: &User,
-    org: Uuid,
-    roles: &[&str],
-) -> Result<(sqlx::Transaction<'a, sqlx::Postgres>, Uuid), Error> {
-    let mut tx = app.db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let member = sqlx::query_scalar(
-        "SELECT m.id FROM member m WHERE m.org_id=$1 AND m.issuer=$2 AND m.subject=$3 AND m.enabled
-        AND EXISTS(SELECT 1 FROM member_role r WHERE (r.org_id,r.member_id)=(m.org_id,m.id)
-          AND r.role_code=ANY($4))",
-    )
-    .bind(org)
-    .bind(&user.iss)
-    .bind(user.sub.to_string())
-    .bind(roles)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(Error::Denied)?;
-    Ok((tx, member))
 }
 impl Filters {
     async fn fetch(
@@ -363,29 +283,4 @@ pub(super) async fn detail(
         fields.insert("processing_history".into(), Value::Array(processing));
     }
     Ok(Json(value))
-}
-
-pub(super) async fn processing_history(
-    db: &mut sqlx::PgConnection,
-    org: Uuid,
-    document: Uuid,
-    viewer: Uuid,
-    resource: &str,
-    actions: &[&str],
-) -> Result<Vec<Value>, Error> {
-    Ok(sqlx::query_scalar(
-        "SELECT jsonb_build_object('id', id, 'action', action, 'actor_member_id', actor_ref,
-            'actor_is_self', actor_ref = $4, 'occurred_at', occurred_at, 'request_id', request_id)
-        FROM audit_event
-        WHERE org_id=$1 AND resource_type=$2 AND resource_id=$3
-          AND action=ANY($5) AND result='succeeded'
-        ORDER BY occurred_at, id",
-    )
-    .bind(org)
-    .bind(resource)
-    .bind(document)
-    .bind(viewer.to_string())
-    .bind(actions)
-    .fetch_all(db)
-    .await?)
 }

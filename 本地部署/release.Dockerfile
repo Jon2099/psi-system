@@ -25,6 +25,7 @@ COPY psi-server /build/psi-server
 COPY finance-server/trade-scan /build/finance-server/trade-scan
 COPY finance-server/proto /build/finance-server/proto
 COPY account-server/proto /build/account-server/proto
+COPY account-server/crates/mcp-transport /build/account-server/crates/mcp-transport
 WORKDIR /build/psi-server
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/release-target-business \
@@ -37,6 +38,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM rust-deps AS finance-build
 COPY finance-server /build/finance-server
 COPY payment-server /build/payment-server
+COPY account-server/proto /build/account-server/proto
+COPY account-server/crates/mcp-transport /build/account-server/crates/mcp-transport
 WORKDIR /build/finance-server
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/release-target-finance \
