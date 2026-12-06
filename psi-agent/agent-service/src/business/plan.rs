@@ -17,7 +17,7 @@ impl Plan {
         })
     }
 
-    pub fn filter_outstanding(&mut self, text: &str, prior: Option<&Self>) {
+    pub fn filter_outstanding(&mut self, outstanding: Option<bool>, prior: Option<&Self>) {
         let inherits = self.uses_previous
             && prior.is_some_and(|prior| {
                 prior.intent == self.intent
@@ -25,7 +25,7 @@ impl Plan {
                         call.tool == Tool::FinanceOpenItems && call.args["outstanding"] == true
                     })
             });
-        let outstanding = finance_status_change(text).unwrap_or(inherits);
+        let outstanding = outstanding.unwrap_or(inherits);
         if outstanding {
             for call in self
                 .calls
@@ -37,7 +37,12 @@ impl Plan {
         }
     }
 
-    pub(crate) fn require_supported_followup(&mut self, text: &str, unsupported: bool) {
+    pub(crate) fn require_supported_followup(
+        &mut self,
+        text: &str,
+        outstanding: Option<bool>,
+        unsupported: bool,
+    ) {
         let finance = matches!(self.intent, Some(Intent::Receivables | Intent::Payables));
         let unknown_finance_filter = finance
             && ([
@@ -55,7 +60,7 @@ impl Plan {
             .iter()
             .any(|term| text.contains(term))
                 || (text.contains("只看") || text.contains("仅看"))
-                    && finance_status_change(text).is_none()
+                    && outstanding.is_none()
                     && self.condition_sources.get(&Condition::Reference) != Some(&Source::Message)
                     && self.condition_sources.get(&Condition::Window) != Some(&Source::Message));
         if unsupported || unknown_finance_filter {
@@ -83,6 +88,7 @@ impl Plan {
             lookup: None,
             rank_by: None,
             clarification: None,
+            direct_reply: None,
             choose_warehouse: false,
             awaiting_inventory_metric: false,
             catalogue_confirmation: None,
@@ -90,6 +96,21 @@ impl Plan {
             loss_details: None,
             missing: vec![],
         }
+    }
+
+    pub(crate) fn direct(filters: Filters, reply: DirectReply) -> Self {
+        let mut plan = Self::empty(None, filters);
+        plan.direct_reply = Some(reply);
+        plan
+    }
+
+    pub(crate) fn into_direct_guidance(mut self, contract: i16) -> Self {
+        if contract >= crate::db::TURN_EXECUTION_CONTRACT
+            && let Some(text) = self.clarification.take()
+        {
+            self.direct_reply = Some(DirectReply::Guidance(text));
+        }
+        self
     }
 
     pub(crate) fn assistant_identity() -> Self {
@@ -170,7 +191,7 @@ impl Plan {
         Self::query_guidance(text)
     }
 
-    pub fn history_clarification(filters: Filters, offers: Vec<crate::recall::Offered>) -> Self {
+    pub fn history_clarification(filters: Filters, offers: Vec<HistoryOffer>) -> Self {
         let mut plan = Self::empty(None, filters);
         plan.clarification(if offers.is_empty() {
             "没有找到当前可选的库存或报损查询，请指定轮次或重新描述查询条件。"

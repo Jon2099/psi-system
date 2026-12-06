@@ -1,4 +1,5 @@
 use super::*;
+use crate::turn::{inventory_scope_input, new_task_question};
 
 #[test]
 fn inherited_inventory_scope_is_not_parsed_as_a_new_warehouse_name() {
@@ -1890,7 +1891,7 @@ fn empty_loss_ranking_requires_period_coverage_and_the_requested_basis() {
 #[test]
 fn finance_open_items_uses_the_finance_book_contract() {
     let mut plan = window_plan("未核销的应付款", None, Filters::default());
-    plan.filter_outstanding("未核销的应付款", None);
+    plan.filter_outstanding(finance_status_change("未核销的应付款"), None);
     assert_eq!(plan.intent, Some(Intent::Payables));
     assert_eq!(plan.calls[0].args["book"], "supplier");
     assert_eq!(plan.calls[0].args["outstanding"], true);
@@ -1908,11 +1909,11 @@ fn finance_open_items_uses_the_finance_book_contract() {
         Some(&plan),
         Filters::default(),
     );
-    continued.filter_outstanding("截至截止日呢", Some(&plan));
+    continued.filter_outstanding(finance_status_change("截至截止日呢"), Some(&plan));
     assert_eq!(continued.calls[0].args["outstanding"], true);
     assert_eq!(continued.calls[0].args["as_of"], cutoff);
     let mut all = window_plan("改查全部应付款", Some(&plan), Filters::default());
-    all.filter_outstanding("改查全部应付款", Some(&plan));
+    all.filter_outstanding(finance_status_change("改查全部应付款"), Some(&plan));
     assert!(all.calls[0].args.get("outstanding").is_none());
     let now = window_plan("当前应付款", None, Filters::default());
     assert!(now.calls[0].args.get("as_of").is_none());
@@ -2018,7 +2019,7 @@ fn finance_total_to_detail_followups_preserve_scope_across_turns() {
                 revision: 1,
                 previous_accounting_period: None,
             }, None, true);
-            next.filter_outstanding(question, Some(&previous));
+            next.filter_outstanding(finance_status_change(question), Some(&previous));
             analysis::apply(&mut next, output.analysis.as_ref(), Some(&previous), &scopes);
             assert!(next.uses_previous);
             assert_eq!(next.intent, Some(intent));
@@ -2049,7 +2050,7 @@ fn detail_accepts_a_valid_metric_and_checks_intent_and_permission() {
     );
     let text = "改查全部应收款明细";
     let mut all = window_plan(text, Some(&plan), Filters::default());
-    all.filter_outstanding(text, Some(&plan));
+    all.filter_outstanding(finance_status_change(text), Some(&plan));
     analysis::apply(&mut all, Some(&detail), Some(&plan), &scopes);
     assert!(all.clarification.is_none());
     assert!(all.calls[0].args.get("outstanding").is_none());

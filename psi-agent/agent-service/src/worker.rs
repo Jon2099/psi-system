@@ -1,3 +1,5 @@
+mod planning;
+
 use crate::{
     auth::Credential,
     business::{
@@ -7,18 +9,18 @@ use crate::{
     },
     db::{self, Run},
     error::Error,
+    evidence_review::{self, Access},
     history::History,
     lifecycle::{DRAIN_LIMIT, termination, unexpected},
-    model::{
-        AccountField, AssistantIntent, ContinuationContext, IntentDecision, IntentOutput, Models,
-    },
+    model::{AssistantIntent, ContinuationContext, IntentOutput, Models},
     policy::{AnswerSource, Policy, Review as PolicyReview},
-    recall::{self, Target as RecallTarget},
+    recall,
     runtime::Review,
     setting,
     tool_client::{AvailableTools, WorkerTools},
     tool_ledger::{self, Position, Start},
     transport::{Tls, https},
+    turn::{self, RecallTarget, TaskBoundary},
     vault::Claim,
 };
 use account_delegation_client::{AdmissionOperation, DelegationClient};
@@ -100,6 +102,7 @@ struct PreviousTurn {
     input: Option<DbJson<Input>>,
     plan: Option<DbJson<Plan>>,
     answer: Option<DbJson<Answer>>,
+    newer_inputs: DbJson<Vec<TaskBoundary>>,
 }
 
 impl PreviousTurn {
@@ -126,6 +129,19 @@ struct PlanRevision {
 }
 
 pub async fn serve() -> anyhow::Result<()> {
+    let floor = match std::env::var("AGENT_MIN_EXECUTION_CONTRACT") {
+        Ok(value) => value.parse()?,
+        Err(std::env::VarError::NotPresent) => 1,
+        Err(error) => return Err(error.into()),
+    };
+    let supported = db::execution_contracts(floor).ok_or_else(|| {
+        anyhow::anyhow!("AGENT_MIN_EXECUTION_CONTRACT is outside the readable contract range")
+    })?;
+    tracing::info!(
+        min = floor,
+        current = db::CURRENT_CONTRACT,
+        "agent execution contracts"
+    );
     let tls = Tls::load()?;
     let db = crate::pool("AGENT_DATABASE_URL", 12).await?;
     let restored = crate::deletion::check_startup(&db).await?;
@@ -156,7 +172,7 @@ pub async fn serve() -> anyhow::Result<()> {
     let wake = Notify::new();
     let pools = [("worker", &state.db)];
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let mut work = std::pin::pin!(state.work(&wake, stopped));
+    let mut work = std::pin::pin!(state.work(&wake, stopped, supported));
     let mut evidence = std::pin::pin!(listener.serve("agent-api", router));
     tokio::select! {
         result = &mut evidence => unexpected("evidence listener", result),
@@ -247,7 +263,12 @@ pub(crate) async fn run_with_lease(
 }
 
 impl Worker {
-    async fn work(&self, wake: &Notify, mut stop: tokio::sync::oneshot::Receiver<()>) {
+    async fn work(
+        &self,
+        wake: &Notify,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+        supported: &[i16],
+    ) {
         let mut jobs = JoinSet::new();
         let mut tick = tokio::time::interval(crate::queue::scan_interval());
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -275,7 +296,7 @@ impl Worker {
                     break 'claiming;
                 }
                 let route = self.models.snapshot();
-                match db::claim_with_route(&self.db, &route).await {
+                match db::claim_with_route(&self.db, &route, supported).await {
                     Ok(db::Claim::Acquired(work)) => {
                         retried = false;
                         let (run, claim) = *work;
@@ -399,27 +420,10 @@ impl Worker {
                 }
             }
         }
-        let receipt_posting = business::is_receipt_posting_request(&run.input.text);
-        if run.contract_version >= db::PURCHASE_PAYMENT_ENTRY_CONTRACT
-            && (receipt_posting
-                || run.input.resume_from_run_id.is_none()
-                    && business::is_purchase_payment_request(&run.input.text))
+        if run.contract_version < db::TURN_EXECUTION_CONTRACT
+            && let Some(reply) = turn::operational_reply(&run.input.0, run.contract_version)
         {
-            let order = run
-                .input
-                .context
-                .reference
-                .as_ref()
-                .filter(|reference| {
-                    reference.kind == business::ReferenceKind::PurchaseOrder
-                        && !reference.id.is_nil()
-                })
-                .map(|reference| reference.id);
-            let answer = if receipt_posting {
-                Answer::receipt_posting()
-            } else {
-                Answer::purchase_payment(order)
-            };
+            let answer = reply.answer();
             let delivery = self.delivery(run, claim).await?;
             delivery.review.value(&answer)?;
             if run.contract_version >= db::TASK_VERSION_CONTRACT && run.plan.is_none() {
@@ -697,23 +701,27 @@ impl Worker {
             plan.intent,
             plan.analysis.as_ref(),
         )?;
-        let page = Call {
-            tool: Tool::InventoryEvidencePage,
-            args: json!({"evidence_ref":evidence.snapshot,"limit":1}),
-        };
-        let current = self.dispatch(run, credential, op, &page, None).await?;
-        if !business::inventory_matches(
-            &current,
-            evidence.window.as_ref().unwrap(),
-            evidence.snapshot.unwrap(),
-            &evidence.warehouses,
-        ) || current["scope"]["group_by"] != data["scope"]["group_by"]
-            || business::timestamp(&current["read_at"]) != Some(evidence.read_at)
+        let review = self.content(run, "tool_receipt")?;
+        let (current, access) = evidence_review::recheck(
+            &review,
+            &evidence,
+            json!({"evidence_ref":evidence.snapshot,"limit":1}),
+            run.org_id,
+            |args| async move {
+                let page = Call {
+                    tool: Tool::InventoryEvidencePage,
+                    args,
+                };
+                self.dispatch(run, credential, op, &page, None).await
+            },
+        )
+        .await?;
+        if current["scope"]["group_by"] != data["scope"]["group_by"]
             || current["source_watermark"] != data["source_watermark"]
         {
             return Err(Error::Hidden);
         }
-        if current["cost_visible"] != true && data["cost_visible"] == true {
+        if matches!(access, Access::Full { cost: false }) && data["cost_visible"] == true {
             data["cost_visible"] = json!(false);
             for row in data["rows"].as_array_mut().into_iter().flatten() {
                 if let Some(item) = row.as_object_mut() {
@@ -780,482 +788,6 @@ impl Worker {
         db::write_plan(&mut tx, run, plan).await?;
         tx.commit().await?;
         Ok(())
-    }
-
-    async fn plan(
-        &self,
-        run: &Run,
-        credential: &Credential,
-        operation: &AdmissionOperation,
-    ) -> Result<(Plan, Option<PlanRevision>), Error> {
-        let mut input = run.input.0.clone();
-        let task_versions = run.contract_version >= db::TASK_VERSION_CONTRACT;
-        if task_versions && let Some(text) = business::new_task_question(&input.text) {
-            input.text = text.to_owned();
-            input.start_new_task = true;
-        }
-        if run.contract_version >= db::INVENTORY_FOLLOWUP_CONTRACT {
-            input = business::inventory_scope_input(
-                &input,
-                run.contract_version >= db::INVENTORY_GROUPING_CONTRACT,
-            );
-        }
-        let reply_to = input.reply_to_run_id;
-        let selected_result = input.resume_from_run_id;
-        let direct_resume = selected_result.is_some()
-            && matches!(
-                input.text.trim(),
-                "沿用这一轮查询" | "按仓库拆开" | "看合计"
-            );
-        let loss_request = (run.contract_version >= db::LOSS_DETAILS_CONTRACT)
-            .then(|| LossDetailRequest::parse(&input.text))
-            .flatten();
-        let history_contract = run.contract_version.max(db::CLARIFICATION_CONTRACT);
-        let supported = &db::SUPPORTED_CONTRACTS
-            [..db::SUPPORTED_CONTRACTS.partition_point(|version| *version <= history_contract)];
-        let review = self.content(run, "plan_history")?;
-        let history = self.history(run, credential, operation, input.start_new_task);
-        if run.contract_version >= db::HISTORY_RECALL_CONTRACT
-            && !input.start_new_task
-            && reply_to.is_none()
-            && selected_result.is_none()
-            && input.context.reference.is_none()
-            && input.context.payment_statement.is_none()
-            && let Some(target) = recall::target(&input.text)
-        {
-            return self
-                .recall_plan(&history, input, supported, &review, target)
-                .await;
-        }
-        let interpreting = !input.text.trim().is_empty()
-            && !direct_resume
-            && reply_to.is_none()
-            && loss_request.is_none()
-            && self.models.configured(run.org_id);
-        let implicit_lookup = run.contract_version >= db::ANALYSIS_CONTRACT
-            && !input.start_new_task
-            && reply_to.is_none()
-            && loss_request.is_none()
-            && selected_result.is_none()
-            && input.context.payment_statement.is_none();
-        let last_business = if implicit_lookup {
-            self.previous_turn(run, supported, false, None, true, true)
-                .await?
-        } else {
-            None
-        };
-        let candidate = last_business.as_ref().and_then(|turn| {
-            let plan = turn.visible_plan(&review)?;
-            (!plan.calls.is_empty()
-                && plan
-                    .calls
-                    .iter()
-                    .all(|call| call.tool.delegated_scopes(&credential.scopes).is_some()))
-            .then_some((turn, plan))
-        });
-        let output = if interpreting {
-            let metrics = (run.contract_version >= db::ANALYSIS_CONTRACT)
-                .then(|| business::analysis::catalog(&credential.scopes));
-            let continuation = candidate.map(|(turn, plan)| ContinuationContext {
-                summary: plan.continuation_summary(),
-                history_revision: turn.history_revision,
-                policy_revision: review.version(),
-            });
-            self.models
-                .infer(&self.db, run, &history, metrics, continuation)
-                .await?
-        } else {
-            IntentOutput::default()
-        };
-        let output = if run.contract_version >= db::ANALYSIS_CONTRACT {
-            output.resolve_followup(&input, candidate.map(|(_, plan)| plan))
-        } else {
-            output
-        };
-        let decision = output.intent;
-        let assistant = match decision {
-            Some(IntentDecision::Assistant(intent)) => Some(intent),
-            _ => None,
-        };
-        match assistant {
-            Some(AssistantIntent::AssistantIdentity) => {
-                return Ok((Plan::assistant_identity(), None));
-            }
-            Some(AssistantIntent::AccessScope) => {
-                let scope = match self.tools.available_tools(credential, operation).await {
-                    Ok(scope) => scope,
-                    Err(Error::Unauthorized) => return Err(Error::Unauthorized),
-                    Err(_) => AvailableTools {
-                        incomplete: true,
-                        ..Default::default()
-                    },
-                };
-                return Ok((
-                    Plan::available_queries(&scope.tools, scope.inventory_cost, scope.incomplete),
-                    None,
-                ));
-            }
-            Some(AssistantIntent::ClarifyScope) => {
-                return Ok((
-                    Plan::query_guidance(
-                        "您想了解当前账号能查看哪些业务，还是想知道这份结果可以按哪些维度查看？",
-                    ),
-                    None,
-                ));
-            }
-            Some(AssistantIntent::VerifyPrevious) => {
-                let Some(amount) = output
-                    .quoted_amount
-                    .as_deref()
-                    .and_then(|quote| business::normalize_quoted_amount(&input.text, quote))
-                    .filter(|_| !input.start_new_task)
-                else {
-                    return Ok((
-                        Plan::query_guidance("你想核对上一轮的哪个金额或哪项结果？"),
-                        None,
-                    ));
-                };
-                let revision = PlanRevision {
-                    history: history.source_revision().await?,
-                    policy: review.version(),
-                    conflict: "HISTORY_CHANGED",
-                };
-                let message = history
-                    .review_finance_amount(&amount, revision.history)
-                    .await?;
-                return Ok((Plan::query_guidance(&message), Some(revision)));
-            }
-            _ => {}
-        }
-        if interpreting && decision.is_none() && !business::inventory_topic(&input.text) {
-            let plan = if input.context.reference.is_some() {
-                Plan::unclear_reference_question()
-            } else {
-                Plan::query_guidance("请说明您想查看的业务、结果或查询条件。")
-            };
-            return Ok((plan, None));
-        }
-        let continue_confirmed =
-            !input.start_new_task && (direct_resume || output.is_continuation());
-        let dimensions = assistant == Some(AssistantIntent::ResultDimensions);
-        let resume_from = selected_result.filter(|_| continue_confirmed);
-        input.resume_from_run_id = resume_from;
-        let implicit_continuation = implicit_lookup && (continue_confirmed || dimensions);
-        let previous = if implicit_continuation {
-            candidate.map(|(turn, _)| turn)
-        } else {
-            None
-        };
-        let other_previous = if input.start_new_task || implicit_continuation {
-            None
-        } else {
-            self.previous_turn(
-                run,
-                supported,
-                reply_to.is_some() || loss_request.is_some() || resume_from.is_some(),
-                resume_from,
-                continue_confirmed || dimensions,
-                dimensions,
-            )
-            .await?
-        };
-        let previous = previous.or(other_previous.as_ref());
-        let prior = previous.and_then(|turn| turn.visible_plan(&review));
-        if dimensions {
-            let visible_result = previous.is_some_and(|turn| {
-                turn.answer.as_ref().is_some_and(|answer| {
-                    !answer.evidence.is_empty()
-                        && review.for_run(turn.id).masked_text(&answer.text).is_ok()
-                })
-            });
-            let intent = prior
-                .filter(|_| visible_result)
-                .and_then(|plan| plan.intent);
-            return Ok((Plan::result_dimensions(intent), None));
-        }
-        if continue_confirmed && resume_from.is_none() && prior.is_none() {
-            return Ok((
-                Plan::query_guidance("请先指定要继续的查询，或说明新的查询条件。"),
-                None,
-            ));
-        }
-        if implicit_continuation
-            && continue_confirmed
-            && let Some(turn) = previous
-        {
-            let visible = if let Some(answer) = turn.answer.as_ref() {
-                history.query_scope_visible(turn.id, &answer.0).await?
-            } else {
-                false
-            };
-            if !visible {
-                return Ok((
-                    Plan::query_guidance("上一轮查询的范围当前不可用，请重新指定要查询的条件。"),
-                    None,
-                ));
-            }
-        }
-        if resume_from.is_some()
-            && (prior.is_none_or(|plan| {
-                !plan.intent.is_some_and(Intent::inventory) || plan.window.is_none()
-            }) || previous.is_none_or(|turn| {
-                let content = review.for_run(turn.id);
-                turn.answer.as_ref().is_none_or(|answer| {
-                    content.masked_text(&answer.text).is_err()
-                        || !answer.evidence.iter().any(|item| {
-                            matches!(
-                                item["tool"].as_str(),
-                                Some(
-                                    "inventory_period_summary"
-                                        | "inventory_loss_ranking"
-                                        | "inventory_evidence_page"
-                                )
-                            )
-                        })
-                })
-            }))
-        {
-            return Err(Error::Conflict("HISTORY_REFERENCE_UNAVAILABLE"));
-        }
-        let open = previous
-            .filter(|turn| turn.is_clarification)
-            .and_then(|turn| {
-                let answer = review
-                    .for_run(turn.id)
-                    .clarification(turn.answer.as_ref()?.0.clone())
-                    .ok()?;
-                (answer.coverage == "clarification").then_some(Clarification {
-                    id: turn.id,
-                    anchor: turn,
-                    state: (prior?, answer),
-                })
-            });
-        let binding = clarification::bind(reply_to.as_ref(), open)
-            .map_err(|_| Error::Conflict("CLARIFICATION_CHANGED"))?;
-        let prior = prior
-            .filter(|_| binding.is_some() || previous.is_none_or(|turn| !turn.is_clarification));
-        if run.contract_version >= db::HISTORY_RECALL_CONTRACT
-            && let Some(bound) = &binding
-            && !bound.state.0.history_offers.is_empty()
-            && (reply_to.is_some() || recall::choice_turn(&input.text).is_some())
-        {
-            return self
-                .confirm_history(&history, input, supported, &review, bound)
-                .await;
-        }
-        if run.contract_version >= db::HISTORY_RECALL_CONTRACT
-            && resume_from.is_none()
-            && reply_to.is_none()
-            && recall::choice_turn(&input.text).is_some()
-        {
-            return Err(Error::Conflict("CLARIFICATION_CHANGED"));
-        }
-        if let Some(request) = loss_request {
-            let source = previous.zip(prior).and_then(|(turn, plan)| {
-                if let Some(LossDetails::Choose { source, .. }) = &plan.loss_details {
-                    binding.as_ref().map(|_| *source)
-                } else if !turn.is_clarification {
-                    Some(turn.id)
-                } else {
-                    None
-                }
-            });
-            let mut reports = if let Some(source) = source {
-                self.loss_reports(run, source, supported, &review).await?
-            } else {
-                vec![]
-            };
-            if let Some(bound) = &binding
-                && let Some(LossDetails::Choose { choices, .. }) = &bound.state.0.loss_details
-            {
-                reports.retain(|item| {
-                    choices.iter().any(|period| {
-                        Some(period.snapshot) == item.snapshot
-                            && Some(period.role) == item.period_role
-                            && Some(&period.choice.window) == item.window.as_ref()
-                            && bound.state.1.time_choices.contains(&period.choice)
-                    })
-                });
-                if matches!(request, LossDetailRequest::Period(_))
-                    && !reports.iter().any(|item| request.includes(item))
-                {
-                    return Err(Error::Conflict("CLARIFICATION_CHANGED"));
-                }
-            }
-            let revision = previous.map(|turn| PlanRevision {
-                history: turn.history_revision,
-                policy: review.version(),
-                conflict: if reply_to.is_some() {
-                    "CLARIFICATION_CHANGED"
-                } else {
-                    "HISTORY_CHANGED"
-                },
-            });
-            let filters = prior.map(|plan| plan.filters.clone()).unwrap_or_default();
-            let mut plan = Plan::loss_details(&input, request, source, filters, reports);
-            plan.based_on_run_id = resume_from;
-            if task_versions && source.is_some() {
-                plan.bind_task(
-                    run.id,
-                    previous.zip(prior).map(|(turn, plan)| (turn.id, plan)),
-                );
-            }
-            return Ok((plan, revision));
-        }
-        let mut reply_anchor = None;
-        let mut revision = resume_from.zip(previous).map(|(_, base)| PlanRevision {
-            history: base.history_revision,
-            policy: review.version(),
-            conflict: "HISTORY_CHANGED",
-        });
-        if let Some(bound) = binding {
-            let (prior, answer) = bound.state;
-            let expected = || PlanRevision {
-                history: bound.anchor.history_revision,
-                policy: review.version(),
-                conflict: "CLARIFICATION_CHANGED",
-            };
-            if run.contract_version >= db::CLARIFICATION_CONTRACT
-                && let Some(mut resumed) = prior.resume_catalogue(&input, &answer.candidates)
-            {
-                if task_versions {
-                    resumed.bind_task(run.id, Some((bound.id, prior)));
-                }
-                return Ok((resumed, Some(expected())));
-            }
-            if prior.answers_clarification(&input, &answer) {
-                reply_anchor = Some(bound.anchor);
-            }
-            if reply_anchor.is_some() || reply_to.is_some() {
-                revision = Some(expected());
-            }
-        }
-        let preferred: Option<Value> = sqlx::query_scalar(
-            "select value from agent_memory where org_id=$1 and issuer=$2
-            and subject=$3 and client_id=$4 and key='default_warehouse' and value is not null",
-        )
-        .bind(run.org_id)
-        .bind(&run.issuer)
-        .bind(run.subject)
-        .bind(credential.client.as_deref())
-        .fetch_optional(&self.db)
-        .await?;
-        let warehouse = preferred
-            .filter(|value| review.value(value).is_ok())
-            .and_then(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()));
-        if !interpreting
-            && !continue_confirmed
-            && reply_anchor.is_none()
-            && reply_to.is_none()
-            && input.context.reference.is_some()
-            && business::classify(&input.text).is_none()
-        {
-            return Ok((Plan::unclear_reference_question(), revision));
-        }
-        let calendar = if let Some(origin) = reply_anchor {
-            calendar(
-                origin.received_at,
-                &origin.timezone,
-                origin.week_start,
-                origin.turn_seq,
-                origin.calendar_revision,
-                origin.previous_accounting_period.as_ref(),
-            )?
-        } else {
-            calendar(
-                run.received_at,
-                &run.timezone,
-                run.week_start,
-                run.turn_seq,
-                run.calendar_revision,
-                run.previous_accounting_period.as_ref(),
-            )?
-        };
-        let prior = prior.filter(|_| continue_confirmed || reply_anchor.is_some());
-        let mut plan = plan_business_query(
-            run.contract_version,
-            &input,
-            prior,
-            &output,
-            calendar,
-            warehouse,
-            continue_confirmed,
-            &credential.scopes,
-        );
-        plan.based_on_run_id = resume_from;
-        if task_versions
-            && (plan.uses_previous || resume_from.is_some())
-            && let Some((base, matched)) = previous.zip(prior)
-        {
-            plan.bind_task(run.id, Some((base.id, matched)));
-            revision.get_or_insert(PlanRevision {
-                history: base.history_revision,
-                policy: review.version(),
-                conflict: "HISTORY_CHANGED",
-            });
-        }
-        if run.contract_version >= db::PURCHASE_CANDIDATES_CONTRACT
-            && resume_from.is_none()
-            && !input.context.clears_scope()
-        {
-            plan.offer_purchase_candidates(&input, calendar);
-        }
-        if plan.catalogue_pair.is_some()
-            && (run.contract_version < db::PAIRED_CATALOGUE_CONTRACT
-                || plan.awaiting_inventory_metric
-                    && run.contract_version < db::METRIC_SCOPE_CONTRACT)
-        {
-            plan.require_single_named_filter();
-        }
-        Ok((plan, revision))
-    }
-
-    async fn previous_turn(
-        &self,
-        run: &Run,
-        supported: &[i16],
-        include_unknown_contract: bool,
-        selected: Option<Uuid>,
-        business_only: bool,
-        include_answer: bool,
-    ) -> Result<Option<PreviousTurn>, Error> {
-        Ok(sqlx::query_as::<_, PreviousTurn>(
-            "select r.id,r.status='clarification' as is_clarification,
-             r.received_at,r.turn_seq,r.timezone,r.week_start,r.calendar_revision,
-             r.previous_accounting_period,c.history_revision,
-             case when r.contract_version=any($3) then r.input end as input,
-             case when r.contract_version=any($3) then r.plan end as plan,
-             case when r.contract_version=any($3) and ($8::uuid is not null or $10 or r.status='clarification'
-                 and not exists (select 1 from agent_run later where later.conversation_id=r.conversation_id
-                 and later.turn_seq>r.turn_seq and later.turn_seq<$2 and later.status in ('completed','clarification')))
-                 then r.answer end as answer
-              from agent_run r join agent_conversation c on c.id=r.conversation_id
-              where c.id=$1 and r.turn_seq<$2 and r.status in ('completed','clarification')
-              and ($4 or (r.plan is not null and r.contract_version=any($3)))
-              and ($8::uuid is null or (r.id=$8 and r.status='completed'))
-              and (not $9 or (r.status='completed' and r.plan->>'intent' is not null
-                 and ($8::uuid is not null or not exists (
-                     select 1 from agent_run newer
-                     where newer.conversation_id=r.conversation_id
-                       and newer.turn_seq>r.turn_seq and newer.turn_seq<$2
-                       and (newer.input->'start_new_task'='true'::jsonb
-                           or newer.input->>'text' ~ '^[[:space:]]*请?[[:space:]]*(另查|(换个问题|另起查询|新问题)($|[[:space:]。，,：:]))')
-                 ))))
-              and c.org_id=$5 and c.issuer=$6 and c.subject=$7 and c.deleted_at is null
-              order by r.turn_seq desc limit 1",
-        )
-        .bind(run.conversation_id)
-        .bind(run.turn_seq)
-        .bind(supported)
-        .bind(include_unknown_contract)
-        .bind(run.org_id)
-        .bind(&run.issuer)
-        .bind(run.subject)
-        .bind(selected)
-        .bind(business_only)
-        .bind(include_answer)
-        .fetch_optional(&self.db)
-        .await?)
     }
 
     fn history<'a>(
@@ -1350,7 +882,7 @@ impl Worker {
         if input.context.reference.is_some() || input.context.payment_statement.is_some() {
             return Err(changed());
         }
-        let turn = recall::choice_turn(&input.text).ok_or_else(changed)?;
+        let turn = turn::choice_turn(&input.text).ok_or_else(changed)?;
         let (pending, answer) = &bound.state;
         let expected = pending
             .history_offers
@@ -1488,6 +1020,7 @@ struct BusinessRun<'a> {
 
 enum RunOutput {
     Clarification(Box<Plan>),
+    Direct(Box<Answer>),
     Catalogue(&'static str, CatalogueResult),
     Answer {
         intent: Option<Intent>,
@@ -1505,7 +1038,13 @@ impl RunPort for BusinessRun<'_> {
         let plan = if let Some(saved) = &run.plan {
             saved.0.clone()
         } else {
-            let (mut plan, revision) = worker.plan(run, credential, op).await?;
+            let (mut plan, revision) = if run.contract_version >= db::TURN_EXECUTION_CONTRACT
+                && let Some(reply) = turn::operational_reply(&run.input.0, run.contract_version)
+            {
+                (Plan::direct(run.input.context.clone(), reply), None)
+            } else {
+                worker.plan(run, credential, op).await?
+            };
             if run.contract_version >= db::TASK_VERSION_CONTRACT && plan.task_id.is_none() {
                 plan.bind_task(run.id, None);
             }
@@ -1521,6 +1060,11 @@ impl RunPort for BusinessRun<'_> {
 
     async fn resolve(&self, mut plan: Plan) -> Result<ControlFlow<RunOutput, Plan>, Error> {
         let (worker, run, credential, op) = (self.worker, self.run, &self.credential, &self.op);
+        if let Some(reply) = &plan.direct_reply {
+            return Ok(ControlFlow::Break(RunOutput::Direct(Box::new(
+                reply.answer(),
+            ))));
+        }
         if plan.clarification.is_some() {
             return Ok(ControlFlow::Break(RunOutput::Clarification(Box::new(plan))));
         }
@@ -1624,6 +1168,16 @@ impl RunPort for BusinessRun<'_> {
     async fn deliver(&self, output: RunOutput) -> Result<(), Error> {
         let (worker, run, claim, op) = (self.worker, self.run, self.claim, &self.op);
         let (intent, source) = match output {
+            RunOutput::Direct(answer) => {
+                if answer.coverage == "clarification" {
+                    return worker
+                        .deliver_clarification(run, claim, *answer, None)
+                        .await;
+                }
+                let delivery = worker.delivery(run, claim).await?;
+                delivery.review.value(answer.as_ref())?;
+                return delivery.commit(&answer, &[]).await;
+            }
             RunOutput::Clarification(plan) => {
                 return worker.finish_clarification(run, claim, &plan).await;
             }
@@ -1791,6 +1345,7 @@ impl ToolPort<Call> for RunTools<'_> {
     }
 }
 
+#[cfg(test)]
 fn plan_business_query(
     contract: i16,
     input: &Input,
@@ -1801,75 +1356,19 @@ fn plan_business_query(
     continue_confirmed: bool,
     scopes: &[String],
 ) -> Plan {
-    let inferred = match output.intent {
-        Some(IntentDecision::Business(intent)) => Some(intent),
-        _ => None,
-    };
-    let mut plan = business::plan_query(
+    turn::plan_business_query(
+        contract,
         input,
         prior,
-        inferred,
+        turn::BusinessIntent {
+            output,
+            lexical: turn::LexicalTopic::new(input),
+            continue_confirmed,
+        },
         calendar,
         warehouse,
-        continue_confirmed,
-    );
-    if contract >= db::BUSINESS_EXPLANATION_CONTRACT
-        && plan.intent == Some(Intent::Account)
-        && plan
-            .calls
-            .iter()
-            .any(|call| call.tool == Tool::AccountSelfStatus)
-    {
-        let fields = output
-            .account_fields
-            .as_deref()
-            .filter(|fields| !fields.is_empty());
-        let prior = prior.filter(|plan| continue_confirmed && plan.intent == Some(Intent::Account));
-        let status = fields.map_or_else(
-            || {
-                prior.is_none_or(|plan| {
-                    plan.calls
-                        .iter()
-                        .any(|call| call.tool == Tool::AccountSelfStatus)
-                })
-            },
-            |fields| fields.contains(&AccountField::Status),
-        );
-        let roles = fields.map_or_else(
-            || {
-                prior.is_some_and(|plan| {
-                    plan.calls.iter().any(|call| call.tool.reads_organization())
-                })
-            },
-            |fields| fields.contains(&AccountField::OrganizationRoles),
-        );
-        if roles {
-            if !status {
-                plan.calls.clear();
-            }
-            for tool in [Tool::PsiSelfOrganization, Tool::FinanceSelfOrganization] {
-                if tool.delegated_scopes(scopes).is_some() {
-                    plan.calls.push(Call {
-                        tool,
-                        args: json!({}),
-                    });
-                } else {
-                    plan.missing
-                        .push(business::source_gap(tool, &Error::Forbidden));
-                }
-            }
-        }
-    }
-    if contract >= db::OUTSTANDING_ITEMS_CONTRACT {
-        plan.filter_outstanding(&input.text, prior);
-    }
-    if contract >= db::ANALYSIS_CONTRACT {
-        business::analysis::apply(&mut plan, output.analysis.as_ref(), prior, scopes);
-        if continue_confirmed || output.unsupported_conditions {
-            plan.require_supported_followup(&input.text, output.unsupported_conditions);
-        }
-    }
-    plan
+        scopes,
+    )
 }
 
 fn calendar(
@@ -1905,6 +1404,7 @@ fn calendar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::IntentDecision;
 
     fn plan_turn(text: &str, response: Value, base: Option<(Uuid, &Plan)>, turn: i64) -> Plan {
         let input = serde_json::from_value(json!({"text":text})).unwrap();

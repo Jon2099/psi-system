@@ -1,81 +1,19 @@
 use crate::{
     auth::fingerprint,
-    business::{Answer, Input, Intent, Plan},
+    business::{Answer, HistoryChoice as Choice, HistoryOffer as Offered, Input, Intent, Plan},
     db::Run,
     error::Error,
     policy::Review,
+    turn::{ALL, RecallTarget as Target},
 };
 use psi_agent_framework::time::Window;
-use regex::Regex;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, types::Json};
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 pub const SEARCH_LIMIT: usize = 12;
 pub const CHOICE_LIMIT: usize = 3;
-
-pub enum Target {
-    Recent(&'static [&'static str]),
-    Turn(i64),
-    Run(Uuid),
-}
-
-const INVENTORY: &[&str] = &["inventory", "inventory_and_loss"];
-const LOSS: &[&str] = &["loss", "inventory_and_loss"];
-const ALL: &[&str] = &["inventory", "loss", "inventory_and_loss"];
-
-static TURN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^第\s*([1-9][0-9]{0,18})\s*轮(?:查询)?$").unwrap());
-
-fn trim_request(text: &str) -> &str {
-    let text = text
-        .trim()
-        .trim_end_matches(['。', '！', '!', '？', '?'])
-        .trim();
-    text.strip_prefix('请').unwrap_or(text).trim()
-}
-
-pub fn choice_turn(text: &str) -> Option<i64> {
-    let text = trim_request(text);
-    let text = text
-        .strip_prefix("我选")
-        .or_else(|| text.strip_prefix('选'))
-        .unwrap_or(text)
-        .trim();
-    TURN.captures(text)?.get(1)?.as_str().parse().ok()
-}
-
-pub fn target(text: &str) -> Option<Target> {
-    let text = trim_request(text);
-    if let Some(turn) = ["回到", "继续", "沿用", "重查"]
-        .into_iter()
-        .find_map(|prefix| text.strip_prefix(prefix).and_then(choice_turn))
-    {
-        return Some(Target::Turn(turn));
-    }
-    let intents = match text {
-        "还是之前那个" | "还是之前那次" | "回到之前的查询" | "继续之前的查询" => {
-            ALL
-        }
-        "回到之前的库存查询" | "继续之前的库存查询" => INVENTORY,
-        "回到之前的报损查询" | "继续之前的报损查询" => LOSS,
-        _ => return None,
-    };
-    Some(Target::Recent(intents))
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct Choice {
-    pub run_id: Uuid,
-    pub turn_seq: i64,
-    pub label: String,
-    pub question: String,
-    pub window: Window,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comparison: Option<Window>,
-}
 
 pub fn question_excerpt(text: &str) -> String {
     text.split_whitespace()
@@ -84,12 +22,6 @@ pub fn question_excerpt(text: &str) -> String {
         .chars()
         .take(80)
         .collect()
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct Offered {
-    pub choice: Choice,
-    fingerprint: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -202,6 +134,15 @@ pub async fn sources(
         Target::Turn(turn) => (Some(turn), None, ALL, 1),
         Target::Run(id) => (None, Some(id), ALL, 1),
     };
+    let intents: Vec<String> = intents
+        .iter()
+        .map(|intent| {
+            serde_json::to_value(intent)
+                .ok()
+                .and_then(|name| name.as_str().map(str::to_owned))
+                .ok_or(Error::Invalid)
+        })
+        .collect::<Result<_, _>>()?;
     Ok(sqlx::query_as(
         "select r.id,r.turn_seq,c.history_revision,r.input,r.plan,r.answer
          from agent_run r join agent_conversation c on c.id=r.conversation_id
@@ -229,6 +170,7 @@ pub async fn sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::turn::{LOSS, choice_turn, target};
 
     #[test]
     fn history_commands_require_an_explicit_reference_or_standalone_choice() {

@@ -9,12 +9,17 @@ use sqlx::PgPool;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+const DEFAULT_ACTIVE: i32 = 8;
+const DEFAULT_MODEL_TOKENS: i64 = 1_048_576;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Quotas {
     schema_version: u8,
     revision: i64,
     overrides: BTreeMap<String, i32>,
+    #[serde(default)]
+    subject_model_daily_tokens: BTreeMap<String, i64>,
 }
 
 impl Quotas {
@@ -27,11 +32,26 @@ impl Quotas {
         for (id, limit) in self.overrides {
             let org = Uuid::parse_str(&id)?;
             ensure!(
-                !org.is_nil() && limit >= 8 && rows.insert(org, limit).is_none(),
+                !org.is_nil() && limit >= DEFAULT_ACTIVE && rows.insert(org, limit).is_none(),
                 "invalid quota entry"
             );
         }
-        let canonical = digest(serde_json::to_vec(&rows)?);
+        let mut model_limits = BTreeMap::new();
+        for (id, limit) in self.subject_model_daily_tokens {
+            let org = Uuid::parse_str(&id)?;
+            ensure!(
+                !org.is_nil()
+                    && (1..=i64::from(i32::MAX)).contains(&limit)
+                    && model_limits.insert(org, limit).is_none(),
+                "invalid daily model quota"
+            );
+        }
+        // Preserve the digest for existing publications that only set concurrency.
+        let canonical = digest(if model_limits.is_empty() {
+            serde_json::to_vec(&rows)?
+        } else {
+            serde_json::to_vec(&(&rows, &model_limits))?
+        });
         let mut tx = db.begin().await?;
         let (current, previous): (i64, Vec<u8>) = sqlx::query_as(
             "select revision,digest from agent_quota_revision
@@ -49,21 +69,36 @@ impl Quotas {
             );
             return Ok(());
         }
-        let present: Vec<Uuid> =
-            sqlx::query_scalar("select org_id from agent_tenant where active_limit<>8")
-                .fetch_all(&mut *tx)
-                .await?;
-        for id in present {
-            rows.entry(id).or_insert(8);
-        }
-        for (id, limit) in rows {
+        let present: Vec<Uuid> = sqlx::query_scalar(
+            "select org_id from agent_tenant where active_limit<>$1 or subject_model_daily_tokens<>$2",
+        )
+        .bind(DEFAULT_ACTIVE)
+        .bind(DEFAULT_MODEL_TOKENS)
+        .fetch_all(&mut *tx)
+        .await?;
+        let tenants = rows
+            .keys()
+            .chain(model_limits.keys())
+            .copied()
+            .chain(present)
+            .collect::<std::collections::BTreeSet<_>>();
+        for id in tenants {
             sqlx::query(
-                "insert into agent_tenant(org_id,active_limit) values($1,$2)
-                on conflict(org_id) do update set active_limit=excluded.active_limit
-                where agent_tenant.active_limit<>excluded.active_limit",
+                "insert into agent_tenant(org_id,active_limit,subject_model_daily_tokens)
+                values($1,$2,$3)
+                on conflict(org_id) do update set active_limit=excluded.active_limit,
+                    subject_model_daily_tokens=excluded.subject_model_daily_tokens
+                where (agent_tenant.active_limit,agent_tenant.subject_model_daily_tokens)
+                    is distinct from (excluded.active_limit,excluded.subject_model_daily_tokens)",
             )
             .bind(id)
-            .bind(limit)
+            .bind(rows.get(&id).copied().unwrap_or(DEFAULT_ACTIVE))
+            .bind(
+                model_limits
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(DEFAULT_MODEL_TOKENS),
+            )
             .execute(&mut *tx)
             .await?;
         }
@@ -219,6 +254,7 @@ mod tests {
                     schema_version: 1,
                     revision,
                     overrides,
+                    subject_model_daily_tokens: BTreeMap::new(),
                 }
                 .apply(&pool)
                 .await
@@ -338,6 +374,7 @@ mod tests {
             schema_version: 1,
             revision: 1,
             overrides: BTreeMap::from([(first.to_string(), 16)]),
+            subject_model_daily_tokens: BTreeMap::new(),
         }
         .apply(&pool)
         .await
@@ -360,6 +397,7 @@ mod tests {
             schema_version: 1,
             revision: 2,
             overrides: BTreeMap::new(),
+            subject_model_daily_tokens: BTreeMap::new(),
         }
         .apply(&pool)
         .await
@@ -368,7 +406,8 @@ mod tests {
             Quotas {
                 schema_version: 1,
                 revision: 3,
-                overrides: BTreeMap::from([(first.to_string(), 16), (second.to_string(), 7)])
+                overrides: BTreeMap::from([(first.to_string(), 16), (second.to_string(), 7)]),
+                subject_model_daily_tokens: BTreeMap::new(),
             }
             .apply(&pool)
             .await

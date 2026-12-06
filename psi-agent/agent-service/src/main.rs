@@ -8,6 +8,7 @@ mod context_cache;
 mod db;
 mod deletion;
 mod error;
+mod evidence_review;
 mod gateway;
 mod history;
 mod lifecycle;
@@ -22,6 +23,7 @@ mod runtime;
 mod tool_client;
 mod tool_ledger;
 mod transport;
+mod turn;
 mod vault;
 mod worker;
 

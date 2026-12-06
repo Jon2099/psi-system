@@ -4,6 +4,7 @@ pub mod conditions;
 mod evidence;
 pub mod execution;
 pub(crate) mod explanation;
+mod history_choice;
 mod plan;
 mod planning;
 mod tools;
@@ -16,7 +17,10 @@ pub use classify::{classify, continues_inventory_metric, inventory_topic, is_fol
 pub(crate) use classify::{finance_status_change, input_ids, same_inventory_scope_query};
 pub use evidence::check_result;
 pub(crate) use evidence::{INVENTORY_COST_GAP, check_planned_result};
-pub(crate) use planning::plan_query;
+pub(crate) use history_choice::{Choice as HistoryChoice, Offered as HistoryOffer};
+pub(crate) use planning::plan_interpreted_query;
+#[cfg(test)]
+use planning::plan_query;
 pub use planning::{Calendar, plan};
 pub use tools::{Tool, known_scope};
 
@@ -51,25 +55,6 @@ pub struct Input {
     pub start_new_task: bool,
 }
 
-pub fn new_task_question(text: &str) -> Option<&str> {
-    let text = text.trim();
-    let body = text.strip_prefix('请').unwrap_or(text).trim_start();
-    if let Some(question) = body.strip_prefix("另查") {
-        return Some(question.trim_start_matches(task_delimiter));
-    }
-    ["换个问题", "另起查询", "新问题"]
-        .into_iter()
-        .find_map(|prefix| {
-            let question = body.strip_prefix(prefix)?;
-            (question.is_empty() || question.starts_with(task_delimiter))
-                .then(|| question.trim_start_matches(task_delimiter))
-        })
-}
-
-fn task_delimiter(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '。' | '，' | ',' | '：' | ':')
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Filters {
@@ -97,81 +82,6 @@ impl Filters {
 pub enum InventoryGrouping {
     Warehouse,
     Total,
-}
-
-/// The caller stores the verbatim message. Only complete, unquoted clauses edit the scope.
-pub fn inventory_scope_input(input: &Input, grouping_enabled: bool) -> Input {
-    let mut incoming = input.clone();
-    let mut clauses = Vec::new();
-    let mut delimiters = Vec::new();
-    let mut start = 0;
-    for (index, ch) in input.text.char_indices() {
-        if delimiters.last() == Some(&ch) {
-            delimiters.pop();
-        } else if let Some(close) = match ch {
-            '「' => Some('」'),
-            '『' => Some('』'),
-            '“' => Some('”'),
-            '‘' => Some('’'),
-            '"' => Some('"'),
-            _ => None,
-        } {
-            delimiters.push(close);
-        } else if delimiters.is_empty()
-            && matches!(ch, '，' | ',' | '。' | '；' | ';' | '！' | '!' | '？' | '?')
-        {
-            clauses.push(&input.text[start..index + ch.len_utf8()]);
-            start = index + ch.len_utf8();
-        }
-    }
-    clauses.push(&input.text[start..]);
-    let mut removed = false;
-    incoming.text = clauses
-        .into_iter()
-        .filter(|clause| {
-            let text = clause
-                .trim()
-                .trim_end_matches(['，', ',', '。', '；', ';', '！', '!', '？', '?'])
-                .trim();
-            match text.strip_prefix('请').unwrap_or(text) {
-                "取消仓库筛选" | "清除仓库筛选" | "全部可见仓库" => {
-                    incoming.context.clear_warehouse_filter = true
-                }
-                "取消商品筛选" | "清除商品筛选" | "全部商品" => {
-                    incoming.context.clear_sku_filter = true
-                }
-                "按仓库拆开" | "按仓库拆开看看" | "再按仓库拆开看看" | "按仓库分组" | "分仓看"
-                    if grouping_enabled =>
-                {
-                    incoming
-                        .context
-                        .inventory_grouping
-                        .get_or_insert(InventoryGrouping::Warehouse);
-                }
-                "合计查看" | "看合计" if grouping_enabled => {
-                    incoming
-                        .context
-                        .inventory_grouping
-                        .get_or_insert(InventoryGrouping::Total);
-                }
-                _ => return true,
-            }
-            removed = true;
-            false
-        })
-        .collect::<String>();
-    if removed {
-        // A scope clause can follow a short metric reply ("净报损，取消商品筛选").
-        let question = incoming.text.trim_end_matches(|ch: char| {
-            ch.is_whitespace() || matches!(ch, '，' | ',' | '；' | ';')
-        });
-        if question.is_empty() {
-            incoming.text = "继续".into();
-        } else {
-            incoming.text.truncate(question.len());
-        }
-    }
-    incoming
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -258,13 +168,15 @@ pub struct Plan {
     #[serde(skip)]
     pub uses_previous: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub history_offers: Vec<crate::recall::Offered>,
+    pub history_offers: Vec<HistoryOffer>,
     pub calls: Vec<Call>,
     #[serde(default)]
     pub lookup: Option<Call>,
     #[serde(default)]
     pub rank_by: Option<String>,
     pub clarification: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) direct_reply: Option<DirectReply>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub choose_warehouse: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -276,6 +188,24 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loss_details: Option<LossDetails>,
     pub missing: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DirectReply {
+    PurchasePayment(Option<Uuid>),
+    ReceiptPosting,
+    Guidance(String),
+}
+
+impl DirectReply {
+    pub(crate) fn answer(&self) -> Answer {
+        match self {
+            Self::PurchasePayment(order) => Answer::purchase_payment(*order),
+            Self::ReceiptPosting => Answer::receipt_posting(),
+            Self::Guidance(text) => Answer::clarification(text.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -726,7 +656,7 @@ pub struct Answer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub time_choices: Vec<TimeChoice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub history_choices: Vec<crate::recall::Choice>,
+    pub history_choices: Vec<HistoryChoice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metric_choices: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -58,13 +58,13 @@ python3 agent_setup.py \
 - 将模型别名加入 `routing.disabled` 并递增 `revision`，拦住后续业务请求和探测（在途请求仍按原运行结算）。
 - 更换模型、供应商或数据区域时换用新别名并递增 `revision`；如果只是换密钥，沿用当前 `revision` 即可。
 
-上下文窗口和摘要裁剪方面，每个模型可通过 `context_tokens` 单独设置总窗口（省略时默认 8192，树莓派上的 DeepSeek 和 GLM 都设为 500,000）。适配器按实际出站 JSON 的 UTF-8 字节数保守计量输入大小，Worker 在预留输出与余量后，把剩余窗口依次分配给本轮问题、近期完整轮次和历史摘要。会话摘要保存在 Agent 库中，只留类型化字段和证据引用，切到备选模型前会按各自窗口重新装配，当前授权无法复核的历史值不会发给模型（见 [上下文压缩验收](agent-service/docs/经营Agent总体设计与验收.md#会话摘要验收)）。
+上下文窗口和摘要裁剪方面，每个模型可通过 `context_tokens` 单独设置总窗口（省略时默认 8192，树莓派上的 DeepSeek 和 GLM 都设为 500,000）。适配器从实际出站 JSON 估算输入 token，并单独限制请求体大小，Worker 在预留输出与余量后，把剩余窗口依次分配给本轮问题、近期完整轮次和历史摘要。会话摘要保存在 Agent 库中，只留类型化字段和证据引用，切到备选模型前会按各自窗口重新装配，当前授权无法复核的历史值不会发给模型（见 [上下文压缩验收](agent-service/docs/经营Agent总体设计与验收.md#会话摘要验收)）。
 
 主模型、备用模型和健康探测共用同一份意图分类提示词。Compose 默认以只读方式挂载项目自带配置；如果想在本地单独改，可以把文件放到 `.local/agent/worker` 下并设置 `PSI_AGENT_MODEL_PROMPT_FILE=/run/psi/文件名`，改完重跑一次 `agent_setup.py` 让 Compose 重建 Worker 即可。直接运行 Worker 时则通过 `AGENT_MODEL_PROMPT_FILE` 指定路径并重启，省略变量时会使用随二进制构建的默认配置。显式指定的文件必须可读且为非空 UTF-8，可对照 [提示词文件](agent-service/config/intent-system-prompt.txt) 和 [本地部署说明](../本地部署/README.md#经营对话与-web-工作台)。
 
 每条本地模型配置或 Nacos 的供应商配置都可指定 `chat`。默认发送 `temperature: 0` 和 JSON 响应格式。兼容端点拒绝这些字段时，可设置 `"chat": {"json_object": false, "temperature": null}`。关闭 `json_object` 时，响应可返回裸 JSON，或用一层 Markdown 代码围栏包住完整的 JSON。两种返回方式均须通过结构校验。调整 Nacos 供应商的 `chat` 时请递增目录修订号。
 
-每次模型请求都会在 `agent_model_attempt` 记录预留的输入/输出预算、调用结果和供应商返回的 token 用量；发生接管时保留已预留预算，结果未知的记录保持为空，方便和已确认用量区分开。
+每次模型请求都会在 `agent_model_attempt` 记录请求字节数、提示词和输出结构指纹、预留的输入与输出 token、调用结果及供应商返回的用量。接管时保留原收据。供应商未报告的用量保持为空，配额继续使用该项预留估算。
 
 ### 备份、恢复与测试
 

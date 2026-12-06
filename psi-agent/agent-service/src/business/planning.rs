@@ -159,6 +159,26 @@ pub(crate) fn plan_query(
     default_warehouse: Option<Uuid>,
     continue_confirmed: bool,
 ) -> Plan {
+    plan_interpreted_query(
+        input,
+        prior,
+        inferred,
+        crate::turn::LexicalTopic::new(input),
+        calendar,
+        default_warehouse,
+        continue_confirmed,
+    )
+}
+
+pub(crate) fn plan_interpreted_query(
+    input: &Input,
+    prior: Option<&Plan>,
+    inferred: Option<Intent>,
+    lexical: crate::turn::LexicalTopic,
+    calendar: Calendar,
+    default_warehouse: Option<Uuid>,
+    continue_confirmed: bool,
+) -> Plan {
     let Calendar {
         received_at,
         timezone,
@@ -201,13 +221,13 @@ pub(crate) fn plan_query(
     let classified = if sales_documents_requested && (follows_sales || explicit_sales) {
         Some(Sales)
     } else {
-        classify(input_text)
+        lexical.intent
     };
     let new_topic = !continue_confirmed
         && classified.is_none()
         && input.context.reference.is_none()
         && input.resume_from_run_id.is_none()
-        && inventory_topic(input_text);
+        && lexical.inventory_topic;
     let pending_metric = prior.filter(|_| continues_inventory_metric(input_text, prior));
     let followup = prior.filter(|_| {
         !new_topic

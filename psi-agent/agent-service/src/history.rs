@@ -5,6 +5,7 @@ use crate::{
     context_cache::{ContextCache, TurnIndex},
     db::{self, Run},
     error::Error,
+    evidence_review::{self, Access},
     policy::{Policy, Review as ContentReview},
     tool_client::WorkerTools,
 };
@@ -70,7 +71,10 @@ impl Reference {
         !self.evidence.iter().chain(&self.dependencies).any(|id| {
             match checks.get(&(self.run, *id)) {
                 Some(Visibility::Hidden) => true,
-                Some(Visibility::Visible(access)) => self.cost && !access.cost,
+                Some(Visibility::Visible(access)) => {
+                    (self.cost || self.dependencies.contains(id) || self.field == Key::QueryScope)
+                        && !access.permits_dependency(self.cost)
+                }
                 _ => false,
             }
         })
@@ -248,12 +252,7 @@ pub struct History<'a> {
     pub starts_task: bool,
 }
 
-#[derive(Clone, Copy)]
-struct EvidenceAccess {
-    cost: bool,
-}
-
-type EvidenceVisibility = Visibility<EvidenceAccess>;
+type EvidenceVisibility = Visibility<Access>;
 
 const TURN_COLUMNS: &str = "r.id,r.message_id,r.turn_seq,r.status,
     case when payload.readable then r.input else '{\"text\":\"\"}'::jsonb end as input,
@@ -796,14 +795,18 @@ impl History<'_> {
             let Some(fact) = facts.get(index as usize).and_then(Option::as_ref) else {
                 return Ok(Visibility::Hidden);
             };
-            for evidence in
-                std::iter::once(fact.evidence_id).chain(fact.dependencies.iter().copied())
+            match self
+                .verify(row.id, fact.evidence_id, checks, deadline)
+                .await?
             {
-                match self.verify(row.id, evidence, checks, deadline).await? {
-                    Visibility::Visible(access) if !fact.cost || access.cost => {}
-                    Visibility::Visible(_) | Visibility::Hidden => {
-                        return Ok(Visibility::Hidden);
-                    }
+                Visibility::Visible(access) if access.permits_fact(fact) => {}
+                Visibility::Visible(_) | Visibility::Hidden => return Ok(Visibility::Hidden),
+                Visibility::Unavailable => return Ok(Visibility::Unavailable),
+            }
+            for id in &fact.dependencies {
+                match self.verify(row.id, *id, checks, deadline).await? {
+                    Visibility::Visible(access) if access.permits_dependency(fact.cost) => {}
+                    Visibility::Visible(_) | Visibility::Hidden => return Ok(Visibility::Hidden),
                     Visibility::Unavailable => return Ok(Visibility::Unavailable),
                 }
             }
@@ -829,8 +832,10 @@ impl History<'_> {
                 }
                 for id in evidence {
                     match self.verify(row.id, id, checks, deadline).await? {
-                        Visibility::Visible(_) => {}
-                        Visibility::Hidden => return Ok(Visibility::Hidden),
+                        Visibility::Visible(access) if access.permits_dependency(false) => {}
+                        Visibility::Visible(_) | Visibility::Hidden => {
+                            return Ok(Visibility::Hidden);
+                        }
                         Visibility::Unavailable => return Ok(Visibility::Unavailable),
                     }
                 }
@@ -854,7 +859,7 @@ impl History<'_> {
         deadline: Deadline,
     ) -> Result<EvidenceVisibility, Error> {
         if let Some(check) = checks.get(&(run, id)) {
-            return Ok(*check);
+            return Ok(check.clone());
         }
         let evidence: Option<Json<Evidence>> =
             sqlx::query_scalar("select descriptor from agent_evidence where run_id=$1 and id=$2")
@@ -867,9 +872,10 @@ impl History<'_> {
             let content = self
                 .policy
                 .review(self.run.org_id, Some(run), "history_source")?;
-            if !matches!(content.evidence_masked(&evidence), Ok(false))
-                || content.value(&call.args).is_err()
-            {
+            if !matches!(
+                evidence_review::check_request(&content, &evidence, &call.args),
+                Ok(())
+            ) {
                 Visibility::Hidden
             } else if deadline
                 .remaining()
@@ -877,46 +883,51 @@ impl History<'_> {
             {
                 Visibility::Unavailable
             } else {
-                let authorize_send = |_| async {
-                    let current =
-                        self.policy
-                            .review(self.run.org_id, Some(run), "history_source")?;
-                    if current.evidence_masked(&evidence)? {
-                        return Err(Error::Hidden);
-                    }
-                    current.value(&call.args)?;
-                    if !db::reserve_history(self.db, self.run).await? {
-                        return Err(Error::Budget);
-                    }
-                    Ok(())
-                };
+                let item = &evidence;
+                let tool = call.tool;
                 let check = deadline
-                    .within(Duration::from_millis(900), async {
-                        if self.run.contract_version < db::TOOL_SEND_CONTRACT {
-                            authorize_send(false).await?;
-                            return self
-                                .tools
-                                .call(self.credential, self.operation, call.tool, &call.args)
-                                .await;
-                        }
-                        self.tools
-                            .call_budgeted(
-                                self.credential,
-                                self.operation,
-                                call.tool,
-                                &call.args,
-                                authorize_send,
-                            )
-                            .await
-                    })
+                    .within(
+                        Duration::from_millis(900),
+                        evidence_review::recheck(
+                            &content,
+                            item,
+                            call.args,
+                            self.run.org_id,
+                            |args| async move {
+                                let authorize_send = |_| async {
+                                    let current = self.policy.review(
+                                        self.run.org_id,
+                                        Some(run),
+                                        "history_source",
+                                    )?;
+                                    evidence_review::check_request(&current, item, &args)?;
+                                    if !db::reserve_history(self.db, self.run).await? {
+                                        return Err(Error::Budget);
+                                    }
+                                    Ok(())
+                                };
+                                if self.run.contract_version < db::TOOL_SEND_CONTRACT {
+                                    authorize_send(false).await?;
+                                    return self
+                                        .tools
+                                        .call(self.credential, self.operation, tool, &args)
+                                        .await;
+                                }
+                                self.tools
+                                    .call_budgeted(
+                                        self.credential,
+                                        self.operation,
+                                        tool,
+                                        &args,
+                                        authorize_send,
+                                    )
+                                    .await
+                            },
+                        ),
+                    )
                     .await;
-                match check.map(|r| {
-                    r.and_then(|value| {
-                        content.masked_value(&value)?;
-                        evidence.current_cost(&value, self.run.org_id)
-                    })
-                }) {
-                    Some(Ok(cost)) => Visibility::Visible(EvidenceAccess { cost }),
+                match check {
+                    Some(Ok((_, access))) => Visibility::Visible(access),
                     Some(Err(
                         Error::Blocked | Error::Hidden | Error::Forbidden | Error::Gone(_),
                     )) => Visibility::Hidden,
@@ -931,7 +942,7 @@ impl History<'_> {
         } else {
             Visibility::Hidden
         };
-        checks.insert((run, id), visible);
+        checks.insert((run, id), visible.clone());
         Ok(visible)
     }
 }
@@ -1028,7 +1039,7 @@ mod tests {
             ((row.id, first), Visibility::Unavailable),
             (
                 (row.id, second),
-                Visibility::Visible(EvidenceAccess { cost: false }),
+                Visibility::Visible(Access::Full { cost: false }),
             ),
             ((Uuid::from_u128(2), first), Visibility::Hidden),
         ]);

@@ -1,8 +1,9 @@
 use crate::{
-    auth::{BrowserAuth, Principal, digest, fingerprint, mac, one, secret},
+    auth::{BrowserAuth, Principal, digest, mac, one, secret},
     business::{self, Answer, Evidence, Input, Tool},
     db, deletion,
     error::Error,
+    evidence_review::{self, Access as EvidenceVisibility},
     policy::{Policy, Review as ContentReview},
     pool,
     runtime::Review,
@@ -27,22 +28,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    convert::Infallible,
-    future::IntoFuture,
-    sync::Arc,
-    time::Duration,
+    collections::BTreeMap, convert::Infallible, future::IntoFuture, sync::Arc, time::Duration,
 };
 use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
 const LOCAL_STREAM_LIMIT: usize = 96;
 const LOCAL_EVIDENCE_READ_LIMIT: usize = 12;
-
-enum EvidenceVisibility {
-    Full { cost: bool },
-    InstructionLedger(Vec<business::Fact>),
-}
 
 #[derive(Clone)]
 struct App {
@@ -590,7 +582,7 @@ async fn admit(
         .filter(|s| (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic()))
         .ok_or(Error::Invalid)?;
     input.text = input.text.trim().to_owned();
-    let new_question = business::new_task_question(&input.text);
+    let new_question = crate::turn::new_task_question(&input.text);
     let starts_task = input.start_new_task || new_question.is_some();
     if input.text.is_empty()
         || input.text.chars().count() > 2000
@@ -602,8 +594,8 @@ async fn admit(
         || (starts_task
             && (input.reply_to_run_id.is_some()
                 || input.resume_from_run_id.is_some()
-                || crate::recall::target(new_question.unwrap_or(&input.text)).is_some()
-                || crate::recall::choice_turn(new_question.unwrap_or(&input.text)).is_some()))
+                || crate::turn::target(new_question.unwrap_or(&input.text)).is_some()
+                || crate::turn::choice_turn(new_question.unwrap_or(&input.text)).is_some()))
     {
         return Err(Error::Invalid);
     }
@@ -1027,7 +1019,7 @@ impl App {
         let answer =
             content.completed(answer.facts.clone(), &mut evidence, answer.missing.clone())?;
         let mut visible = Vec::new();
-        let mut verified_full = BTreeSet::new();
+        let mut verified_full = BTreeMap::new();
         let mut facts = Vec::new();
         let mut missing = answer.missing.clone();
         let mut cursors = BTreeMap::new();
@@ -1052,24 +1044,16 @@ impl App {
                             .filter(|fact| fact.evidence_id == item.id && (cost || !fact.cost))
                             .cloned(),
                     );
-                    verified_full.insert(item.id);
+                    verified_full.insert(item.id, cost);
                     visible.push(item.clone());
                 }
-                Ok((_, EvidenceVisibility::InstructionLedger(current))) => {
+                Ok((_, access @ EvidenceVisibility::InstructionLedger(_))) => {
                     let before = facts.len();
                     facts.extend(
                         answer
                             .facts
                             .iter()
-                            .filter(|fact| {
-                                fact.evidence_id == item.id
-                                    && business::is_instruction_ledger_fact(fact)
-                                    && current.iter().any(|observed| {
-                                        fact.label == observed.label
-                                            && fact.value == observed.value
-                                            && fact.unit == observed.unit
-                                    })
-                            })
+                            .filter(|fact| fact.evidence_id == item.id && access.permits_fact(fact))
                             .cloned(),
                     );
                     if facts.len() > before {
@@ -1085,9 +1069,11 @@ impl App {
         owned_run(self, user, run).await?;
         let before = facts.len();
         facts.retain(|fact| {
-            fact.dependencies
-                .iter()
-                .all(|id| verified_full.contains(id))
+            fact.dependencies.iter().all(|id| {
+                verified_full
+                    .get(id)
+                    .is_some_and(|cost| *cost || !fact.cost)
+            })
         });
         if facts.len() != before {
             missing.push("原结论所需的部分来源目前无法核实。".into());
@@ -1120,26 +1106,10 @@ impl App {
         cursors: &mut BTreeMap<Uuid, String>,
     ) -> Result<(Value, EvidenceVisibility), Error> {
         let verify = async |page: &Evidence, tool, args: Value| {
-            content.value(&args)?;
-            let data = self.review(user, run, page.id, tool, args).await?;
-            content.masked_value(&data)?;
-            let visibility = match page.current_cost(&data, user.org) {
-                Ok(cost) => EvidenceVisibility::Full { cost },
-                Err(Error::Hidden) if page.call.tool == Tool::FinanceInstructionStatus => {
-                    let payload = data.get("data").unwrap_or(&data);
-                    if payload["channel"]["coverage"] != "partial"
-                        || payload["channel"]["missing"] != "restricted"
-                    {
-                        return Err(Error::Hidden);
-                    }
-                    let (_, mut facts, _) =
-                        business::check_result(&page.call, &data, None, user.org, None)?;
-                    facts.retain(business::is_instruction_ledger_fact);
-                    EvidenceVisibility::InstructionLedger(facts)
-                }
-                Err(error) => return Err(error),
-            };
-            Ok((data, visibility))
+            evidence_review::recheck(content, page, args, user.org, |args| {
+                self.review(user, run, page.id, tool, args)
+            })
+            .await
         };
         let call = item.review_call();
         let mut predecessors = Vec::new();
@@ -1230,7 +1200,7 @@ impl App {
         &self,
         user: &Principal,
         anchor: &RunRow,
-        choice: &crate::recall::Choice,
+        choice: &business::HistoryChoice,
         content: &ContentReview,
     ) -> Result<bool, Error> {
         let source = match owned_run(self, user, choice.run_id).await {
@@ -1272,16 +1242,11 @@ impl App {
         }
         for item in entries {
             let call = item.review_call();
-            if content.evidence_masked(&item)? || content.value(&call.args).is_err() {
-                return Ok(false);
-            }
-            match self
-                .review(user, source.run_id, item.id, call.tool, call.args)
-                .await
-                .and_then(|data| {
-                    content.masked_value(&data)?;
-                    item.current_cost(&data, user.org)
-                }) {
+            match evidence_review::recheck(&content, &item, call.args, user.org, |args| {
+                self.review(user, source.run_id, item.id, call.tool, args)
+            })
+            .await
+            {
                 Ok(_) => {}
                 Err(Error::Unauthorized) => return Err(Error::Unauthorized),
                 Err(_) => return Ok(false),
@@ -1301,24 +1266,7 @@ impl App {
         let _permit = self.evidence_reads.try_acquire().map_err(|_| Error::Busy)?;
         let read_id = Uuid::new_v4();
         let membership = tool.reads_organization();
-        let op = account_delegation_client::AdmissionOperation {
-            purpose: if membership {
-                "organization_read"
-            } else {
-                "evidence_read"
-            }
-            .into(),
-            run_id: run.to_string(),
-            evidence_id: if membership {
-                String::new()
-            } else {
-                evidence_id.to_string()
-            },
-            read_id: read_id.to_string(),
-            request_hash: fingerprint(
-                serde_json::to_vec(&(tool, &args)).map_err(|_| Error::Invalid)?,
-            ),
-        };
+        let op = Review::admission_operation(run, evidence_id, read_id, tool, &args);
         let mut credential = self
             .auth
             .admission(user, &op, Utc::now().timestamp() + 15)?;
@@ -1682,10 +1630,10 @@ async fn evidence(
                     .filter(Value::is_string)
                     .ok_or(Error::Invalid)?;
             }
-            let data = app
-                .review(&user, run, id, Tool::InventoryEvidencePage, args)
-                .await?;
-            item.current_cost(&data, user.org)?;
+            let (data, _) = evidence_review::recheck(&content, item, args, user.org, |args| {
+                app.review(&user, run, id, Tool::InventoryEvidencePage, args)
+            })
+            .await?;
             let rows = data["items"].as_array().ok_or(Error::Unavailable)?;
             let (mut items, restricted) = content.evidence_rows(rows.clone())?;
             for row in &mut items {

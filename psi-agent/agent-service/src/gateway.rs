@@ -18,7 +18,7 @@ use reqwest::{Client, Url};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::Semaphore;
@@ -37,6 +37,53 @@ struct Source {
     url: Url,
     slots: Semaphore,
     membership_slots: Semaphore,
+    schema_drift: Mutex<HashMap<&'static str, RequiredDrift>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RequiredDrift {
+    source_only: Vec<String>,
+    local_only: Vec<String>,
+}
+
+fn required_drift(local: &Value, remote: &Value) -> RequiredDrift {
+    fn required(schema: &Value) -> BTreeSet<&str> {
+        schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    }
+    let local = required(local);
+    let source = required(remote);
+    RequiredDrift {
+        source_only: source
+            .difference(&local)
+            .map(|field| (*field).to_owned())
+            .collect(),
+        local_only: local
+            .difference(&source)
+            .map(|field| (*field).to_owned())
+            .collect(),
+    }
+}
+
+impl Source {
+    fn check_required(&self, tool: Tool, local: &Value, remote: &Value) {
+        let drift = required_drift(local, remote);
+        let mut observed = self.schema_drift.lock().unwrap();
+        if drift.source_only.is_empty() && drift.local_only.is_empty() {
+            observed.remove(tool.name());
+        } else if observed.get(tool.name()) != Some(&drift) {
+            tracing::warn!(
+                source=tool.source(), tool=tool.name(),
+                source_only=drift.source_only.len(), local_only=?drift.local_only,
+                "MCP required arguments differ from the Agent tool contract"
+            );
+            observed.insert(tool.name(), drift);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -60,6 +107,7 @@ pub async fn serve() -> anyhow::Result<()> {
                     url: https(&url)?,
                     slots: Semaphore::new(8),
                     membership_slots: Semaphore::new(2),
+                    schema_drift: Mutex::new(HashMap::new()),
                 },
             );
         }
@@ -252,6 +300,7 @@ impl Gateway {
                     .filter_map(|tool| {
                         let item = items.iter().find(|item| item["name"] == tool.name())?;
                         let mut schema = tool.schema();
+                        source.check_required(tool, &schema["inputSchema"], &item["inputSchema"]);
                         if tool == Tool::InventoryPeriodSummary
                             && let Some(visible) = item["_meta"]["inventoryCostVisible"].as_bool()
                         {
@@ -330,5 +379,29 @@ impl Gateway {
             return result;
         }
         Err(Error::Unauthorized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_arguments_are_compared_as_sets() {
+        let local = json!({"required":["sku_id","org_id"]});
+        assert_eq!(
+            required_drift(&local, &json!({"required":["org_id","sku_id"]})),
+            RequiredDrift {
+                source_only: vec![],
+                local_only: vec![]
+            }
+        );
+        assert_eq!(
+            required_drift(&local, &json!({"required":["org_id","warehouse_id"]})),
+            RequiredDrift {
+                source_only: vec!["warehouse_id".into()],
+                local_only: vec!["sku_id".into()]
+            }
+        );
     }
 }

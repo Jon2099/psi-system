@@ -142,6 +142,7 @@ mod tests {
         Models {
             http: reqwest::Client::new(),
             system_prompt: Arc::from(DEFAULT_SYSTEM_PROMPT),
+            prompt_fingerprint: Arc::from(super::super::prompt_fingerprint(DEFAULT_SYSTEM_PROMPT)),
             managed_origins: Some(vec!["https://catalog.example.test".into()]),
             runtime: Arc::new(RwLock::new(RuntimeState {
                 routing: Models::default_route(&[], 0),

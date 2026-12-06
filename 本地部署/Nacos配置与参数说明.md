@@ -12,7 +12,7 @@
 | `dev` | `PSI_AGENT` | `worker.runtime.toml` | TOML | `agent-worker` | Worker 运行并发与本地模式默认路由 | gRPC 订阅 + ~30s HTTP 补读 |
 | `dev` | `PSI_AGENT` | `worker.models.json` | JSON | `agent-worker` | 托管模型供应商、密钥、主备与健康检查 | 每 10s 带鉴权 HTTP 直读并落库快照 |
 | `dev` | `PSI_AGENT` | `tenant-calendars.toml` | TOML | `agent-worker` | 按企业覆盖时区、周首与财务会计期间 | gRPC 订阅 + ~30s HTTP 补读并同步入库 |
-| `dev` | `PSI_AGENT` | `tenant-quotas.toml` | TOML | `agent-worker` | 按企业覆盖最大并发对话运行配额 | gRPC 订阅 + ~30s HTTP 补读并同步入库 |
+| `dev` | `PSI_AGENT` | `tenant-quotas.toml` | TOML | `agent-worker` | 按企业覆盖活跃对话数及每主体日模型 token 上限 | gRPC 订阅 + ~30s HTTP 补读并同步入库 |
 
 > [!NOTE]
 > - 服务读取 Nacos 时默认使用 `dev` 命名空间，可通过 `ACCOUNT_NACOS_NAMESPACE` / `AGENT_NACOS_NAMESPACE` 覆盖。
@@ -219,7 +219,7 @@ periods = [
 
 ## 6. `PSI_AGENT / tenant-quotas.toml`
 
-按企业配置同一时间最多允许处于活跃状态（占用 `agent_tenant_slot`）的对话运行数 `active_limit`。Worker 收到更新后会校验并原子同步到 Agent 库 `agent_tenant.active_limit` 与 `agent_quota_revision` 表。源码见 [quotas.rs](../psi-agent/agent-service/src/quotas.rs)。
+按企业配置同一时间最多允许处于活跃状态（占用 `agent_tenant_slot`）的对话运行数 `active_limit`。Worker 收到更新后会校验并原子同步到 Agent 库 `agent_tenant.active_limit` 、`agent_tenant.subject_model_daily_tokens` 与 `agent_quota_revision`。源码见 [quotas.rs](../psi-agent/agent-service/src/quotas.rs)。
 
 ### 当前配置内容
 
@@ -236,6 +236,7 @@ revision=1
 | `schema_version` | 整数 | 是 | 固定 `1` | 配置格式版本号 |
 | `revision` | 整数 | 是 | 必须 `> 0`（当前 `1`） | 修订版本号，发布变更时递增 |
 | `overrides` | 表 | 是 | 可为空表 | 键为企业 UUID（非全零），值为该企业的最大活跃并发对话数，每个值须 `>= 8`；未出现在 `overrides` 中或被移除的企业默认使用 **`8`** |
+| `subject_model_daily_tokens` | 表 | 否 | 默认 1,048,576 | 键为企业 UUID，值为该企业每个主体按 UTC 日累计的模型 token 上限，范围 1 至 2,147,483,647。移除条目恢复默认值。 |
 
 ### 带企业覆盖的配置示例
 

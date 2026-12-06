@@ -42,7 +42,8 @@ pub const ANALYSIS_CONTRACT: i16 = 17;
 pub const RECALL_EXPLANATION_CONTRACT: i16 = 18;
 pub const BUSINESS_EXPLANATION_CONTRACT: i16 = 19;
 pub const BATCH_END_CONTRACT: i16 = 20;
-pub const CURRENT_CONTRACT: i16 = BATCH_END_CONTRACT;
+pub const TURN_EXECUTION_CONTRACT: i16 = 21;
+pub const CURRENT_CONTRACT: i16 = TURN_EXECUTION_CONTRACT;
 pub const SUPPORTED_CONTRACTS: &[i16] = &{
     let mut versions = [0; CURRENT_CONTRACT as usize];
     let mut index = 0;
@@ -302,8 +303,14 @@ pub enum Claim {
     TenantBusy(Uuid),
 }
 
-pub async fn claim_with_route(db: &PgPool, route: &Routing) -> Result<Claim> {
-    claim_ready(db, SUPPORTED_CONTRACTS, Some(route)).await
+pub fn execution_contracts(floor: i16) -> Option<&'static [i16]> {
+    (1..=CURRENT_CONTRACT)
+        .contains(&floor)
+        .then(|| &SUPPORTED_CONTRACTS[(floor - 1) as usize..])
+}
+
+pub async fn claim_with_route(db: &PgPool, route: &Routing, supported: &[i16]) -> Result<Claim> {
+    claim_ready(db, supported, Some(route)).await
 }
 
 #[cfg(test)]
@@ -588,26 +595,35 @@ pub async fn attempted_models(db: &PgPool, run: &Run, stage: ModelStage) -> Resu
     )
 }
 
+pub struct ModelReservation<'a> {
+    pub input_tokens: i32,
+    pub output_tokens: i32,
+    pub request_bytes: Option<i32>,
+    pub prompt_fingerprint: Option<&'a str>,
+}
+
 pub async fn reserve_model(
     db: &PgPool,
     run: &Run,
     stage: ModelStage,
     alias: &str,
     history_revision: i64,
-    reserved_tokens: (i32, i32),
+    reservation: ModelReservation<'_>,
 ) -> Result<bool> {
     let mut tx = db.begin().await?;
     fence_history(&mut tx, run, history_revision).await?;
     let bucket = sqlx::query_scalar::<_, i64>(
-        "insert into agent_model_attempt(run_id,stage,target,reserved_input_tokens,reserved_output_tokens)
-         values($1,$2,$3,$4,$5) on conflict do nothing
+        "insert into agent_model_attempt(run_id,stage,target,reserved_input_tokens,reserved_output_tokens,request_bytes,prompt_fingerprint)
+         values($1,$2,$3,$4,$5,$6,$7) on conflict do nothing
          returning floor(extract(epoch from started_at)/60)::bigint",
     )
     .bind(run.id)
     .bind(stage.name())
     .bind(alias)
-    .bind(reserved_tokens.0)
-    .bind(reserved_tokens.1)
+    .bind(reservation.input_tokens)
+    .bind(reservation.output_tokens)
+    .bind(reservation.request_bytes)
+    .bind(reservation.prompt_fingerprint)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| {
@@ -622,12 +638,14 @@ pub async fn reserve_model(
     };
     let charged = sqlx::query(match stage {
         ModelStage::Intent => {
-            "update agent_run set model_attempts=model_attempts+1
+            "update agent_run set model_attempts=model_attempts+1,
+            prompt_fingerprint=coalesce(prompt_fingerprint,$3)
             where id=$1 and model_attempts<$2
               and model_attempts-explanation_attempts<(model_route->>'attempts')::integer"
         }
         ModelStage::Explanation => {
             "update agent_run set model_attempts=model_attempts+1,
+            prompt_fingerprint=coalesce(prompt_fingerprint,$3),
             explanation_attempts=explanation_attempts+1
             where id=$1 and model_attempts<$2
               and explanation_attempts<(model_route->>'attempts')::integer"
@@ -635,6 +653,7 @@ pub async fn reserve_model(
     })
     .bind(run.id)
     .bind(MAX_MODEL_ATTEMPTS as i32)
+    .bind(reservation.prompt_fingerprint)
     .execute(&mut *tx)
     .await?;
     if charged.rows_affected() != 1 {
@@ -953,6 +972,30 @@ pub async fn maintenance(db: &PgPool) -> Result<()> {
 
 #[cfg(test)]
 mod contract_tests {
+    async fn reserve_model(
+        db: &PgPool,
+        run: &Run,
+        stage: ModelStage,
+        alias: &str,
+        history_revision: i64,
+        tokens: (i32, i32),
+    ) -> Result<bool> {
+        super::reserve_model(
+            db,
+            run,
+            stage,
+            alias,
+            history_revision,
+            ModelReservation {
+                input_tokens: tokens.0,
+                output_tokens: tokens.1,
+                request_bytes: None,
+                prompt_fingerprint: None,
+            },
+        )
+        .await
+    }
+
     use super::*;
 
     async fn conversation(db: &PgPool, org: Uuid) -> Uuid {
@@ -984,6 +1027,89 @@ mod contract_tests {
             .bind(id).bind(conversation).bind(Uuid::new_v4()).bind(turn).bind(Uuid::new_v4())
             .bind(Uuid::new_v4()).bind(version).bind(plan).execute(db).await.unwrap();
         id
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires an isolated local PostgreSQL instance with database creation enabled"]
+    async fn execution_window_and_model_fingerprints_keep_existing_state(db: PgPool) {
+        let org = Uuid::now_v7();
+        sqlx::query("insert into agent_tenant(org_id,subject_model_daily_tokens) values($1,100)")
+            .bind(org)
+            .execute(&db)
+            .await
+            .unwrap();
+        let archived = conversation(&db, org).await;
+        let live = conversation(&db, org).await;
+        let old = queued(&db, archived, 1, CURRENT_CONTRACT - 2, None).await;
+        let id = queued(&db, live, 1, CURRENT_CONTRACT, None).await;
+        let contracts = execution_contracts(CURRENT_CONTRACT - 1).unwrap();
+        assert_eq!(contracts, &[CURRENT_CONTRACT - 1, CURRENT_CONTRACT]);
+        assert!(SUPPORTED_CONTRACTS.contains(&(CURRENT_CONTRACT - 2)));
+        let (run, _) = claim_compatible(&db, contracts, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.id, id);
+        sqlx::query("update agent_run set model_route=$2 where id=$1")
+            .bind(id)
+            .bind(Json(json!({"attempts":4})))
+            .execute(&db)
+            .await
+            .unwrap();
+        let (first, second) = ("a".repeat(64), "b".repeat(64));
+        let reservation = |fingerprint| ModelReservation {
+            input_tokens: 30,
+            output_tokens: 20,
+            request_bytes: Some(115),
+            prompt_fingerprint: Some(fingerprint),
+        };
+        for (alias, fingerprint) in [("first", first.as_str()), ("second", second.as_str())] {
+            assert!(
+                super::reserve_model(
+                    &db,
+                    &run,
+                    ModelStage::Intent,
+                    alias,
+                    0,
+                    reservation(fingerprint)
+                )
+                .await
+                .unwrap()
+            );
+        }
+        assert!(matches!(
+            super::reserve_model(
+                &db,
+                &run,
+                ModelStage::Intent,
+                "extra",
+                0,
+                reservation(second.as_str())
+            )
+            .await,
+            Err(Error::SubjectModelBudget)
+        ));
+        let bytes_and_fingerprint: Vec<(i32,String)> = sqlx::query_as(
+            "select request_bytes,prompt_fingerprint from agent_model_attempt where run_id=$1 order by target")
+            .bind(id).fetch_all(&db).await.unwrap();
+        assert_eq!(
+            bytes_and_fingerprint,
+            vec![(115, first.clone()), (115, second)]
+        );
+        let stored: Option<String> =
+            sqlx::query_scalar("select prompt_fingerprint from agent_run where id=$1")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(stored, Some(first));
+        let untouched: (String, Option<String>) =
+            sqlx::query_as("select status,prompt_fingerprint from agent_run where id=$1")
+                .bind(old)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(untouched, ("queued".into(), None));
     }
 
     #[sqlx::test(migrations = "./migrations")]
